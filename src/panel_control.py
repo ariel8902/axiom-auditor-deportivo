@@ -1,10 +1,13 @@
 REGLA_AUDITORIA_DISCIPLINA = """En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. En Fútbol se auditan mercados principales y secundarios (1X2, Goles, 1X/X2/12, BTTS, DNB). Aprueba HASTA 2 OPCIONES independientes en un mismo partido ÚNICAMENTE si cada una supera Probabilidad >= 65%, Cuota >= 1.45 y EV > 0; si solo 1 cumple, muestra solo 1; si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."""
 
+from datetime import datetime
 import io
 import json
+import os
 import re
 import tempfile
 import pandas as pd
+import requests
 import streamlit as st
 from PIL import Image, ImageGrab
 
@@ -41,6 +44,55 @@ from consejo_ia import (
     consultar_consejo_ia,
     enviar_alerta_telegram,
 )
+
+
+def _obtener_webhook_sheets() -> str:
+    url = (os.getenv("GOOGLE_SHEETS_WEBHOOK_URL") or "").strip()
+    if not url:
+        try:
+            url = str(st.secrets.get("GOOGLE_SHEETS_WEBHOOK_URL", "")).strip()
+        except Exception:
+            url = ""
+    return url.strip('"').strip("'").strip()
+
+
+def _sincronizar_picks_google_sheets(
+    competicion: str,
+    equipo_local: str,
+    equipo_visita: str,
+    tabla_final: list[dict],
+) -> int:
+    webhook_url = _obtener_webhook_sheets()
+    if not webhook_url:
+        return 0
+
+    origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+    fecha_ahora = datetime.now().strftime("%Y-%m-%d %H:%M")
+    partido_txt = f"{equipo_local} vs {equipo_visita}"
+    enviados = 0
+
+    for fila in tabla_final:
+        stake_pct = float(fila.get("Stake_%", 0) or 0)
+        if stake_pct > 0:
+            fila_gs = [
+                fecha_ahora,
+                partido_txt,
+                competicion,
+                fila.get("Mercado", ""),
+                fila.get("Cuota_BetPlay", ""),
+                fila.get("Prob_Modelo_%", ""),
+                fila.get("EV_%", ""),
+                origen_puerta,
+                "APROBADO",
+            ]
+            try:
+                resp = requests.post(webhook_url, json={"row": fila_gs}, timeout=10)
+                if resp.status_code == 200:
+                    enviados += 1
+            except Exception as exc:
+                st.caption(f"Google Sheets aviso: {exc}")
+
+    return enviados
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
@@ -117,7 +169,7 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
                     if apellido.lower() in largo.lower():
                         k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
 
-        # 2. Normalización exacta de mercados de Fútbol BetPlay (cubre "Local (1) Fiorentina", "Ambos Equipos Marcarán - Sí", etc.)
+        # 2. Normalización exacta de mercados de Fútbol BetPlay
         if (
             k_low.startswith("local (1)")
             or k_low in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)")
@@ -147,7 +199,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
         ) and "victoria" not in k_low:
             k_clean = "Ambos Marcan (NO)"
         else:
-            # Goles por equipo: "Total de goles de Fiorentina - Más de 1.5" -> "Local Over 1.5 Goles"
             m_eq_ov = re.match(r"^total\s+de\s+goles\s+de\s+(.+?)\s*-\s*(?:más|mas|over)\s+de\s+(\d+(?:[.,]\d+)?)$", k_low)
             m_ov = re.match(r"^(?:más|mas|over)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
             m_un = re.match(r"^(?:menos|under)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
@@ -185,10 +236,6 @@ def _construir_tabla_calibrada(
     equipo_visita: str,
     competicion: str,
 ) -> list[dict]:
-    """
-    Construye la tabla de mercados aplicando la calibración del Módulo 1
-    (NBA vs Fútbol) antes de pasar a consejo_ia.py.
-    """
     if _construir_tabla_externa is not None:
         tabla_ext = _construir_tabla_externa(
             cuotas_leidas,
@@ -204,7 +251,6 @@ def _construir_tabla_calibrada(
     dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
     deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket")) else "futbol"
 
-    # Si simular_partido_hibrido ya devolvió una lista de filas calibradas, normalizar columnas y filtrar NBA
     if isinstance(probs_base, list):
         filas_sync = evaluar_todos_los_mercados(probs_base, cuotas_betplay=cuotas_leidas, movimientos=movimientos)
         tabla_lista = []
@@ -215,8 +261,6 @@ def _construir_tabla_calibrada(
 
             fila_norm = dict(f)
 
-            # Si el mercado ya está en cuotas_leidas pero evaluar_todos_los_mercados no lo cruzó,
-            # calcular su calibración directamente aquí sin tocar nucleo_montecarlo.py
             if (
                 fila_norm.get("Cuota_BetPlay") in ("", None, 0)
                 and mercado in cuotas_leidas
@@ -234,7 +278,6 @@ def _construir_tabla_calibrada(
                 fila_norm["Prob_Implicita_%"] = p_imp
                 fila_norm["EV_%"] = ev_d
 
-            # Blindaje contra falso positivo: evitar que 1X o X2 hereden por subcadena la cuota de Empate (X)
             if mercado in ("1X (Local o Empate)", "X2 (Visita o Empate)") and mercado in cuotas_leidas:
                 cuota_doble = float(cuotas_leidas[mercado])
                 p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
@@ -274,7 +317,6 @@ def _construir_tabla_calibrada(
         if prob_cruda is None:
             continue
 
-        # Regla de disciplina NBA: prohibido empate o doble oportunidad
         if deporte_norm == "nba" and any(x in mercado.lower() for x in ("empate", "(x)", "1x", "x2", "12")):
             continue
 
@@ -306,7 +348,6 @@ def _construir_tabla_calibrada(
 
 
 def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -> tuple[str, str]:
-    """Extrae el dictamen contextual y el nivel de confianza desde la salida de consejo_ia.py."""
     aud_up = (texto_auditoria or "").upper()
     ver_up = (texto_veredicto or "").upper()
 
@@ -335,7 +376,6 @@ def _enriquecer_tabla_con_kelly(
     dictamen: str,
     confianza: str,
 ) -> list[dict]:
-    """Calcula el Stake Kelly Blindado (Módulo 2) para cada fila apta de la tabla."""
     tabla_con_stake = []
     picks_candidatos = []
 
@@ -374,7 +414,6 @@ def _enriquecer_tabla_con_kelly(
             }
         tabla_con_stake.append(fila_out)
 
-    # Aplicar control de exposición diaria (máx. 4.0% de banca entre picks del día)
     aplicar_control_exposicion_diaria(picks_candidatos, banca_cop)
 
     for fila_out in tabla_con_stake:
@@ -487,7 +526,6 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
     with st.spinner("Consolidando cuotas, simulando 15.000 escenarios y auditando contexto..."):
         cuotas_leidas = _normalizar_nombres_cuotas(dict(cuotas_manuales), eq_loc, eq_vis)
 
-        # Extraer filas reales de la matriz ESPN para ambos equipos
         row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
         row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
         row_loc["nombre"] = eq_loc
@@ -540,10 +578,13 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
             if n_reg > 0:
                 st.caption(f"Bitácora: {n_reg} pick(s) guardado(s) en historial_picks.csv")
+                n_gs = _sincronizar_picks_google_sheets(comp_sel, eq_loc, eq_vis, tabla_final)
+                if n_gs > 0:
+                    puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+                    st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}].")
         except Exception as _e_bit:
             st.caption(f"Bitácora: sin registro ({_e_bit})")
 
-    # Construir resumen de stakes ejecutables para Telegram (texto plano sanitizado)
     stakes_activos = [
         f"- {r['Mercado']} @ {r['Cuota_BetPlay']} | Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
         for r in tabla_final
