@@ -61,13 +61,17 @@ def _sincronizar_picks_google_sheets(
     equipo_local: str,
     equipo_visita: str,
     tabla_final: list[dict],
+    dictamen: str = "",
+    confianza: str = "",
 ) -> int:
     webhook_url = _obtener_webhook_sheets()
     if not webhook_url:
         return 0
 
     origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-    fecha_ahora = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ahora = datetime.now()
+    fecha_txt = ahora.strftime("%d/%m/%Y")
+    hora_txt = ahora.strftime("%H:%M")
     partido_txt = f"{equipo_local} vs {equipo_visita}"
     enviados = 0
 
@@ -75,15 +79,21 @@ def _sincronizar_picks_google_sheets(
         stake_pct = float(fila.get("Stake_%", 0) or 0)
         if stake_pct > 0:
             fila_gs = [
-                fecha_ahora,
-                partido_txt,
+                fecha_txt,
+                hora_txt,
                 competicion,
+                partido_txt,
                 fila.get("Mercado", ""),
-                fila.get("Cuota_BetPlay", ""),
                 fila.get("Prob_Modelo_%", ""),
+                fila.get("Cuota_BetPlay", ""),
+                fila.get("Cuota_Justa", ""),
                 fila.get("EV_%", ""),
+                dictamen,
+                confianza.capitalize(),
+                fila.get("Stake_COP", "$0"),
                 origen_puerta,
-                "APROBADO",
+                "PENDIENTE",
+                "",
             ]
             try:
                 resp = requests.post(webhook_url, json={"row": fila_gs}, timeout=10)
@@ -578,7 +588,9 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
             if n_reg > 0:
                 st.caption(f"Bitácora: {n_reg} pick(s) guardado(s) en historial_picks.csv")
-                n_gs = _sincronizar_picks_google_sheets(comp_sel, eq_loc, eq_vis, tabla_final)
+                n_gs = _sincronizar_picks_google_sheets(
+                    comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
+                )
                 if n_gs > 0:
                     puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
                     st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}].")
