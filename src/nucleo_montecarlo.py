@@ -1,0 +1,486 @@
+import math
+import re
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from typing import Dict, Any, List, Tuple
+
+# Integración Módulo 1 (Calibración por deporte: NBA vs Fútbol)
+from lector_cuotas import calibrar_proyeccion, calibrar_probabilidad
+
+
+def es_baloncesto(competicion: str) -> bool:
+    c = (competicion or "").lower()
+    return any(k in c for k in ("nba", "baloncesto", "basketball", "euroliga", "wnba", "acb"))
+
+
+def normal_cdf(x: float, mu: float, sigma: float) -> float:
+    return 0.5 * (1.0 + math.erf((x - mu) / (sigma * math.sqrt(2.0))))
+
+
+def simular_partido_hibrido(
+    competicion: str,
+    datos_local: Dict[str, Any],
+    datos_visita: Dict[str, Any],
+    inteligencia: Dict[str, Any],
+    cuotas_betplay: Dict[str, float],
+    movimientos: Dict[str, str],
+    ajuste_ataque_local: float = 1.0,
+    ajuste_ataque_visita: float = 1.0,
+    n_simulaciones: int = 15000
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    if es_baloncesto(competicion):
+        return _simular_nba(
+            datos_local, datos_visita, inteligencia,
+            cuotas_betplay, movimientos,
+            ajuste_ataque_local, ajuste_ataque_visita, n_simulaciones
+        )
+    return _simular_futbol(
+        datos_local, datos_visita, inteligencia,
+        cuotas_betplay, movimientos,
+        ajuste_ataque_local, ajuste_ataque_visita, n_simulaciones
+    )
+
+
+def _extraer_lineas_referencia_nba(cuotas_betplay: Dict[str, float]) -> Tuple[Any, Any]:
+    """Detecta línea de total y hándicap local desde las cuotas pegadas para calibrar."""
+    linea_total = None
+    handicap_local = None
+    for k in (cuotas_betplay or {}).keys():
+        kl = str(k).lower()
+        m = re.search(r"([+-]?\d+(?:[.,]\d+)?)", kl)
+        if not m:
+            continue
+        val = float(m.group(1).replace(",", "."))
+        if any(w in kl for w in ("más de", "mas de", "menos de", "over", "under")) and val > 150:
+            linea_total = val
+        elif ("handicap" in kl or "hándicap" in kl) and "local" in kl and abs(val) < 40:
+            handicap_local = val
+    return linea_total, handicap_local
+
+
+def _simular_nba(
+    datos_local: Dict[str, Any],
+    datos_visita: Dict[str, Any],
+    inteligencia: Dict[str, Any],
+    cuotas_betplay: Dict[str, float],
+    movimientos: Dict[str, str],
+    ajuste_ataque_local: float,
+    ajuste_ataque_visita: float,
+    n_simulaciones: int
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    rng = np.random.default_rng(42)
+
+    def _norm_pts_nba(val, default=114.0):
+        v = float(val or default)
+        if v > 160.0:
+            # Si viene acumulado de temporada (ej. 1866 pts en ~17 juegos), normalizar a promedio/partido
+            pj_est = max(1.0, round(v / 114.0))
+            return v / pj_est
+        return v
+
+    pf_loc = _norm_pts_nba(datos_local.get("indice_ataque_local") or datos_local.get("gf_hibrido") or datos_local.get("gf_prom"), 114.0)
+    pc_loc = _norm_pts_nba(datos_local.get("indice_defensa_local") or datos_local.get("gc_hibrido") or datos_local.get("gc_prom"), 113.0)
+    pf_vis = _norm_pts_nba(datos_visita.get("indice_ataque_visita") or datos_visita.get("gf_hibrido") or datos_visita.get("gf_prom"), 112.5)
+    pc_vis = _norm_pts_nba(datos_visita.get("indice_defensa_visita") or datos_visita.get("gc_hibrido") or datos_visita.get("gc_prom"), 114.0)
+
+    # Ajuste por bajas reportadas en ESPN NBA
+    bajas_loc = inteligencia.get("local", {}).get("bajas", [])
+    bajas_vis = inteligencia.get("visita", {}).get("bajas", [])
+    penalizacion_loc = min(0.08, 0.015 * sum(1 for b in bajas_loc if "out" in b.lower()))
+    penalizacion_vis = min(0.08, 0.015 * sum(1 for b in bajas_vis if "out" in b.lower()))
+
+    # Proyección de puntos esperados con ventaja local NBA (+2.4 pts)
+    pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - penalizacion_loc)
+    pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - penalizacion_vis)
+
+    # CALIBRACIÓN MÓDULO 1 (Perfil NBA: máx 6.5% desviación en total, máx 7.5 pts en margen)
+    linea_total_ref, handicap_loc_ref = _extraer_lineas_referencia_nba(cuotas_betplay)
+    total_calibrado = calibrar_proyeccion(
+        proyeccion_cruda=pts_esp_loc_crudo + pts_esp_vis_crudo,
+        linea_mercado=linea_total_ref,
+        tipo_mercado="total",
+        deporte="nba",
+    )
+    margen_linea_ref = -handicap_loc_ref if handicap_loc_ref is not None else None
+    margen_calibrado = calibrar_proyeccion(
+        proyeccion_cruda=pts_esp_loc_crudo - pts_esp_vis_crudo,
+        linea_mercado=margen_linea_ref,
+        tipo_mercado="margen",
+        deporte="nba",
+    )
+    pts_esp_loc = (total_calibrado + margen_calibrado) / 2.0
+    pts_esp_vis = (total_calibrado - margen_calibrado) / 2.0
+
+    # Simulación Normal correlacionada por ritmo (correlación 0.20 entre anotación de ambos equipos)
+    sigma_equipo = 11.2
+    cov = [[sigma_equipo**2, 0.20 * sigma_equipo**2], [0.20 * sigma_equipo**2, sigma_equipo**2]]
+    muestras = rng.multivariate_normal([pts_esp_loc, pts_esp_vis], cov, size=n_simulaciones)
+
+    pts_l = muestras[:, 0]
+    pts_v = muestras[:, 1]
+    diff = pts_l - pts_v
+    totales = pts_l + pts_v
+
+    # En NBA no hay empates; en prórroga el local conserva ~52% de resolución
+    prob_loc = float(np.mean(diff > 0.5) + 0.52 * np.mean(np.abs(diff) <= 0.5))
+    prob_vis = 1.0 - prob_loc
+
+    mercados_prob: List[Tuple[str, float]] = [
+        ("Ganador Local (Incl. Prórroga)", prob_loc),
+        ("Ganador Visita (Incl. Prórroga)", prob_vis),
+    ]
+
+    loc_nombre = (datos_local.get("nombre") or datos_local.get("equipo") or inteligencia.get("local", {}).get("nombre") or "").lower().strip()
+    vis_nombre = (datos_visita.get("nombre") or datos_visita.get("equipo") or inteligencia.get("visita", {}).get("nombre") or "").lower().strip()
+    loc_tokens = [t for t in re.split(r"\W+", loc_nombre) if len(t) >= 4]
+    vis_tokens = [t for t in re.split(r"\W+", vis_nombre) if len(t) >= 4]
+
+    def _es_local(s: str) -> bool:
+        return "local" in s or any(t in s for t in loc_tokens)
+
+    def _es_visita(s: str) -> bool:
+        return "visita" in s or any(t in s for t in vis_tokens)
+
+    for nombre_m in (cuotas_betplay or {}).keys():
+        if nombre_m in ("Ganador Local (Incl. Prórroga)", "Ganador Visita (Incl. Prórroga)"):
+            continue
+        nl = nombre_m.lower()
+
+        if "handicap" in nl or "hándicap" in nl or re.search(r"\([+-]?\d+(?:[.,]\d+)?\)", nl):
+            m_h = re.search(r"([+-]?\d+(?:[.,]\d+)?)", nl)
+            if m_h:
+                linea = float(m_h.group(1).replace(",", "."))
+                if _es_visita(nl) and not _es_local(nl):
+                    mercados_prob.append((nombre_m, float(np.mean((-diff + linea) > 0))))
+                else:
+                    mercados_prob.append((nombre_m, float(np.mean((diff + linea) > 0))))
+                continue
+
+        if "margen" in nl or re.search(r"\d+\s*-\s*\d+", nl) or "26 o más" in nl or "26 o mas" in nl or "26+" in nl:
+            if _es_local(nl) and not _es_visita(nl):
+                cond_equipo = diff > 0
+            elif _es_visita(nl) and not _es_local(nl):
+                cond_equipo = diff < 0
+            else:
+                cond_equipo = np.ones_like(diff, dtype=bool)
+
+            m_rango = re.search(r"(\d+)\s*-\s*(\d+)", nl)
+            if m_rango:
+                lo, hi = float(m_rango.group(1)), float(m_rango.group(2))
+                prob_m = float(np.mean(cond_equipo & (np.abs(diff) >= lo - 0.5) & (np.abs(diff) <= hi + 0.5)))
+                mercados_prob.append((nombre_m, prob_m))
+                continue
+
+            m_plus = re.search(r"(\d+)\s*(?:\+|o más|o mas)", nl)
+            if m_plus:
+                lo = float(m_plus.group(1))
+                prob_m = float(np.mean(cond_equipo & (np.abs(diff) >= lo - 0.5)))
+                mercados_prob.append((nombre_m, prob_m))
+                continue
+
+        es_over = any(k in nl for k in ("más de", "mas de", "over"))
+        es_under = any(k in nl for k in ("menos de", "under"))
+        if es_over or es_under:
+            nums = re.findall(r"\d{2,3}(?:[.,]\d+)?", nombre_m)
+            if nums:
+                linea_pts = float(nums[-1])
+                if _es_local(nl) and not _es_visita(nl):
+                    serie = pts_l
+                elif _es_visita(nl) and not _es_local(nl):
+                    serie = pts_v
+                elif linea_pts < 160.0:
+                    serie = pts_l if abs(linea_pts - pts_esp_loc) <= abs(linea_pts - pts_esp_vis) else pts_v
+                else:
+                    serie = totales
+
+                prob_ou = float(np.mean(serie > linea_pts)) if es_over else float(np.mean(serie < linea_pts))
+                mercados_prob.append((nombre_m, prob_ou))
+                continue
+
+    total_justo = round((pts_esp_loc + pts_esp_vis) * 2) / 2.0
+    if not any(any(k in m.lower() for k in ("over", "under", "más de", "mas de", "menos de")) for m, _ in mercados_prob):
+        mercados_prob.append((f"Total Más de {total_justo} Pts", float(np.mean(totales > total_justo))))
+        mercados_prob.append((f"Total Menos de {total_justo} Pts", float(np.mean(totales < total_justo))))
+
+    tabla = []
+    for nombre, prob in mercados_prob:
+        prob_cruda_pct = min(97.0, max(3.0, prob * 100.0))
+        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+        if cuota_bp is not None:
+            prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
+                prob_modelo_cruda=prob_cruda_pct,
+                cuota_betplay=cuota_bp,
+                deporte="nba",
+            )
+            prob_final_pct = prob_cal_pct
+            ev_final = ev_pct
+        else:
+            prob_final_pct = round(prob_cruda_pct, 1)
+            cuota_justa = round(100.0 / max(prob_final_pct, 1.0), 2)
+            ev_final = ""
+
+        tabla.append({
+            "Mercado": nombre,
+            "Prob_Modelo_%": prob_final_pct,
+            "Cuota_Justa": cuota_justa,
+            "Cuota_BetPlay": cuota_bp if cuota_bp else "",
+            "EV_%": ev_final,
+            "Señal_Mercado": movimientos.get(nombre, "Estable"),
+        })
+
+    meta = {
+        "motor": "NBA_Normal_Bivariada_Pace",
+        "pts_esperados_local": round(pts_esp_loc, 1),
+        "pts_esperados_visita": round(pts_esp_vis, 1),
+        "total_proyectado": round(pts_esp_loc + pts_esp_vis, 1),
+        "spread_proyectado_local": round(pts_esp_vis - pts_esp_loc, 1),
+    }
+    return tabla, meta
+
+
+def _simular_futbol(
+    datos_local: Dict[str, Any],
+    datos_visita: Dict[str, Any],
+    inteligencia: Dict[str, Any],
+    cuotas_betplay: Dict[str, float],
+    movimientos: Dict[str, str],
+    ajuste_ataque_local: float,
+    ajuste_ataque_visita: float,
+    n_simulaciones: int
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    rng = np.random.default_rng(42)
+
+    gf_l = float(datos_local.get("gf_hibrido", datos_local.get("gf_prom", 1.35)))
+    gc_l = float(datos_local.get("gc_hibrido", datos_local.get("gc_prom", 1.05)))
+    gf_v = float(datos_visita.get("gf_hibrido", datos_visita.get("gf_prom", 1.10)))
+    gc_v = float(datos_visita.get("gc_hibrido", datos_visita.get("gc_prom", 1.30)))
+
+    tipo = (inteligencia.get("tipo_partido") or "").lower()
+    factor_ritmo = 0.90 if any(k in tipo for k in ("cuadrangular", "final", "semifinal", "playoff", "eliminatoria")) else 1.0
+
+    lambda_l_crudo = max(0.25, (gf_l + gc_v) / 2.0 * 1.08 * ajuste_ataque_local * factor_ritmo)
+    lambda_v_crudo = max(0.20, (gf_v + gc_l) / 2.0 * 0.94 * ajuste_ataque_visita * factor_ritmo)
+
+    # CALIBRACIÓN MÓDULO 1 (Perfil Fútbol: absoluto en goles, piso 0.15)
+    lambda_l = calibrar_proyeccion(
+        proyeccion_cruda=lambda_l_crudo,
+        linea_mercado=None,
+        tipo_mercado="total",
+        deporte="futbol",
+    )
+    lambda_v = calibrar_proyeccion(
+        proyeccion_cruda=lambda_v_crudo,
+        linea_mercado=None,
+        tipo_mercado="total",
+        deporte="futbol",
+    )
+
+    forma_gamma = 14.0
+    ritmo_l = rng.gamma(forma_gamma, lambda_l / forma_gamma, size=n_simulaciones)
+    ritmo_v = rng.gamma(forma_gamma, lambda_v / forma_gamma, size=n_simulaciones)
+
+    goles_l = rng.poisson(ritmo_l)
+    goles_v = rng.poisson(ritmo_v)
+    totales = goles_l + goles_v
+
+    definiciones = [
+        ("Local (1)", np.mean(goles_l > goles_v)),
+        ("Empate (X)", np.mean(goles_l == goles_v)),
+        ("Visita (2)", np.mean(goles_v > goles_l)),
+        ("1X (Local o Empate)", np.mean(goles_l >= goles_v)),
+        ("X2 (Visita o Empate)", np.mean(goles_v >= goles_l)),
+        ("12 (Cualquiera Gana)", np.mean(goles_l != goles_v)),
+        ("Over 1.5 Goles", np.mean(totales > 1.5)),
+        ("Under 1.5 Goles", np.mean(totales < 1.5)),
+        ("Over 2.5 Goles", np.mean(totales > 2.5)),
+        ("Under 2.5 Goles", np.mean(totales < 2.5)),
+        ("Over 3.5 Goles", np.mean(totales > 3.5)),
+        ("Under 3.5 Goles", np.mean(totales < 3.5)),
+        ("Ambos Marcan (SI)", np.mean((goles_l > 0) & (goles_v > 0))),
+        ("Ambos Marcan (NO)", np.mean((goles_l == 0) | (goles_v == 0))),
+    ]
+
+    tabla = []
+    for nombre, p in definiciones:
+        prob_cruda_pct = min(97.0, max(3.0, float(p) * 100.0))
+        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+        if cuota_bp is not None:
+            prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
+                prob_modelo_cruda=prob_cruda_pct,
+                cuota_betplay=cuota_bp,
+                deporte="futbol",
+            )
+            prob_final_pct = prob_cal_pct
+            ev_final = ev_pct
+        else:
+            prob_final_pct = round(prob_cruda_pct, 1)
+            cuota_justa = round(100.0 / max(prob_final_pct, 1.0), 2)
+            ev_final = ""
+
+        tabla.append({
+            "Mercado": nombre,
+            "Prob_Modelo_%": prob_final_pct,
+            "Cuota_Justa": cuota_justa,
+            "Cuota_BetPlay": cuota_bp if cuota_bp else "",
+            "EV_%": ev_final,
+            "Señal_Mercado": movimientos.get(nombre, "Estable"),
+        })
+
+    meta = {
+        "motor": "Fútbol_Gamma_Poisson_70_30",
+        "goles_esperados_local": round(lambda_l, 2),
+        "goles_esperados_visita": round(lambda_v, 2),
+        "goles_esperados_totales": round(lambda_l + lambda_v, 2),
+        "factor_ritmo_instancia": factor_ritmo,
+    }
+    return tabla, meta
+
+
+def cargar_matriz(ruta_csv: str = "") -> pd.DataFrame:
+    ruta = Path(ruta_csv) if ruta_csv else Path(__file__).resolve().parent.parent / "datos" / "matriz_rendimiento.csv"
+    if not ruta.exists():
+        raise FileNotFoundError(f"No existe la matriz en {ruta}")
+    with open(ruta, "r", encoding="utf-8-sig") as f:
+        linea1 = f.readline()
+    sep = ";" if ";" in linea1 else ","
+    df = pd.read_csv(ruta, sep=sep, encoding="utf-8-sig")
+    df.columns = [c.replace("\ufeff", "").strip() for c in df.columns]
+    if "media_recibida" in df.columns and "gf_prom" not in df.columns:
+        df = df.rename(columns={"media_recibida": "gf_prom"})
+    mask_bk = df["deporte"].astype(str).str.contains("BALONCESTO|BASKET|NBA", na=False)
+    for col_pts in ("media_recibida", "indice_ataque_local", "indice_defensa_local", "indice_ataque_visita", "indice_defensa_visita", "gf_prom", "gc_prom"):
+        if col_pts in df.columns:
+            s = pd.to_numeric(df.loc[mask_bk, col_pts], errors="coerce")
+            over = s > 160.0
+            if over.any():
+                pj_div = (s[over] / 114.0).round().clip(lower=1.0)
+                df.loc[over[over].index, col_pts] = (s[over] / pj_div).round(2)
+    return df
+
+
+def ejecutar_simulacion_montecarlo(*args, **kwargs):
+    """Puente universal compatible con llamadas posicionales o por nombre desde panel_control.py"""
+    if kwargs:
+        competicion = kwargs.get("competicion") or kwargs.get("liga") or ""
+        datos_local = kwargs.get("datos_local") or kwargs.get("local") or {}
+        datos_visita = kwargs.get("datos_visita") or kwargs.get("visita") or {}
+        if isinstance(datos_local, str):
+            datos_local = {"nombre": datos_local}
+        if isinstance(datos_visita, str):
+            datos_visita = {"nombre": datos_visita}
+        inteligencia = kwargs.get("inteligencia") or kwargs.get("contexto") or {}
+        cuotas_betplay = kwargs.get("cuotas_betplay") or kwargs.get("cuotas") or {}
+        movimientos = kwargs.get("movimientos") or {}
+        aj_l = float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))
+        aj_v = float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))
+        raw_l = float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))
+        raw_v = float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))
+        aj_l = (1.0 + raw_l / 100.0) if abs(raw_l) > 2.5 or raw_l == 0 else raw_l
+        aj_v = (1.0 + raw_v / 100.0) if abs(raw_v) > 2.5 or raw_v == 0 else raw_v
+        n_sim = int(kwargs.get("n_simulaciones", kwargs.get("simulaciones", 15000)))
+        return simular_partido_hibrido(
+            competicion, datos_local, datos_visita, inteligencia,
+            cuotas_betplay, movimientos, aj_l, aj_v, n_sim
+        )
+
+    # Llamadas posicionales
+    if len(args) >= 2 and isinstance(args[0], str):
+        return simular_partido_hibrido(*args)
+    if len(args) >= 4 and isinstance(args[0], dict):
+        return simular_partido_hibrido("", args[0], args[1], args[2], args[3], args[4] if len(args) > 4 else {})
+    if len(args) >= 2 and isinstance(args[0], pd.DataFrame):
+        return simular_partido_hibrido("", args[1], args[2], {}, {}, {})
+
+    return simular_partido_hibrido("", {}, {}, {}, {}, {})
+
+
+def _buscar_cuota_flexible(nombre_mercado: str, cuotas_betplay: dict):
+    import unicodedata
+    if not cuotas_betplay or not nombre_mercado:
+        return None
+    if nombre_mercado in cuotas_betplay:
+        return cuotas_betplay[nombre_mercado]
+
+    def _norm(s: str) -> str:
+        s = unicodedata.normalize("NFKD", str(s).lower())
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))
+        s = s.replace("más de", "mas de").replace("over", "mas de").replace("under", "menos de")
+        s = s.replace("pts", "puntos").replace("prorroga", "pro")
+        s = re.sub(r"[^a-z0-9.,+\-\s]", " ", s)
+        return re.sub(r"\s+", " ", s).strip()
+
+    nm = _norm(nombre_mercado)
+    norm_map = {_norm(k): v for k, v in cuotas_betplay.items()}
+    if nm in norm_map:
+        return norm_map[nm]
+
+    # Alias comunes de Local / Visita / Empate / Totales
+    if "ganador local" in nm or "local (1)" in nm or nm == "local" or nm == "1":
+        for nk, v in norm_map.items():
+            if any(nk == k for k in ("ganador local", "local (1)", "local", "1", "1x2 1", "gana local")):
+                return v
+    if "ganador visita" in nm or "visita (2)" in nm or nm == "visita" or nm == "2":
+        for nk, v in norm_map.items():
+            if any(nk == k for k in ("ganador visita", "visita (2)", "visita", "2", "1x2 2", "gana visita")):
+                return v
+    if "empate" in nm or "(x)" in nm or nm == "x":
+        for nk, v in norm_map.items():
+            if "empate" in nk or "(x)" in nk or nk == "x":
+                return v
+
+    # Coincidencia por línea numérica + dirección (mas/menos o handicap +/-)
+    nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nm)
+    if nums:
+        num = nums[-1].replace(",", ".")
+        for nk, v in norm_map.items():
+            k_nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nk)
+            if k_nums and k_nums[-1].replace(",", ".") == num:
+                if ("mas de" in nm and "mas de" in nk) or ("menos de" in nm and "menos de" in nk):
+                    return v
+                if ("handicap" in nm or "x" in nm or "(" in nm) and ("handicap" in nk or "x" in nk or "(" in nk):
+                    if ("local" in nm and "local" in nk) or ("visita" in nm and "visita" in nk) or ("local" not in nm and "visita" not in nm):
+                        return v
+    return None
+
+
+def evaluar_todos_los_mercados(probs_o_sim, cuotas_betplay: dict = None, movimientos: dict = None, *args, **kwargs):
+    cuotas_betplay = cuotas_betplay or {}
+    movimientos = movimientos or {}
+
+    if isinstance(probs_o_sim, list):
+        tabla_actualizada = []
+        for fila in probs_o_sim:
+            f = dict(fila)
+            nombre = f.get("Mercado", "")
+            prob = float(f.get("Prob_Modelo_%", 0)) / 100.0
+            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+            if cuota_bp is not None:
+                f["Cuota_BetPlay"] = float(cuota_bp)
+                f["EV_%"] = round((prob * float(cuota_bp) - 1.0) * 100.0, 2) if prob > 0 else ""
+            if nombre in movimientos:
+                f["Señal_Mercado"] = movimientos[nombre]
+            tabla_actualizada.append(f)
+        return tabla_actualizada
+
+    if isinstance(probs_o_sim, dict):
+        tabla = []
+        for nombre, p in probs_o_sim.items():
+            if not isinstance(p, (int, float)):
+                continue
+            prob = float(p) / 100.0 if p > 1.0 else float(p)
+            prob = min(0.97, max(0.03, prob))
+            cuota_justa = round(1.0 / prob, 2)
+            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+            ev_pct = round((prob * cuota_bp - 1.0) * 100.0, 2) if cuota_bp else None
+            tabla.append({
+                "Mercado": nombre,
+                "Prob_Modelo_%": round(prob * 100.0, 1),
+                "Cuota_Justa": cuota_justa,
+                "Cuota_BetPlay": cuota_bp if cuota_bp else "",
+                "EV_%": ev_pct if ev_pct is not None else "",
+                "Señal_Mercado": movimientos.get(nombre, "Estable"),
+            })
+        return tabla
+
+    return []

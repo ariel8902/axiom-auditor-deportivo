@@ -1,0 +1,20 @@
+# Credenciales y llaves privadas
+.env
+*.env
+
+# Respaldos, cachés y temporales
+__pycache__/
+*.py[cod]
+*.bak*
+backup_seguro/
+backups_*/
+
+# Datos locales y bitácoras personales (opcional: quita estas 2 líneas si quieres respaldar tu CSV en repo privado)
+datos/
+historial_picks.csv
+
+# Entornos virtuales y sistema
+venv/
+.venv/
+.DS_Store
+Thumbs.db

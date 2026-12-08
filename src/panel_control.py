@@ -1,0 +1,569 @@
+REGLA_AUDITORIA_DISCIPLINA = """En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. En Fútbol se auditan mercados principales y secundarios (1X2, Goles, 1X/X2/12, BTTS, DNB). Aprueba HASTA 2 OPCIONES independientes en un mismo partido ÚNICAMENTE si cada una supera Probabilidad >= 65%, Cuota >= 1.45 y EV > 0; si solo 1 cumple, muestra solo 1; si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."""
+
+import io
+import json
+import re
+import tempfile
+import pandas as pd
+import streamlit as st
+from PIL import Image, ImageGrab
+
+# Importar Módulo 1 (Calibración) y Módulo 2 (Kelly Blindado + Sanitizador Telegram)
+from lector_cuotas import calibrar_probabilidad
+from gestion_stake import (
+    calcular_stake_kelly,
+    aplicar_control_exposicion_diaria,
+    sanitizar_texto_plano,
+)
+
+# Compatibilidad si lector_cuotas.py conservó o no las funciones antiguas
+try:
+    from lector_cuotas import parsear_cuotas_texto as _parsear_externo
+except ImportError:
+    _parsear_externo = None
+
+try:
+    from lector_cuotas import construir_tabla_desde_cuotas as _construir_tabla_externa
+except ImportError:
+    _construir_tabla_externa = None
+
+from ingesta_deportiva import (
+    LIGAS_SOPORTADAS,
+    sincronizar_todas_las_ligas,
+    obtener_inteligencia_completa_partido,
+)
+from nucleo_montecarlo import (
+    cargar_matriz,
+    ejecutar_simulacion_montecarlo,
+    evaluar_todos_los_mercados,
+)
+from consejo_ia import (
+    consultar_consejo_ia,
+    enviar_alerta_telegram,
+)
+
+
+def _parsear_cuotas_texto(texto_raw: str) -> dict:
+    if _parsear_externo is not None:
+        res_ext = _parsear_externo(texto_raw)
+        if res_ext:
+            return res_ext
+
+    if not isinstance(texto_raw, str) or not texto_raw.strip():
+        return {}
+    s = texto_raw.strip()
+    m_json = re.search(r"\{.*\}", s, flags=re.DOTALL)
+    if m_json:
+        try:
+            data = json.loads(m_json.group(0))
+            if isinstance(data, dict) and "cuotas" in data and isinstance(data["cuotas"], dict):
+                data = data["cuotas"]
+            out_j = {}
+            for k, v in data.items():
+                try:
+                    val = float(str(v).replace(",", "."))
+                    if val > 1.0:
+                        out_j[str(k).strip()] = val
+                except Exception:
+                    pass
+            if out_j:
+                return out_j
+        except Exception:
+            pass
+
+    out = {}
+    for linea in s.splitlines():
+        l = linea.strip().lstrip("-*•").strip()
+        if not l:
+            continue
+        m = re.match(r"^(.+?)\s*(?:[:=|@]|->)\s*(\d+(?:[.,]\d+)?)\s*$", l)
+        if m:
+            clave = m.group(1).strip()
+            try:
+                cuota = float(m.group(2).replace(",", "."))
+                if cuota > 1.0 and clave:
+                    out[clave] = cuota
+            except Exception:
+                pass
+    return out
+
+
+def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
+    alias_nba = {
+        "Los Angeles Lakers": "LA Lakers",
+        "Los Angeles Clippers": "LA Clippers",
+        "New York Knicks": "NY Knicks",
+        "New Orleans Pelicans": "NO Pelicans",
+        "San Antonio Spurs": "SA Spurs",
+        "Golden State Warriors": "GS Warriors",
+        "Oklahoma City Thunder": "OKC Thunder",
+    }
+    loc_low = eq_loc.strip().lower()
+    vis_low = eq_vis.strip().lower()
+
+    cuotas_norm = {}
+    for k, v in cuotas.items():
+        k_clean = str(k).strip()
+        k_low = k_clean.lower()
+
+        # 1. Alias NBA existentes (intactos)
+        for largo, corto in alias_nba.items():
+            if largo.lower() in k_low:
+                k_clean = re.sub(re.escape(largo), corto, k_clean, flags=re.IGNORECASE)
+        for eq_panel in (eq_loc, eq_vis):
+            apellido = eq_panel.split()[-1]
+            if apellido.lower() in k_clean.lower() and eq_panel not in k_clean:
+                for largo in alias_nba:
+                    if apellido.lower() in largo.lower():
+                        k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
+
+        # 2. Normalización exacta de mercados de Fútbol BetPlay (cubre "Local (1) Fiorentina", "Ambos Equipos Marcarán - Sí", etc.)
+        if (
+            k_low.startswith("local (1)")
+            or k_low in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)")
+        ):
+            k_clean = "Local (1)"
+        elif k_low.startswith("empate (x)") or k_low in ("x", "empate", "draw"):
+            k_clean = "Empate (X)"
+        elif (
+            k_low.startswith("visita (2)")
+            or k_low in ("2", "visita", "visitante", f"gana {vis_low}", vis_low, f"{vis_low} (2)")
+        ):
+            k_clean = "Visita (2)"
+        elif k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad 1x", f"doble oportunidad {loc_low} o empate"):
+            k_clean = "1X (Local o Empate)"
+        elif k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad x2", f"doble oportunidad {vis_low} o empate"):
+            k_clean = "X2 (Visita o Empate)"
+        elif k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad 12"):
+            k_clean = "12 (Cualquiera Gana)"
+        elif (
+            ("ambos" in k_low and ("marcar" in k_low or "anot" in k_low) and ("si" in k_low or "sí" in k_low))
+            or k_low in ("btts si", "btts sí", "ambos marcan (si)", "ambos marcan (sí)")
+        ) and "victoria" not in k_low:
+            k_clean = "Ambos Marcan (SI)"
+        elif (
+            ("ambos" in k_low and ("marcar" in k_low or "anot" in k_low) and "no" in k_low)
+            or k_low in ("btts no", "ambos marcan (no)")
+        ) and "victoria" not in k_low:
+            k_clean = "Ambos Marcan (NO)"
+        else:
+            # Goles por equipo: "Total de goles de Fiorentina - Más de 1.5" -> "Local Over 1.5 Goles"
+            m_eq_ov = re.match(r"^total\s+de\s+goles\s+de\s+(.+?)\s*-\s*(?:más|mas|over)\s+de\s+(\d+(?:[.,]\d+)?)$", k_low)
+            m_ov = re.match(r"^(?:más|mas|over)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
+            m_un = re.match(r"^(?:menos|under)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
+            if m_eq_ov:
+                eq_txt = m_eq_ov.group(1).strip()
+                ln_txt = m_eq_ov.group(2).replace(",", ".")
+                if loc_low in eq_txt or eq_txt in loc_low:
+                    k_clean = f"Local Over {ln_txt} Goles"
+                elif vis_low in eq_txt or eq_txt in vis_low:
+                    k_clean = f"Visita Over {ln_txt} Goles"
+            elif m_ov:
+                k_clean = f"Over {m_ov.group(1).replace(',', '.')} Goles"
+            elif m_un:
+                k_clean = f"Under {m_un.group(1).replace(',', '.')} Goles"
+
+        cuotas_norm[k_clean] = v
+    return cuotas_norm
+
+
+def _extraer_linea_limpia(mercado: str) -> float:
+    m = str(mercado or "").lower()
+    tiene_linea = any(k in m for k in ("over", "under", "más", "mas", "menos", "handicap", "hándicap", "margen"))
+    if not tiene_linea:
+        return 0.0
+    match = re.search(r"[-+]?\d*\.?\d+", m)
+    return float(match.group()) if match else 0.0
+
+
+def _construir_tabla_calibrada(
+    cuotas_leidas: dict,
+    probs_base,
+    meta: dict,
+    movimientos: dict,
+    equipo_local: str,
+    equipo_visita: str,
+    competicion: str,
+) -> list[dict]:
+    """
+    Construye la tabla de mercados aplicando la calibración del Módulo 1
+    (NBA vs Fútbol) antes de pasar a consejo_ia.py.
+    """
+    if _construir_tabla_externa is not None:
+        tabla_ext = _construir_tabla_externa(
+            cuotas_leidas,
+            probs_base=probs_base,
+            meta=meta,
+            movimientos=movimientos,
+            equipo_local=equipo_local,
+            equipo_visita=equipo_visita,
+        )
+        if tabla_ext:
+            return tabla_ext
+
+    dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
+    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket")) else "futbol"
+
+    # Si simular_partido_hibrido ya devolvió una lista de filas calibradas, normalizar columnas y filtrar NBA
+    if isinstance(probs_base, list):
+        filas_sync = evaluar_todos_los_mercados(probs_base, cuotas_betplay=cuotas_leidas, movimientos=movimientos)
+        tabla_lista = []
+        for f in filas_sync:
+            mercado = str(f.get("Mercado", ""))
+            if deporte_norm == "nba" and any(x in mercado.lower() for x in ("empate", "(x)", "1x", "x2", "12")):
+                continue
+
+            fila_norm = dict(f)
+
+            # Si el mercado ya está en cuotas_leidas pero evaluar_todos_los_mercados no lo cruzó,
+            # calcular su calibración directamente aquí sin tocar nucleo_montecarlo.py
+            if (
+                fila_norm.get("Cuota_BetPlay") in ("", None, 0)
+                and mercado in cuotas_leidas
+                and fila_norm.get("Prob_Modelo_%") not in ("", None)
+            ):
+                cuota_directa = float(cuotas_leidas[mercado])
+                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
+                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
+                    cuota_betplay=cuota_directa,
+                    deporte=deporte_norm,
+                )
+                fila_norm["Cuota_BetPlay"] = round(cuota_directa, 2)
+                fila_norm["Cuota_Justa"] = c_justa
+                fila_norm["Prob_Modelo_%"] = p_cal
+                fila_norm["Prob_Implicita_%"] = p_imp
+                fila_norm["EV_%"] = ev_d
+
+            # Blindaje contra falso positivo: evitar que 1X o X2 hereden por subcadena la cuota de Empate (X)
+            if mercado in ("1X (Local o Empate)", "X2 (Visita o Empate)") and mercado in cuotas_leidas:
+                cuota_doble = float(cuotas_leidas[mercado])
+                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
+                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
+                    cuota_betplay=cuota_doble,
+                    deporte=deporte_norm,
+                )
+                fila_norm["Cuota_BetPlay"] = round(cuota_doble, 2)
+                fila_norm["Cuota_Justa"] = c_justa
+                fila_norm["Prob_Modelo_%"] = p_cal
+                fila_norm["Prob_Implicita_%"] = p_imp
+                fila_norm["EV_%"] = ev_d
+
+            cuota_val = fila_norm.get("Cuota_BetPlay", "")
+            prob_imp = round(100.0 / float(cuota_val), 2) if cuota_val not in ("", None, 0) else 0.0
+            equipo_ref = (
+                equipo_local
+                if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
+                else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
+            )
+            fila_norm.setdefault("Equipo", equipo_ref)
+            fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
+            fila_norm["Prob_Implicita_%"] = prob_imp
+            tabla_lista.append(fila_norm)
+        tabla_lista.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
+        return tabla_lista
+
+    tabla = []
+    for mercado, cuota in cuotas_leidas.items():
+        prob_cruda = probs_base.get(mercado)
+        if prob_cruda is None:
+            for k_p, v_p in probs_base.items():
+                if k_p.strip().lower() == mercado.strip().lower():
+                    prob_cruda = v_p
+                    break
+
+        if prob_cruda is None:
+            continue
+
+        # Regla de disciplina NBA: prohibido empate o doble oportunidad
+        if deporte_norm == "nba" and any(x in mercado.lower() for x in ("empate", "(x)", "1x", "x2", "12")):
+            continue
+
+        prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
+            prob_modelo_cruda=prob_cruda,
+            cuota_betplay=cuota,
+            deporte=deporte_norm,
+        )
+
+        equipo_ref = (
+            equipo_local
+            if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
+            else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
+        )
+
+        tabla.append({
+            "Equipo": equipo_ref,
+            "Mercado": mercado,
+            "Linea": _extraer_linea_limpia(mercado),
+            "Cuota_BetPlay": round(float(cuota), 2),
+            "Cuota_Justa": cuota_justa,
+            "Prob_Modelo_%": prob_cal_pct,
+            "Prob_Implicita_%": prob_imp_pct,
+            "EV_%": ev_pct,
+        })
+
+    tabla.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
+    return tabla
+
+
+def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -> tuple[str, str]:
+    """Extrae el dictamen contextual y el nivel de confianza desde la salida de consejo_ia.py."""
+    aud_up = (texto_auditoria or "").upper()
+    ver_up = (texto_veredicto or "").upper()
+
+    if "BLOQUEA" in aud_up or "RECHAZA" in aud_up or "NO OPERAR" in ver_up:
+        dictamen = "BLOQUEA"
+    elif "CON RIESGO" in aud_up or "RIESGO" in aud_up:
+        dictamen = "RESPALDA CON RIESGO"
+    else:
+        dictamen = "RESPALDA"
+
+    if "MEDIA-ALTA" in ver_up or "MEDIA ALTA" in ver_up:
+        confianza = "media-alta"
+    elif "ALTA" in ver_up:
+        confianza = "alta"
+    elif "BAJA" in ver_up:
+        confianza = "baja"
+    else:
+        confianza = "media"
+
+    return dictamen, confianza
+
+
+def _enriquecer_tabla_con_kelly(
+    tabla_completa: list[dict],
+    banca_cop: float,
+    dictamen: str,
+    confianza: str,
+) -> list[dict]:
+    """Calcula el Stake Kelly Blindado (Módulo 2) para cada fila apta de la tabla."""
+    tabla_con_stake = []
+    picks_candidatos = []
+
+    for fila in tabla_completa:
+        fila_out = dict(fila)
+        cuota_val = float(fila_out["Cuota_BetPlay"]) if fila_out.get("Cuota_BetPlay") not in ("", None) else 0.0
+        ev_val = float(fila_out["EV_%"]) if fila_out.get("EV_%") not in ("", None) else -1.0
+        prob_mod = float(fila_out.get("Prob_Modelo_%", 0.0))
+        prob_imp = float(fila_out.get("Prob_Implicita_%", round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0))
+
+        div = abs(prob_mod - prob_imp)
+        apto_filtro = (
+            cuota_val >= 1.45
+            and 0.0 < ev_val <= 30.0
+            and div <= 30.0
+            and prob_mod >= 65.0
+        )
+
+        if apto_filtro and len(picks_candidatos) < 2:
+            st_info = calcular_stake_kelly(
+                prob_modelo_pct=prob_mod,
+                cuota_betplay=cuota_val,
+                banca_cop=banca_cop,
+                confianza=confianza,
+                dictamen_contexto=dictamen,
+            )
+            fila_out["stake"] = st_info
+            picks_candidatos.append(fila_out)
+        else:
+            fila_out["stake"] = {
+                "ejecutable": False,
+                "stake_pct": 0.0,
+                "stake_cop": 0,
+                "unidades": 0.0,
+                "motivo": "No cumple filtro o excede máx. 2 picks",
+            }
+        tabla_con_stake.append(fila_out)
+
+    # Aplicar control de exposición diaria (máx. 4.0% de banca entre picks del día)
+    aplicar_control_exposicion_diaria(picks_candidatos, banca_cop)
+
+    for fila_out in tabla_con_stake:
+        st_info = fila_out.pop("stake")
+        fila_out["Stake_%"] = st_info["stake_pct"]
+        fila_out["Unidades"] = st_info["unidades"]
+        fila_out["Stake_COP"] = f"${st_info['stake_cop']:,}".replace(",", ".") if st_info["ejecutable"] else "$0"
+
+    return tabla_con_stake
+
+
+st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
+st.title("Auditor Deportivo Cuantitativo & Contextual")
+
+with st.sidebar:
+    st.header("Gestión de Banca (Kelly Blindado)")
+    banca_cop = st.number_input(
+        "Banca Base (COP)",
+        min_value=50000,
+        max_value=500000000,
+        value=1000000,
+        step=50000,
+    )
+    st.caption("Quarter-Kelly | Topes: 2.5% Alta, 1.5% Media, 0.75% Baja | Recorte 0.5x si hay RIESGO.")
+
+    st.divider()
+    st.header("Base de Datos ESPN")
+    if st.button("Sincronizar 14 Ligas (ESPN)", use_container_width=True):
+        with st.spinner("Descargando estadísticas oficiales..."):
+            df_sync = sincronizar_todas_las_ligas()
+            st.success(f"Sincronizados {len(df_sync)} equipos.")
+
+try:
+    df_matriz = cargar_matriz()
+except FileNotFoundError:
+    with st.spinner("Inicializando base de datos por primera vez..."):
+        df_matriz = sincronizar_todas_las_ligas()
+
+comp_sel = st.selectbox("Competición", list(LIGAS_SOPORTADAS.keys()))
+df_comp = df_matriz[df_matriz["competicion"] == comp_sel]
+equipos = sorted(df_comp["equipo"].unique().tolist())
+
+c1, c2 = st.columns(2)
+with c1:
+    eq_loc = st.selectbox("Equipo Local", equipos, index=0)
+with c2:
+    eq_vis = st.selectbox("Equipo Visitante", equipos, index=min(1, len(equipos) - 1))
+
+if "intel" not in st.session_state:
+    st.session_state["intel"] = {}
+
+clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
+if st.button("Analizar Contexto Real del Partido (Fase, Últimos 5, Bajas y Noticias)", type="primary"):
+    with st.spinner("Consultando calendario, fase del torneo, últimos 5 juegos y noticias..."):
+        st.session_state["intel"][clave_partido] = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
+
+intel = st.session_state["intel"].get(clave_partido)
+
+if intel:
+    st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede:** {intel['sede']}")
+    col_l, col_v = st.columns(2)
+    with col_l:
+        st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
+        st.markdown(f"**Bajas {eq_loc}:** {', '.join(intel['local']['bajas']) or 'Sin bajas reportadas'}")
+    with col_v:
+        st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
+        st.markdown(f"**Bajas {eq_vis}:** {', '.join(intel['visita']['bajas']) or 'Sin bajas reportadas'}")
+    if intel["titulares_previa"]:
+        with st.expander("Titulares y Noticias Previas Detectadas", expanded=True):
+            for t in intel["titulares_previa"]:
+                st.write(f"- {t}")
+
+contexto_manual = st.text_input(
+    "Dato Táctico Adicional del Operador (opcional, ej: 'Final de vuelta, local obligado a remontar 2 goles' o 'Visita juega con suplentes')",
+    value=""
+)
+
+with st.expander("Ajustes Tácticos Aplicados (Ponderación 70% Forma Reciente + Bajas + Instancia)", expanded=False):
+    a1, a2, a3, a4 = st.columns(4)
+    aj_atq_loc = a1.number_input("Ataque Local %", value=float(intel["ajuste_ataque_local"]) if intel else 0.0, step=1.0)
+    aj_def_loc = a2.number_input("Defensa Local %", value=float(intel["ajuste_defensa_local"]) if intel else 0.0, step=1.0)
+    aj_atq_vis = a3.number_input("Ataque Visita %", value=float(intel["ajuste_ataque_visita"]) if intel else 0.0, step=1.0)
+    aj_def_vis = a4.number_input("Defensa Visita %", value=float(intel["ajuste_defensa_visita"]) if intel else 0.0, step=1.0)
+
+st.subheader("Cuotas del Partido (Formato Texto o JSON)")
+texto_cuotas_pegadas = st.text_area(
+    "Pega aquí las cuotas (una por línea: Mercado: Cuota o en JSON)",
+    height=110,
+    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85"
+)
+
+cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
+
+if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True):
+    if not cuotas_manuales:
+        st.error("Primero pega al menos una cuota válida en el cuadro de texto.")
+        st.stop()
+
+    if not intel:
+        with st.spinner("Obteniendo contexto del partido automáticamente..."):
+            intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
+            st.session_state["intel"][clave_partido] = intel
+
+    if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
+        aj_atq_loc = float(intel.get("ajuste_ataque_local", 0.0))
+        aj_def_loc = float(intel.get("ajuste_defensa_local", 0.0))
+        aj_atq_vis = float(intel.get("ajuste_ataque_visita", 0.0))
+        aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
+
+    with st.spinner("Consolidando cuotas, simulando 15.000 escenarios y auditando contexto..."):
+        cuotas_leidas = _normalizar_nombres_cuotas(dict(cuotas_manuales), eq_loc, eq_vis)
+
+        # Extraer filas reales de la matriz ESPN para ambos equipos
+        row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
+        row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
+        row_loc["nombre"] = eq_loc
+        row_vis["nombre"] = eq_vis
+
+        probs, meta = ejecutar_simulacion_montecarlo(
+            competicion=comp_sel,
+            datos_local=row_loc,
+            datos_visita=row_vis,
+            inteligencia=intel,
+            cuotas_betplay=cuotas_leidas,
+            ajuste_ataque_local=aj_atq_loc,
+            ajuste_defensa_local=aj_def_loc,
+            ajuste_ataque_visita=aj_atq_vis,
+            ajuste_defensa_visita=aj_def_vis,
+        )
+        movimientos = {}
+        tabla_completa = _construir_tabla_calibrada(
+            cuotas_leidas=cuotas_leidas,
+            probs_base=probs,
+            meta=meta,
+            movimientos=movimientos,
+            equipo_local=eq_loc,
+            equipo_visita=eq_vis,
+            competicion=comp_sel,
+        )
+        auditoria, veredicto = consultar_consejo_ia(
+            comp_sel, eq_loc, eq_vis, meta, intel, tabla_completa, contexto_manual
+        )
+        dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
+        tabla_final = _enriquecer_tabla_con_kelly(
+            tabla_completa=tabla_completa,
+            banca_cop=banca_cop,
+            dictamen=dictamen_ctx,
+            confianza=confianza_ctx,
+        )
+
+    st.success(f"Cuotas extraídas correctamente: {len(cuotas_leidas)} mercados detectados.")
+    st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
+
+    c_aud, c_ver = st.columns(2)
+    with c_aud:
+        st.subheader("Auditoría Contextual y Táctica")
+        st.info(auditoria)
+    with c_ver:
+        st.subheader("Veredicto Final (Juez Cuantitativo)")
+        st.success(veredicto)
+        try:
+            from bitacora import registrar_picks_aprobados
+            n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
+            if n_reg > 0:
+                st.caption(f"Bitácora: {n_reg} pick(s) guardado(s) en historial_picks.csv")
+        except Exception as _e_bit:
+            st.caption(f"Bitácora: sin registro ({_e_bit})")
+
+    # Construir resumen de stakes ejecutables para Telegram (texto plano sanitizado)
+    stakes_activos = [
+        f"- {r['Mercado']} @ {r['Cuota_BetPlay']} | Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
+        for r in tabla_final
+        if r.get("Stake_%", 0) > 0
+    ]
+    bloque_stakes = "\n".join(stakes_activos) if stakes_activos else "Sin ejecucion (ningun mercado supero filtros de riesgo)."
+
+    msg_tg = sanitizar_texto_plano(
+        f"AUDITORIA DEPORTIVA: {eq_loc} vs {eq_vis}\n"
+        f"Fase: {intel['tipo_partido']} | Dictamen: {dictamen_ctx}\n"
+        f"Proyeccion: {meta.get('goles_esperados_totales', meta.get('total_proyectado'))}\n\n"
+        f"STAKE KELLY BLINDADO (Banca ${int(banca_cop):,} COP):\n{bloque_stakes}\n\n"
+        f"VEREDICTO:\n{veredicto}".replace(",", ".")
+    )
+
+    st.subheader("Reporte Limpio para Telegram (Copiar / Pegar)")
+    st.code(msg_tg, language="text")
+
+    ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
+    if ok_tg:
+        st.caption(f"Telegram: {resp_tg}")
+    else:
+        st.warning(f"Telegram: {resp_tg}")

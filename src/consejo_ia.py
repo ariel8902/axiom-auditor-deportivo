@@ -1,0 +1,870 @@
+import os
+import re
+import json
+import time
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import pathlib
+import base64
+from pathlib import Path
+from typing import Dict, Any, Tuple, List
+from rapidocr_onnxruntime import RapidOCR
+
+DIR_BASE = Path(__file__).resolve().parent.parent
+ARCHIVO_ENV = DIR_BASE / ".env"
+
+
+def _crear_sesion_robusta() -> requests.Session:
+    s = requests.Session()
+    reintentos = Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"],
+    )
+    adapter = HTTPAdapter(max_retries=reintentos)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+def _cargar_env() -> Dict[str, str]:
+    cfg = {}
+    if ARCHIVO_ENV.exists():
+        for linea in ARCHIVO_ENV.read_text(encoding="utf-8", errors="ignore").splitlines():
+            linea = linea.strip()
+            if linea and not linea.startswith("#") and "=" in linea:
+                k, v = linea.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+
+def _buscar_llave(cfg: Dict[str, str], palabras: List[str], prefijo: str = "") -> str:
+    for k, v in cfg.items():
+        if v and any(p in k.upper() for p in palabras):
+            if not prefijo or v.startswith(prefijo):
+                return v
+    for k, v in os.environ.items():
+        if v and any(p in k.upper() for p in palabras):
+            if not prefijo or v.startswith(prefijo):
+                return v
+    return ""
+
+
+def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
+    try:
+        r = sesion.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {groq_key}"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            modelos = [m.get("id", "") for m in r.json().get("data", [])]
+            preferidos = [
+                "openai/gpt-oss-120b",
+                "qwen/qwen3-32b",
+                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant",
+                "gemma2-9b-it",
+            ]
+            for p in preferidos:
+                if p in modelos:
+                    return p
+            for m in modelos:
+                if not any(x in m for x in ["whisper", "guard", "tts", "safeguard"]):
+                    return m
+    except Exception:
+        pass
+    return "llama-3.1-8b-instant"
+
+
+def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: float = 0.2) -> Tuple[bool, str]:
+    if len(prompt) > 6000:
+        cfg_g = _cargar_env()
+        g_key = _buscar_llave(cfg_g, ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+        if g_key:
+            ok_g, txt_g = _llamar_gemini_gratis(sesion, g_key, prompt)
+            if ok_g and txt_g:
+                return True, txt_g
+    modelo = _obtener_modelo_groq_activo(sesion, groq_key)
+    try:
+        r = sesion.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+            json={
+                "model": modelo,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temp,
+            },
+            timeout=25,
+        )
+        if r.status_code == 200:
+            txt = r.json()["choices"][0]["message"]["content"].strip()
+            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+            return True, f"[Modelo: {modelo}]\n{txt}"
+        return False, f"Error HTTP Groq ({r.status_code}) con {modelo}: {r.text[:160]}"
+    except Exception as e:
+        return False, f"Error conexión Groq: {e}"
+
+
+def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]:
+    if not api_key:
+        return False, "Sin clave Gemini"
+    ultimo_err = "Sin respuesta"
+    for modelo in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        try:
+            r = sesion.post(
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
+                timeout=25,
+            )
+            if r.status_code == 200:
+                return True, r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            ultimo_err = f"HTTP {r.status_code} ({modelo}): {r.text[:140]}"
+        except Exception as e:
+            ultimo_err = f"{modelo}: {e}"
+    return False, ultimo_err
+
+
+def _extraer_cuotas_ocr_respaldo(
+    ruta_imagen: str,
+    equipo_local: str = "",
+    equipo_visita: str = ""
+) -> Tuple[Dict[str, float], Dict[str, str], str]:
+    ocr = RapidOCR()
+    resultado, _ = ocr(ruta_imagen)
+    if not resultado:
+        return {}, {}, "Sin texto detectado en la captura."
+
+    items = []
+    for box, texto, conf in resultado:
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        items.append({
+            "texto": str(texto).strip(),
+            "x_min": min(xs),
+            "x_max": max(xs),
+            "y_mid": sum(ys) / 4.0,
+        })
+
+    items.sort(key=lambda i: (round(i["y_mid"] / 18.0), i["x_min"]))
+
+    filas: List[List[Dict[str, Any]]] = []
+    for it in items:
+        if not filas:
+            filas.append([it])
+            continue
+        y_ref = sum(x["y_mid"] for x in filas[-1]) / len(filas[-1])
+        if abs(it["y_mid"] - y_ref) <= 22.0:
+            filas[-1].append(it)
+        else:
+            filas.append([it])
+
+    for f in filas:
+        f.sort(key=lambda x: x["x_min"])
+
+    cuotas: Dict[str, float] = {}
+    movimientos: Dict[str, str] = {}
+    seccion = "RESULTADO"
+    lineas_debug = []
+
+    def _nums_fila(f: List[Dict[str, Any]]) -> List[float]:
+        nums = []
+        for token in f:
+            for m in re.findall(r"\b\d{1,2}[.,]\d{2}\b", token["texto"]):
+                val = float(m.replace(",", "."))
+                if 1.05 <= val <= 35.0:
+                    nums.append(val)
+        return nums
+
+    for f in filas:
+        txt_fila = " ".join(x["texto"] for x in f)
+        txt_low = txt_fila.lower()
+        lineas_debug.append(txt_fila)
+
+        if "resultado final" in txt_low or "1x2" in txt_low:
+            seccion = "RESULTADO"
+            continue
+        if "total de goles" in txt_low or "total goles" in txt_low:
+            seccion = "GOLES"
+            continue
+        if "doble oportunidad" in txt_low:
+            seccion = "DOBLE"
+            continue
+        if "ambos equipos" in txt_low or "ambos marcan" in txt_low or "marcarán" in txt_low or "marcaran" in txt_low:
+            seccion = "AMBOS"
+            continue
+        if "resultado correcto" in txt_low or "hándicap" in txt_low or "handicap" in txt_low:
+            seccion = "OTROS"
+            continue
+
+        nums = _nums_fila(f)
+        if not nums:
+            continue
+
+        if seccion == "RESULTADO" and len(nums) >= 3:
+            cuotas["Local (1)"] = nums[0]
+            cuotas["Empate (X)"] = nums[1]
+            cuotas["Visita (2)"] = nums[-1]
+            if len(nums) >= 4:
+                movimientos["Visita (2)"] = f"Bajó cuota ({nums[-2]} -> {nums[-1]})"
+
+        elif seccion == "GOLES":
+            for linea in ["1.5", "2.5", "3.5"]:
+                if linea in txt_low:
+                    c_validas = [n for n in nums if abs(n - float(linea)) > 0.01]
+                    if len(c_validas) >= 2:
+                        cuotas[f"Over {linea} Goles"] = c_validas[0]
+                        cuotas[f"Under {linea} Goles"] = c_validas[1]
+                    elif len(c_validas) == 1:
+                        if "más" in txt_low or "mas" in txt_low or "over" in txt_low:
+                            cuotas[f"Over {linea} Goles"] = c_validas[0]
+                        elif "menos" in txt_low or "under" in txt_low:
+                            cuotas[f"Under {linea} Goles"] = c_validas[0]
+
+        elif seccion == "DOBLE":
+            if re.search(r"(^|\s)[1il]x(\s|\d|$)", txt_low):
+                cuotas["1X (Local o Empate)"] = nums[-1]
+            elif re.search(r"(^|\s)[1il]2(\s|\d|$)", txt_low):
+                cuotas["12 (Cualquiera Gana)"] = nums[-1]
+            elif re.search(r"(^|\s)x2(\s|\d|$)", txt_low):
+                cuotas["X2 (Visita o Empate)"] = nums[-1]
+
+        elif seccion == "AMBOS":
+            if len(nums) >= 2:
+                cuotas["Ambos Marcan (SI)"] = nums[0]
+                cuotas["Ambos Marcan (NO)"] = nums[-1]
+            elif len(nums) == 1:
+                if "sí" in txt_low or "si" in txt_low:
+                    cuotas["Ambos Marcan (SI)"] = nums[0]
+                elif "no" in txt_low:
+                    cuotas["Ambos Marcan (NO)"] = nums[0]
+
+    texto_completo = " ".join(lineas_debug).lower()
+    if any(k in texto_completo for k in ["prórroga", "prorroga", "puntos", "210.5", "215.5", "220.5", "225.5", "230.5", "235.5"]):
+        for f in filas:
+            t_f = " ".join(x["texto"] for x in f)
+            t_l = t_f.lower()
+            nums_f = _nums_fila(f)
+            if not nums_f:
+                continue
+            if ("ganador" in t_l or "prórroga" in t_l or "prorroga" in t_l) and len(nums_f) >= 2:
+                cuotas["Ganador Local (incl. Prórroga)"] = nums_f[0]
+                cuotas["Ganador Visita (incl. Prórroga)"] = nums_f[-1]
+            m_tot = re.search(r"\b(2[0-5]\d\.[50]|1[89]\d\.[50])\b", t_l)
+            if m_tot:
+                linea_pts = m_tot.group(1)
+                c_v = [n for n in nums_f if abs(n - float(linea_pts)) > 0.05]
+                if len(c_v) >= 2:
+                    cuotas[f"Total Más de {linea_pts} Pts"] = c_v[0]
+                    cuotas[f"Total Menos de {linea_pts} Pts"] = c_v[1]
+            m_hc = re.search(r"([+-]\d{1,2}\.5)", t_l)
+            if m_hc and len(nums_f) >= 1:
+                hc = m_hc.group(1)
+                if "Ganador Local (incl. Prórroga)" in cuotas and f"Hándicap Local ({hc})" not in cuotas:
+                    cuotas[f"Hándicap Local ({hc})"] = nums_f[-1]
+
+    return cuotas, movimientos, "\n".join(lineas_debug)
+
+
+def _sanitizar_texto_veredicto(texto: str, max_picks: int = 2) -> str:
+    """Corrige 'Problema:' -> 'Probabilidad:' y limita estrictamente a max_picks jugadas."""
+    if not texto:
+        return texto
+
+    texto = re.sub(r"(\*{0,2})\b[Pp]roblema\b(\*{0,2})(\s*:?)", r"\1Probabilidad\2\3", texto)
+    texto = re.sub(r"(\*{0,2})\b[Pp]rob\.?\b(\*{0,2})\s*:", r"\1Probabilidad\2:", texto)
+
+    lineas = texto.splitlines()
+    filtradas: List[str] = []
+    for ln in lineas:
+        m_num = re.match(r"^\s*(\d+)\.\s+", ln)
+        if m_num and int(m_num.group(1)) > max_picks:
+            continue
+        filtradas.append(ln)
+
+    return "\n".join(filtradas).strip()
+
+
+def _normalizar_familia_freno(mercado: str) -> str:
+    """Normaliza la etiqueta del mercado a su familia lógica (ej. -1.5 y +0.5 -> 'handicap')."""
+    m = (mercado or "").strip().lower()
+    m_sin_acento = (
+        m.replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+        .replace(",", ".")
+    )
+    if any(k in m_sin_acento for k in ("handicap", "spread")):
+        return "handicap"
+    if any(k in m_sin_acento for k in ("total", "over", "under", "mas de", "menos de", "pts")):
+        return "total"
+    if any(k in m_sin_acento for k in ("doble oportunidad", "1x", "x2", "12")):
+        return "doble_oportunidad"
+    if any(k in m_sin_acento for k in ("sin empate", "dnb", "draw no bet")):
+        return "dnb"
+    if any(k in m_sin_acento for k in ("ambos", "btts")):
+        return "btts"
+    if any(k in m_sin_acento for k in ("ganador", "moneyline", "1x2", "ml")):
+        return "ganador"
+    return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_sin_acento)).strip()
+
+
+def _extraer_numero_freno(data: Dict[str, Any], claves: List[str], default: float = 0.0) -> float:
+    for clave in claves:
+        if clave in data and data[clave] is not None:
+            try:
+                return float(str(data[clave]).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+def mapear_picks_a_frenos(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Adapta las claves reales de la tabla/dict al formato esperado por filtrar_picks_seguros."""
+    normalizados: List[Dict[str, Any]] = []
+    for p in picks or []:
+        if not isinstance(p, dict):
+            continue
+        prob_raw = _extraer_numero_freno(p, ["Prob_Modelo_%", "prob_modelo_%", "prob_modelo", "prob"], 0.0)
+        ev_raw = _extraer_numero_freno(p, ["EV_%", "ev_%", "ev"], 0.0)
+        cuota_val = _extraer_numero_freno(p, ["Cuota_BetPlay", "Cuota", "cuota", "odd"], 0.0)
+
+        prob_dec = prob_raw / 100.0 if prob_raw > 1.0 else prob_raw
+        ev_dec = ev_raw / 100.0 if abs(ev_raw) > 5.0 else ev_raw
+
+        equipo_txt = str(p.get("Equipo") or p.get("equipo") or "").strip()
+        mercado_txt = str(p.get("Mercado") or p.get("mercado") or "").strip()
+
+        normalizados.append({
+            **p,
+            "equipo": equipo_txt,
+            "mercado_raw": mercado_txt,
+            "mercado": _normalizar_familia_freno(mercado_txt),
+            "cuota": cuota_val,
+            "prob_modelo": prob_dec,
+            "ev": ev_dec,
+        })
+    return normalizados
+
+
+def filtrar_picks_seguros(
+    picks: List[Dict[str, Any]],
+    max_picks: int = 2,
+    max_divergencia: float = 0.30,
+    max_ev: float = 0.30,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Aplica frenos de seguridad sobre candidatos:
+      1) Divergencia máxima |prob_modelo - (1/cuota)| <= max_divergencia (default 30 pts).
+      2) Tope de EV <= max_ev (default +30%); si supera el tope, pasa a 'sospechosos'.
+      3) Deduplicación por equipo + familia normalizada de mercado.
+      4) Límite estricto de max_picks.
+    """
+    aprobados: List[Dict[str, Any]] = []
+    bloqueados: List[Dict[str, Any]] = []
+    sospechosos: List[Dict[str, Any]] = []
+    familias_vistas = set()
+
+    for pick in mapear_picks_a_frenos(picks):
+        equipo = pick["equipo"].lower()
+        familia = pick["mercado"].lower()
+        cuota = pick["cuota"]
+        prob = pick["prob_modelo"]
+        ev_eval = pick["ev"]
+
+        if cuota > 1.0:
+            prob_implicita = 1.0 / cuota
+            divergencia = abs(prob - prob_implicita)
+            if divergencia > max_divergencia:
+                bloqueados.append({
+                    **pick,
+                    "motivo": f"BLOQUEADO_DIVERGENCIA ({divergencia * 100:.1f} pts > {max_divergencia * 100:.1f} pts)",
+                })
+                continue
+
+        if ev_eval > max_ev:
+            sospechosos.append({
+                **pick,
+                "motivo": f"SOSPECHOSO_EV ({ev_eval * 100:.1f}% > {max_ev * 100:.1f}%)",
+            })
+            continue
+
+        clave_familia = f"{equipo}|{familia}" if equipo else familia
+        if clave_familia and clave_familia in familias_vistas:
+            bloqueados.append({
+                **pick,
+                "motivo": f"DUPLICADO_FAMILIA ({clave_familia})",
+            })
+            continue
+
+        if len(aprobados) >= max_picks:
+            bloqueados.append({
+                **pick,
+                "motivo": f"LIMITE_MAX_PICKS ({max_picks})",
+            })
+            continue
+
+        if clave_familia:
+            familias_vistas.add(clave_familia)
+        aprobados.append(pick)
+
+    return {
+        "aprobados": aprobados,
+        "sospechosos": sospechosos,
+        "bloqueados": bloqueados,
+    }
+
+
+def _inferir_equipo_pick(nombre_mercado: str, eq_loc: str, eq_vis: str) -> str:
+    nl = (nombre_mercado or "").lower()
+    el = (eq_loc or "").strip()
+    ev = (eq_vis or "").strip()
+    if el and el.lower() in nl:
+        return el
+    if ev and ev.lower() in nl:
+        return ev
+    toks_l = [w for w in re.sub(r"[^a-zA-Z0-9\s]", " ", el).lower().split() if len(w) >= 4]
+    toks_v = [w for w in re.sub(r"[^a-zA-Z0-9\s]", " ", ev).lower().split() if len(w) >= 4]
+    if any(t in nl for t in toks_l):
+        return el
+    if any(t in nl for t in toks_v):
+        return ev
+    if any(k in nl for k in ("más de", "mas de", "menos de", "total", "ambos")):
+        return "PARTIDO"
+    return ""
+
+
+def consultar_consejo_ia(
+    competicion: str,
+    equipo_local: str,
+    equipo_visita: str,
+    meta: Dict[str, Any],
+    inteligencia: Dict[str, Any],
+    tabla_mercados: List[Dict[str, Any]],
+    contexto_usuario: str = ""
+) -> Tuple[str, str]:
+    cfg = _cargar_env()
+    groq_key = _buscar_llave(cfg, ["GROQ"], "gsk_") or _buscar_llave(cfg, ["GROQ"])
+    gemini_key = _buscar_llave(cfg, ["GEMINI", "GOOGLE"], "AIza") or _buscar_llave(cfg, ["GEMINI", "GOOGLE"])
+    sesion = _crear_sesion_robusta()
+
+    bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
+    bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
+    loc_desmantelado = len(bajas_loc) >= 3
+    vis_desmantelado = len(bajas_vis) >= 3
+
+    toks_loc_chk = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 3 and w.lower() not in {"los", "angeles", "new", "york", "san", "antonio", "club", "real", "city"}]
+    toks_vis_chk = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_visita).split() if len(w) >= 3 and w.lower() not in {"los", "angeles", "new", "york", "san", "antonio", "club", "real", "city"}]
+
+    candidatos_brutos: List[Dict[str, Any]] = []
+    mercados_descartados: List[str] = []
+
+    for m in tabla_mercados:
+        c_bp = m.get("Cuota_BetPlay")
+        prob_m = m.get("Prob_Modelo_%")
+        ev_m = m.get("EV_%")
+        nom_m = str(m.get("Mercado", ""))
+        nom_low = nom_m.lower()
+
+        if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
+            linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
+
+            es_totales = ("más de" in nom_low or "mas de" in nom_low or "menos de" in nom_low)
+            apoya_loc = any(tk in nom_low for tk in toks_loc_chk) and not es_totales
+            apoya_vis = any(tk in nom_low for tk in toks_vis_chk) and not es_totales
+
+            if loc_desmantelado and apoya_loc:
+                mercados_descartados.append(f"{linea_m} [DESCARTADO: {equipo_local} tiene {len(bajas_loc)} bajas confirmadas]")
+                continue
+            if vis_desmantelado and apoya_vis:
+                mercados_descartados.append(f"{linea_m} [DESCARTADO: {equipo_visita} tiene {len(bajas_vis)} bajas confirmadas]")
+                continue
+
+            if c_bp >= 1.45 and prob_m >= 65.0 and ev_m > 0:
+                eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
+                candidatos_brutos.append({
+                    **m,
+                    "Equipo": eq_pick,
+                    "Mercado": nom_m,
+                    "Cuota_BetPlay": float(c_bp),
+                    "Prob_Modelo_%": float(prob_m),
+                    "EV_%": float(ev_m),
+                    "_linea_base": linea_m,
+                })
+            else:
+                razones = []
+                if prob_m < 65.0:
+                    razones.append(f"Probabilidad {prob_m}% < 65%")
+                if c_bp < 1.45:
+                    razones.append(f"Cuota {c_bp} < 1.45")
+                if ev_m <= 0:
+                    razones.append(f"EV {ev_m}% <= 0%")
+                mercados_descartados.append(f"{linea_m} [DESCARTADO: {', '.join(razones)}]")
+
+    candidatos_brutos.sort(key=lambda x: float(x.get("EV_%", 0.0)), reverse=True)
+    res_frenos = filtrar_picks_seguros(candidatos_brutos, max_picks=2, max_divergencia=0.30, max_ev=0.30)
+
+    for b in res_frenos["bloqueados"]:
+        mercados_descartados.append(f"{b.get('_linea_base', b.get('Mercado', ''))} [DESCARTADO: {b.get('motivo', 'BLOQUEADO')}]")
+    for s in res_frenos["sospechosos"]:
+        mercados_descartados.append(f"{s.get('_linea_base', s.get('Mercado', ''))} [RETENIDO EN REVISIÓN: {s.get('motivo', 'SOSPECHOSO_EV')}]")
+
+    mercados_unicos: List[str] = []
+    for ap in res_frenos["aprobados"]:
+        ev_v = float(ap.get("EV_%", 0.0))
+        tag_val = "VENTAJA SÓLIDA" if ev_v >= 5.0 else "VENTAJA MARGINAL (Stake bajo)"
+        linea_ap = ap.get("_linea_base") or (
+            f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | "
+            f"CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}% | Mov={ap.get('Señal_Mercado')}"
+        )
+        mercados_unicos.append(f"{linea_ap} | Clasificación={tag_val}")
+
+    meta_limpia = dict(meta or {})
+    resumen_validos = (
+        "\n".join(mercados_unicos)
+        if mercados_unicos
+        else "NINGUNO (Ningún mercado superó simultáneamente los filtros de probabilidad, cuota, EV, coherencia de bajas, divergencia <= 30 pts, tope EV <= 30% y deduplicación por familia)"
+    )
+
+    toks_loc = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
+    toks_vis = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_visita).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
+    titulares_filtrados = [
+        tit for tit in (inteligencia.get("titulares_previa") or [])
+        if any(tk in tit.lower() for tk in (toks_loc + toks_vis))
+    ]
+
+    expediente = f"""
+PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
+INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
+ÚLTIMOS 5 {equipo_local}: {', '.join(inteligencia.get('local', {}).get('ultimos_5', [])) or 'Sin datos'}
+ÚLTIMOS 5 {equipo_visita}: {', '.join(inteligencia.get('visita', {}).get('ultimos_5', [])) or 'Sin datos'}
+BAJAS {equipo_local}: {', '.join(bajas_loc) or 'Sin bajas confirmadas en parte oficial'}
+BAJAS {equipo_visita}: {', '.join(bajas_vis) or 'Sin bajas confirmadas en parte oficial'}
+TITULARES / NOTICIAS PREVIAS (PRENSA OFICIAL <40H): {' | '.join(titulares_filtrados) or 'Sin titulares verificados para estos equipos'}
+NOTA TÁCTICA DEL OPERADOR: {contexto_usuario or 'Ninguna'}
+PARÁMETROS SIMULACIÓN: {json.dumps(meta_limpia, ensure_ascii=False)}
+RESUMEN AUDITORÍA CUANTITATIVA: {len(tabla_mercados)} mercados analizados | {len(mercados_unicos)} seleccionados (máx 2) | {len(mercados_descartados)} descartados/retenidos.
+
+MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL NOMBRE Y CIFRAS:
+{resumen_validos}
+"""
+
+    prompt_auditor = (
+        f"Eres el Auditor Contextual y Táctico (Primera Línea) para {equipo_local} vs {equipo_visita}. "
+        "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
+        "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
+        "Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES)'. "
+        "En máximo 4 líneas directas, evalúa el contexto y al final escribe obligatoriamente en una línea aparte UNO de estos 3 dictámenes exactos:\n"
+        "- 'DICTAMEN_CONTEXTO: RESPALDA' -> Si el contexto confirma o no invalida las líneas aprobadas.\n"
+        "- 'DICTAMEN_CONTEXTO: RESPALDA CON RIESGO' -> Si existe riesgo moderado (baja de jugador clave que exige stake bajo o cautela en alguno de los mercados, pero hay opciones viables).\n"
+        "- 'DICTAMEN_CONTEXTO: DESACUERDO' -> SOLO si TODOS los mercados aprobados van directamente a favor de un equipo con alineación suplente masiva, localía invertida o contradicción táctica total.\n\n"
+        + expediente
+    )
+
+    prompt_juez = (
+        "Eres el Juez Cuantitativo y Táctico final. REGLAS INQUEBRANTABLES:\n"
+        "1) PROHIBIDO recomendar porcentajes de bankroll o Kelly.\n"
+        "2) PROHIBIDO inventar nombres de jugadores, alineaciones o estadísticas que no aparezcan textualmente en el expediente.\n"
+        "3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES)' (nunca más de 2).\n"
+        "4) Escribe la palabra completa 'Probabilidad:' (NUNCA abrevies como 'Prob' ni escribas 'Problema').\n"
+        "5) Si la lista aprobada dice NINGUNO, tu única salida en el bloque 1 es: NO OPERAR.\n"
+        "6) Si el Auditor exige priorizar mercados totales/no afectados ante una baja clave, NO apruebes hándicaps ni ganadores directamente afectados por esa baja.\n\n"
+        "Redacta el veredicto con una estructura visual limpia, directa y fácil de leer, exactamente con estos 3 bloques:\n\n"
+        "✅ OPCIONES DE APUESTA APROBADAS\n"
+        "Lista numerada (máximo 1. y 2.) usando este formato exacto por línea:\n"
+        "1. **[Nombre Exacto del Mercado]** | Cuota BetPlay: **[X.XX]** (Justa: [X.XX]) | Probabilidad: **[XX.X%]** | EV: **[+X.XX%]**\n\n"
+        "📊 LECTURA CONTEXTUAL Y DE MERCADO\n"
+        "- Máximo 3 viñetas cortas y concretas explicando cómo la instancia, bajas confirmadas o movimiento de cuota respaldan o condicionan estas entradas.\n\n"
+        "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n"
+        "- **Confianza:** Alta / Media / Baja\n"
+        "- **Riesgo principal:** Una sola frase concreta.\n\n"
+        + expediente
+    )
+
+    auditoria_txt = "No se encontró llave GROQ en .env."
+    if groq_key:
+        _, auditoria_txt = _llamar_groq(sesion, groq_key, prompt_auditor, temp=0.1)
+
+    lineas_dictamen = [
+        ln.strip().upper()
+        for ln in auditoria_txt.splitlines()
+        if ln.strip().upper().startswith("DICTAMEN_CONTEXTO:")
+    ]
+    desacuerdo_ia = bool(lineas_dictamen and lineas_dictamen[-1].startswith("DICTAMEN_CONTEXTO: DESACUERDO"))
+
+    txt_aud_low = re.sub(r"sin\s+bajas\s+(?:oficiales|confirmadas|reportadas)", "", auditoria_txt.lower())
+    hay_baja_real = any(k in txt_aud_low for k in ("ausencia", "baja confirmada", "bajas confirmadas", "fuera por", "descartado", "lesionado", "falta de su", "sin su ", "bajas sensibles"))
+    es_figura_clave = any(k in txt_aud_low for k in ("estrella", "franquicia", "goleador", "figura", "mvp", "referente", "clave"))
+    hay_mercados_neutrales = any(
+        any(t in m.lower() for t in ("más de", "mas de", "menos de", "ambos", "12 (", "empate"))
+        for m in mercados_unicos
+    )
+    if hay_baja_real and es_figura_clave and not desacuerdo_ia:
+        if hay_mercados_neutrales or len(mercados_unicos) > 1:
+            if not any("RESPALDA CON RIESGO" in d for d in lineas_dictamen):
+                lineas_dictamen.append("DICTAMEN_CONTEXTO: RESPALDA CON RIESGO")
+                auditoria_txt += "\n[CANDADO PYTHON]: Alerta de baja clave -> Operación permitida con STAKE BAJO priorizando mercados totales/no afectados."
+        else:
+            desacuerdo_ia = True
+            auditoria_txt += "\n[CANDADO PYTHON]: Escalado a DESACUERDO porque el único mercado aprobado depende directamente del equipo con baja clave."
+
+    con_riesgo_ia = bool(lineas_dictamen and "RESPALDA CON RIESGO" in lineas_dictamen[-1])
+
+    if desacuerdo_ia or not mercados_unicos:
+        motivo_bloqueo = (
+            "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
+            if desacuerdo_ia else
+            "Ningún mercado superó simultáneamente Probabilidad >= 65%, Cuota >= 1.45, EV > 0% y los filtros de divergencia/EV/deduplicación."
+        )
+        veredicto_txt = (
+            "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n"
+            "**NO OPERAR**\n\n"
+            "📊 LECTURA CONTEXTUAL Y DE MERCADO\n"
+            f"- {motivo_bloqueo}\n\n"
+            "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n"
+            "- **Confianza:** Nula (Operación bloqueada por candado de consenso)\n"
+            "- **Riesgo principal:** Entrar sin alineación entre datos estadísticos y contexto táctico."
+        )
+        return _sanitizar_texto_veredicto(auditoria_txt, max_picks=2), _sanitizar_texto_veredicto(veredicto_txt, max_picks=2)
+
+    regla_stake = (
+        "\nREGLA OBLIGATORIA DE RIESGO: El Auditor marcó 'RESPALDA CON RIESGO'. "
+        "DEBE indicar explícitamente en la jugada aprobada: 'Stake bajo / mínimo' y fijar 'Confianza: Media' como máximo (PROHIBIDO recomendar stake alto o confianza Alta)."
+        if con_riesgo_ia else ""
+    )
+    prompt_juez_con_consenso = (
+        prompt_juez
+        + f"\nDICTAMEN AUDITORÍA PRIMERA LÍNEA (YA VERIFICADO):\n{auditoria_txt}\n"
+        + regla_stake
+    )
+    veredicto_txt = "No se encontró llave de IA en .env."
+    ok_gem = False
+    if gemini_key:
+        ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_con_consenso)
+
+    if not ok_gem and groq_key:
+        ok_jg, veredicto_groq = _llamar_groq(sesion, groq_key, prompt_juez_con_consenso, temp=0.1)
+        if ok_jg:
+            veredicto_txt = veredicto_groq
+
+    return _sanitizar_texto_veredicto(auditoria_txt, max_picks=2), _sanitizar_texto_veredicto(veredicto_txt, max_picks=2)
+
+
+def enviar_alerta_telegram(mensaje: str) -> Tuple[bool, str]:
+    mensaje = re.sub(r"\[Modelo:[^\]]+\]\s*", "", mensaje)
+    mensaje = mensaje.replace("**", "").replace("### ", "").replace("## ", "")
+    mensaje = re.sub(r"\n{3,}", "\n\n", mensaje).strip()
+
+    if "Error HTTP" in mensaje or "Error conexión" in mensaje or "No se pudo conectar" in mensaje:
+        return False, "Envío bloqueado: hubo un error de API, no se envió basura a Telegram."
+
+    cfg = _cargar_env()
+    token = _buscar_llave(cfg, ["TELEGRAM_BOT", "BOT_TOKEN", "TELEGRAM_TOKEN"])
+    chat_id = _buscar_llave(cfg, ["TELEGRAM_CHAT", "CHAT_ID"])
+    if not token or not chat_id:
+        return False, "Faltan credenciales de Telegram en .env"
+
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": mensaje},
+            timeout=12,
+        )
+        if r.status_code == 200:
+            return True, "Enviado correctamente a Telegram."
+        return False, f"Error Telegram ({r.status_code}): {r.text}"
+    except Exception as e:
+        return False, f"Excepción Telegram: {e}"
+
+
+def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: str, mime: str) -> str:
+    """Sube un video o imagen completo a la File API multimodal nativa de Gemini."""
+    data = pathlib.Path(ruta_archivo).read_bytes()
+    headers_init = {
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": str(len(data)),
+        "X-Goog-Upload-Header-Content-Type": mime,
+        "Content-Type": "application/json",
+    }
+    r_init = sesion.post(
+        f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={api_key}",
+        headers=headers_init,
+        json={"file": {"display_name": pathlib.Path(ruta_archivo).name}},
+        timeout=30,
+    )
+    if r_init.status_code != 200:
+        return ""
+    upload_url = r_init.headers.get("X-Goog-Upload-URL", "")
+    if not upload_url:
+        return ""
+    r_up = sesion.post(
+        upload_url,
+        headers={
+            "Content-Length": str(len(data)),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        data=data,
+        timeout=120,
+    )
+    if r_up.status_code != 200:
+        return ""
+    info = r_up.json().get("file", {})
+    file_uri = info.get("uri", "")
+    file_name = info.get("name", "")
+    if not file_uri or not file_name:
+        return ""
+    for _ in range(30):
+        r_st = sesion.get(
+            f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
+            timeout=15,
+        )
+        if r_st.status_code == 200:
+            st_val = r_st.json().get("state", "")
+            if st_val == "ACTIVE":
+                return file_uri
+            if st_val == "FAILED":
+                return ""
+        time.sleep(1.5)
+    return ""
+
+
+def _normalizar_claves_betplay(cuotas_raw: Dict[str, float], eq_loc: str = "", eq_vis: str = "") -> Dict[str, float]:
+    """Conserva el 100% de mercados extraídos limpiando solo espacios o signos duplicados."""
+    out: Dict[str, float] = {}
+    for k, v in cuotas_raw.items():
+        try:
+            val = float(str(v).replace(",", "."))
+        except Exception:
+            continue
+        if not (1.02 <= val <= 50.0):
+            continue
+        clave = re.sub(r"\s+", " ", str(k).strip())
+        if not clave:
+            continue
+        out[clave] = round(val, 2)
+    return out
+
+
+def extraer_cuotas_imagen_local(
+    ruta_imagen: str,
+    equipo_local: str = "",
+    equipo_visita: str = "",
+) -> Tuple[Dict[str, float], Dict[str, str], str]:
+    """
+    Extractor multimodal nativo de Google Gemini (gemini-2.5-flash).
+    Procesa el video completo o la imagen en alta resolucion sin recortar fotogramas ni usar OCR local.
+    """
+    cfg = _cargar_env()
+    gemini_key = _buscar_llave(cfg, ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    if not gemini_key:
+        return {}, {}, "ERROR: No se encontro GEMINI_API_KEY en el archivo .env"
+
+    ruta = str(ruta_imagen or "").strip()
+    if not ruta or not pathlib.Path(ruta).exists():
+        return {}, {}, f"ERROR: Archivo no encontrado: {ruta}"
+
+    ext = pathlib.Path(ruta).suffix.lower()
+    es_video = ext in {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+    mime_map = {
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".m4v": "video/mp4",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    mime = mime_map.get(ext, "video/mp4" if es_video else "image/png")
+
+    loc_txt = equipo_local or "Equipo Local"
+    vis_txt = equipo_visita or "Equipo Visitante"
+
+    prompt_gemini = (
+        f"Eres un extractor experto de cuotas deportivas de BetPlay. Partido: {loc_txt} vs {vis_txt}.\n"
+        "Analiza TODO el contenido visual de principio a fin (cada segundo del desplazamiento del video o toda la imagen) "
+        "y extrae ABSOLUTAMENTE TODOS los mercados y cuotas visibles, sin omitir ni resumir ninguna linea.\n\n"
+        "REGLAS ESTRICTAS DE NOMENCLATURA (usa exactamente estos formatos):\n"
+        "- FUTBOL 1X2: 'Local (1)', 'Empate (X)', 'Visita (2)'\n"
+        "- FUTBOL Doble Oportunidad: 'Doble Oportunidad 1X', 'Doble Oportunidad 12', 'Doble Oportunidad X2'\n"
+        "- FUTBOL Ambos Marcan: 'Ambos Equipos Marcarán Sí', 'Ambos Equipos Marcarán No'\n"
+        "- FUTBOL Apuesta Sin Empate: 'Apuesta sin empate <NombreEquipo>'\n"
+        "- FUTBOL Totales Partido: 'Más de X.5 Goles', 'Menos de X.5 Goles' (todas las lineas visibles: 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, etc.)\n"
+        "- FUTBOL Totales por Equipo: '<NombreEquipo> Más de X.5 Goles', '<NombreEquipo> Menos de X.5 Goles'\n"
+        "- BALONCESTO/NBA Ganador: '<NombreEquipo> (Ganador)'\n"
+        "- BALONCESTO/NBA Handicaps (TODOS los de ambos equipos, con su signo + o -): '<NombreEquipo> +X.5' o '<NombreEquipo> -X.5'\n"
+        "- BALONCESTO/NBA Totales Partido (TODAS las lineas): 'Más de XXX.5 Pts', 'Menos de XXX.5 Pts'\n"
+        "- BALONCESTO/NBA Totales por Equipo (TODAS las lineas): '<NombreEquipo> Más de XXX.5 Pts', '<NombreEquipo> Menos de XXX.5 Pts'\n\n"
+        "REGLAS DE ORO:\n"
+        "1. NO inventes ni deduzcas cuotas que no aparezcan en pantalla.\n"
+        "2. NO omitas ninguna linea intermedia de handicap ni de totales.\n"
+        "3. Si un mercado muestra flecha verde de subida pon 'Subiendo'; si muestra flecha roja de bajada pon 'Bajando'; de lo contrario 'Estable'.\n"
+        "4. Responde UNICAMENTE con un objeto JSON valido con la estructura exacta:\n"
+        '{"cuotas": {"Nombre Mercado": 1.85}, "movimientos": {"Nombre Mercado": "Estable"}}'
+    )
+
+    sesion = _crear_sesion_robusta()
+    modelos = ["gemini-2.5-flash", "gemini-2.5-pro"]
+    parsed = None
+    modelo_usado = ""
+    ultimo_error = ""
+
+    partes_contenido = [{"text": prompt_gemini}]
+    if es_video:
+        file_uri = _subir_archivo_gemini(sesion, gemini_key, ruta, mime)
+        if not file_uri:
+            return {}, {}, "ERROR: No se pudo subir el video a Gemini File API."
+        partes_contenido.append({"file_data": {"mime_type": mime, "file_uri": file_uri}})
+    else:
+        b64 = base64.b64encode(pathlib.Path(ruta).read_bytes()).decode("utf-8")
+        partes_contenido.append({"inline_data": {"mime_type": mime, "data": b64}})
+
+    for mod in modelos:
+        try:
+            resp = sesion.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent?key={gemini_key}",
+                headers={"Content-Type": "application/json"},
+                json={
+                    "contents": [{"role": "user", "parts": partes_contenido}],
+                    "generationConfig": {
+                        "temperature": 0.0,
+                        "responseMimeType": "application/json",
+                    },
+                },
+                timeout=180,
+            )
+            if resp.status_code == 200:
+                cands = resp.json().get("candidates", [])
+                if cands:
+                    raw_txt = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+                    m = re.search(r"\{.*\}", raw_txt, flags=re.DOTALL)
+                    if m:
+                        parsed = json.loads(m.group(0))
+                        modelo_usado = mod
+                        break
+            else:
+                ultimo_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+        except Exception as e:
+            ultimo_error = str(e)
+
+    if not isinstance(parsed, dict):
+        return {}, {}, f"ERROR Gemini multimodal: {ultimo_error or 'Respuesta vacia'}"
+
+    cuotas_limpias = _normalizar_claves_betplay(parsed.get("cuotas") or {}, equipo_local, equipo_visita)
+    movs_raw = parsed.get("movimientos") or {}
+    movimientos = {
+        k: (movs_raw.get(k) if movs_raw.get(k) in {"Subiendo", "Bajando", "Estable"} else "Estable")
+        for k in cuotas_limpias
+    }
+    resumen = f"Extraccion multimodal directa con {modelo_usado}: {len(cuotas_limpias)} mercados detectados."
+    return cuotas_limpias, movimientos, resumen

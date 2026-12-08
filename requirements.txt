@@ -1,0 +1,5 @@
+streamlit
+pandas
+requests
+urllib3
+rapidocr-onnxruntime
