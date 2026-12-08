@@ -64,7 +64,7 @@ def _sincronizar_picks_google_sheets(
     dictamen: str = "",
     confianza: str = "",
 ) -> tuple[int, str]:
-    webhook_url = _obtener_webhook_sheets()
+    webhook_url = "".join(_obtener_webhook_sheets().split())
     if not webhook_url:
         return 0, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
 
@@ -97,10 +97,18 @@ def _sincronizar_picks_google_sheets(
                 "",
             ]
             try:
-                resp = requests.post(webhook_url, json={"row": fila_gs}, timeout=15)
-                ultimo_estado = f"HTTP {resp.status_code}"
+                resp = requests.post(
+                    webhook_url,
+                    json={"row": fila_gs},
+                    allow_redirects=True,
+                    timeout=15,
+                )
                 if resp.status_code == 200:
                     enviados += 1
+                    ultimo_estado = "HTTP 200"
+                else:
+                    cola_url = webhook_url[-18:] if len(webhook_url) >= 18 else webhook_url
+                    ultimo_estado = f"HTTP {resp.status_code} | fin_url=...{cola_url} | len={len(webhook_url)}"
             except Exception as exc:
                 ultimo_estado = str(exc)
 
