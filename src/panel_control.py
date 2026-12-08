@@ -63,10 +63,10 @@ def _sincronizar_picks_google_sheets(
     tabla_final: list[dict],
     dictamen: str = "",
     confianza: str = "",
-) -> int:
+) -> tuple[int, str]:
     webhook_url = _obtener_webhook_sheets()
     if not webhook_url:
-        return 0
+        return 0, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
 
     origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
     ahora = datetime.now()
@@ -74,6 +74,7 @@ def _sincronizar_picks_google_sheets(
     hora_txt = ahora.strftime("%H:%M")
     partido_txt = f"{equipo_local} vs {equipo_visita}"
     enviados = 0
+    ultimo_estado = ""
 
     for fila in tabla_final:
         stake_pct = float(fila.get("Stake_%", 0) or 0)
@@ -96,13 +97,17 @@ def _sincronizar_picks_google_sheets(
                 "",
             ]
             try:
-                resp = requests.post(webhook_url, json={"row": fila_gs}, timeout=10)
+                resp = requests.post(webhook_url, json={"row": fila_gs}, timeout=15)
+                ultimo_estado = f"HTTP {resp.status_code}"
                 if resp.status_code == 200:
                     enviados += 1
             except Exception as exc:
-                st.caption(f"Google Sheets aviso: {exc}")
+                ultimo_estado = str(exc)
 
-    return enviados
+    if enviados == 0 and not ultimo_estado:
+        ultimo_estado = "No hubo filas con Stake_% > 0"
+
+    return enviados, ultimo_estado
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
@@ -168,7 +173,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
         k_clean = str(k).strip()
         k_low = k_clean.lower()
 
-        # 1. Alias NBA existentes (intactos)
         for largo, corto in alias_nba.items():
             if largo.lower() in k_low:
                 k_clean = re.sub(re.escape(largo), corto, k_clean, flags=re.IGNORECASE)
@@ -179,7 +183,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
                     if apellido.lower() in largo.lower():
                         k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
 
-        # 2. Normalización exacta de mercados de Fútbol BetPlay
         if (
             k_low.startswith("local (1)")
             or k_low in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)")
@@ -587,15 +590,18 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             from bitacora import registrar_picks_aprobados
             n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
             if n_reg > 0:
-                st.caption(f"Bitácora: {n_reg} pick(s) guardado(s) en historial_picks.csv")
-                n_gs = _sincronizar_picks_google_sheets(
-                    comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
-                )
-                if n_gs > 0:
-                    puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-                    st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}].")
+                st.caption(f"Bitácora local: {n_reg} pick(s) guardado(s) en historial_picks.csv")
         except Exception as _e_bit:
-            st.caption(f"Bitácora: sin registro ({_e_bit})")
+            st.caption(f"Bitácora local aviso: {_e_bit}")
+
+        n_gs, estado_gs = _sincronizar_picks_google_sheets(
+            comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
+        )
+        puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+        if n_gs > 0:
+            st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}].")
+        else:
+            st.caption(f"Google Sheets [{puerta_txt}]: sin envío ({estado_gs})")
 
     stakes_activos = [
         f"- {r['Mercado']} @ {r['Cuota_BetPlay']} | Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
