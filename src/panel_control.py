@@ -814,21 +814,60 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             st.caption(f"Google Sheets [{puerta_txt}]: sin envío ({estado_gs})")
 
     stakes_activos = [
-        f"- {r['Mercado']} @ {r['Cuota_BetPlay']} | Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
+        f"📍- {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
+        f"Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
         for r in tabla_final
         if r.get("Stake_%", 0) > 0
     ]
-    bloque_stakes = "\n".join(stakes_activos) if stakes_activos else "Sin ejecucion (ningun mercado supero filtros de riesgo)."
-
-    msg_tg = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA (AXIOM v2.0): {eq_loc} vs {eq_vis}\n"
-        f"Fase: {intel['tipo_partido']} | Dictamen: {dictamen_ctx}\n"
-        f"Proyeccion: {meta.get('goles_esperados_totales', meta.get('total_proyectado'))}\n\n"
-        f"STAKE KELLY BLINDADO (Banca ${int(banca_cop):,} COP):\n{bloque_stakes}\n\n"
-        f"VEREDICTO:\n{veredicto}".replace(",", ".")
+    hay_aprobadas = len(stakes_activos) > 0
+    icono_estado = "✅" if hay_aprobadas else "⛔"
+    estado_titulo = "APROBADO" if hay_aprobadas else "NO OPERAR"
+    bloque_stakes = (
+        "\n".join(stakes_activos)
+        if hay_aprobadas
+        else "- Sin ejecucion (ningun mercado supero filtros de riesgo)."
     )
 
-    st.subheader("Reporte Limpio para Telegram (Copiar / Pegar)")
+    veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
+    m_conf = re.search(r"Confianza:\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
+    m_riesgo = re.search(r"Riesgo principal:\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
+
+    confianza_linea = m_conf.group(1).strip() if m_conf else confianza_ctx.capitalize()
+    riesgo_linea = (
+        m_riesgo.group(1).strip()
+        if m_riesgo
+        else "Sin riesgos criticos adicionales reportados."
+    )
+
+    hora_partido = (
+        intel.get("hora")
+        or intel.get("hora_partido")
+        or intel.get("fecha_hora")
+        or ""
+    )
+    linea_comp_hora = f"Competicion: {comp_sel}" + (f" | Hora: {hora_partido}" if hora_partido else "")
+
+    proy_val = meta.get("goles_esperados_totales", meta.get("total_proyectado"))
+    unidad_proy = " pts" if _es_nba(comp_sel) else " goles"
+    proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
+
+    encabezado_limpio = sanitizar_texto_plano(
+        f"AUDITORIA DEPORTIVA (AXIOM v2.0)\n"
+        f"Partido: {eq_loc} vs {eq_vis}\n"
+        f"{linea_comp_hora}\n"
+        f"Fase: {intel.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
+        f"Proyeccion: {proy_txt}\n\n"
+        f"APUESTA APROBADA (Banca ${int(banca_cop):,} COP):".replace(",", ".")
+    )
+    pie_limpio = sanitizar_texto_plano(
+        f"RESUMEN EJECUTIVO:\n"
+        f"- Confianza: {confianza_linea}\n"
+        f"- Riesgo principal: {riesgo_linea}"
+    )
+
+    msg_tg = f"{icono_estado} {estado_titulo} | {encabezado_limpio}\n{bloque_stakes}\n\n{pie_limpio}"
+
+    st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
     st.code(msg_tg, language="text")
 
     ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
