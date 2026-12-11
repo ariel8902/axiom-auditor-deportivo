@@ -194,7 +194,7 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
     return out
 
 
-def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
+def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: bool = False) -> dict:
     alias_nba = {
         "Los Angeles Lakers": "LA Lakers",
         "Los Angeles Clippers": "LA Clippers",
@@ -206,6 +206,8 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
     }
     loc_low = eq_loc.strip().lower()
     vis_low = eq_vis.strip().lower()
+    ap_loc = loc_low.split()[-1] if loc_low else ""
+    ap_vis = vis_low.split()[-1] if vis_low else ""
 
     cuotas_norm = {}
     for k, v in cuotas.items():
@@ -222,18 +224,75 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str) -> dict:
                     if apellido.lower() in largo.lower():
                         k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
 
-        if (
+        k_low = k_clean.lower()
+        sin_linea_ni_total = not any(
+            w in k_low
+            for w in (
+                "handicap",
+                "hándicap",
+                "spread",
+                "total",
+                "over",
+                "under",
+                "mas",
+                "más",
+                "menos",
+                "puntos",
+                "pts",
+                "cuarto",
+                "mitad",
+                "margen",
+                "+",
+                "-0.",
+                "-1",
+                "-2",
+                "-3",
+                "-4",
+                "-5",
+                "-6",
+                "-7",
+                "-8",
+                "-9",
+            )
+        )
+
+        es_ml_local = (
             k_low.startswith("local (1)")
             or k_low in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)")
-        ):
-            k_clean = "Local (1)"
-        elif k_low.startswith("empate (x)") or k_low in ("x", "empate", "draw"):
-            k_clean = "Empate (X)"
-        elif (
+            or (
+                es_nba
+                and sin_linea_ni_total
+                and (
+                    k_low in (ap_loc, f"gana {ap_loc}", "ganador local", "ganador local (incl. prórroga)", "ganador local (incl. prorroga)")
+                    or (
+                        any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
+                        and (loc_low in k_low or (ap_loc and ap_loc in k_low) or "local" in k_low)
+                    )
+                )
+            )
+        )
+        es_ml_visita = (
             k_low.startswith("visita (2)")
             or k_low in ("2", "visita", "visitante", f"gana {vis_low}", vis_low, f"{vis_low} (2)")
-        ):
-            k_clean = "Visita (2)"
+            or (
+                es_nba
+                and sin_linea_ni_total
+                and (
+                    k_low in (ap_vis, f"gana {ap_vis}", "ganador visita", "ganador visita (incl. prórroga)", "ganador visita (incl. prorroga)")
+                    or (
+                        any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
+                        and (vis_low in k_low or (ap_vis and ap_vis in k_low) or "visita" in k_low)
+                    )
+                )
+            )
+        )
+
+        if es_ml_local:
+            k_clean = "Ganador Local (Incl. Prórroga)" if es_nba else "Local (1)"
+        elif k_low.startswith("empate (x)") or k_low in ("x", "empate", "draw"):
+            k_clean = "Empate (X)"
+        elif es_ml_visita:
+            k_clean = "Ganador Visita (Incl. Prórroga)" if es_nba else "Visita (2)"
         elif k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad 1x", f"doble oportunidad {loc_low} o empate"):
             k_clean = "1X (Local o Empate)"
         elif k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad x2", f"doble oportunidad {vis_low} o empate"):
@@ -279,6 +338,98 @@ def _extraer_linea_limpia(mercado: str) -> float:
     return float(match.group()) if match else 0.0
 
 
+def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
+    """Resuelve cruces directos y equivalentes (especialmente Ganador Local/Visita Incl. Prórroga en NBA)."""
+    if not cuotas_leidas:
+        return None
+    if mercado in cuotas_leidas:
+        return float(cuotas_leidas[mercado])
+
+    m_low = str(mercado).strip().lower()
+    for k, v in cuotas_leidas.items():
+        if str(k).strip().lower() == m_low:
+            return float(v)
+
+    loc_low = equipo_local.strip().lower()
+    vis_low = equipo_visita.strip().lower()
+    ap_loc = loc_low.split()[-1] if loc_low else ""
+    ap_vis = vis_low.split()[-1] if vis_low else ""
+
+    if "ganador local" in m_low:
+        for k, v in cuotas_leidas.items():
+            kl = str(k).strip().lower()
+            if kl in ("ganador local (incl. prórroga)", "ganador local (incl. prorroga)", "ganador local", "local (1)", "1", loc_low, ap_loc):
+                return float(v)
+            if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
+                b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
+            ) and ("local" in kl or loc_low in kl or (ap_loc and ap_loc in kl)):
+                return float(v)
+
+    if "ganador visita" in m_low:
+        for k, v in cuotas_leidas.items():
+            kl = str(k).strip().lower()
+            if kl in ("ganador visita (incl. prórroga)", "ganador visita (incl. prorroga)", "ganador visita", "visita (2)", "2", vis_low, ap_vis):
+                return float(v)
+            if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
+                b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
+            ) and ("visita" in kl or vis_low in kl or (ap_vis and ap_vis in kl)):
+                return float(v)
+
+    return None
+
+
+def _completar_cuotas_faltantes_en_tabla(
+    tabla: list[dict],
+    cuotas_leidas: dict,
+    deporte_norm: str,
+    equipo_local: str,
+    equipo_visita: str,
+) -> list[dict]:
+    """Garantiza que ninguna fila (como Ganador Local/Visita Incl. Prórroga) quede sin cuota si fue ingresada."""
+    tabla_out = []
+    for fila in tabla:
+        fila_norm = dict(fila)
+        mercado = str(fila_norm.get("Mercado", ""))
+        if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
+            continue
+
+        cuota_actual = fila_norm.get("Cuota_BetPlay")
+        sin_cuota = cuota_actual in ("", None, 0, 0.0) or (isinstance(cuota_actual, float) and pd.isna(cuota_actual))
+
+        if sin_cuota and fila_norm.get("Prob_Modelo_%") not in ("", None):
+            cuota_encontrada = _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
+            if cuota_encontrada is not None and cuota_encontrada > 1.0:
+                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
+                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
+                    cuota_betplay=cuota_encontrada,
+                    deporte=deporte_norm,
+                )
+                fila_norm["Cuota_BetPlay"] = round(cuota_encontrada, 2)
+                fila_norm["Cuota_Justa"] = c_justa
+                fila_norm["Prob_Modelo_%"] = p_cal
+                fila_norm["Prob_Implicita_%"] = p_imp
+                fila_norm["EV_%"] = ev_d
+
+        cuota_val = fila_norm.get("Cuota_BetPlay", "")
+        prob_imp = (
+            round(100.0 / float(cuota_val), 2)
+            if cuota_val not in ("", None, 0, 0.0) and not (isinstance(cuota_val, float) and pd.isna(cuota_val))
+            else 0.0
+        )
+        equipo_ref = (
+            equipo_local
+            if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
+            else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
+        )
+        fila_norm.setdefault("Equipo", equipo_ref)
+        fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
+        fila_norm["Prob_Implicita_%"] = prob_imp
+        tabla_out.append(fila_norm)
+
+    tabla_out.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
+    return tabla_out
+
+
 def _construir_tabla_calibrada(
     cuotas_leidas: dict,
     probs_base,
@@ -288,6 +439,9 @@ def _construir_tabla_calibrada(
     equipo_visita: str,
     competicion: str,
 ) -> list[dict]:
+    dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
+    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket")) else "futbol"
+
     if _construir_tabla_externa is not None:
         tabla_ext = _construir_tabla_externa(
             cuotas_leidas,
@@ -298,10 +452,9 @@ def _construir_tabla_calibrada(
             equipo_visita=equipo_visita,
         )
         if tabla_ext:
-            return tabla_ext
-
-    dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
-    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket")) else "futbol"
+            return _completar_cuotas_faltantes_en_tabla(
+                tabla_ext, cuotas_leidas, deporte_norm, equipo_local, equipo_visita
+            )
 
     if isinstance(probs_base, list):
         filas_sync = evaluar_todos_los_mercados(probs_base, cuotas_betplay=cuotas_leidas, movimientos=movimientos)
@@ -312,23 +465,6 @@ def _construir_tabla_calibrada(
                 continue
 
             fila_norm = dict(f)
-
-            if (
-                fila_norm.get("Cuota_BetPlay") in ("", None, 0)
-                and mercado in cuotas_leidas
-                and fila_norm.get("Prob_Modelo_%") not in ("", None)
-            ):
-                cuota_directa = float(cuotas_leidas[mercado])
-                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
-                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
-                    cuota_betplay=cuota_directa,
-                    deporte=deporte_norm,
-                )
-                fila_norm["Cuota_BetPlay"] = round(cuota_directa, 2)
-                fila_norm["Cuota_Justa"] = c_justa
-                fila_norm["Prob_Modelo_%"] = p_cal
-                fila_norm["Prob_Implicita_%"] = p_imp
-                fila_norm["EV_%"] = ev_d
 
             if mercado in ("1X (Local o Empate)", "X2 (Visita o Empate)") and mercado in cuotas_leidas:
                 cuota_doble = float(cuotas_leidas[mercado])
@@ -343,19 +479,11 @@ def _construir_tabla_calibrada(
                 fila_norm["Prob_Implicita_%"] = p_imp
                 fila_norm["EV_%"] = ev_d
 
-            cuota_val = fila_norm.get("Cuota_BetPlay", "")
-            prob_imp = round(100.0 / float(cuota_val), 2) if cuota_val not in ("", None, 0) else 0.0
-            equipo_ref = (
-                equipo_local
-                if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
-                else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
-            )
-            fila_norm.setdefault("Equipo", equipo_ref)
-            fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
-            fila_norm["Prob_Implicita_%"] = prob_imp
             tabla_lista.append(fila_norm)
-        tabla_lista.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
-        return tabla_lista
+
+        return _completar_cuotas_faltantes_en_tabla(
+            tabla_lista, cuotas_leidas, deporte_norm, equipo_local, equipo_visita
+        )
 
     tabla = []
     for mercado, cuota in cuotas_leidas.items():
@@ -601,7 +729,12 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
         aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
 
     with st.spinner("Consolidando cuotas, simulando 15.000 escenarios y auditando contexto..."):
-        cuotas_leidas = _normalizar_nombres_cuotas(dict(cuotas_manuales), eq_loc, eq_vis)
+        cuotas_leidas = _normalizar_nombres_cuotas(
+            dict(cuotas_manuales),
+            eq_loc,
+            eq_vis,
+            es_nba=_es_nba(comp_sel),
+        )
 
         row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
         row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
