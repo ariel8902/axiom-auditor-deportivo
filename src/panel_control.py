@@ -1,5 +1,3 @@
-REGLA_AUDITORIA_DISCIPLINA = """En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. En Fútbol se auditan mercados principales y secundarios (1X2, Goles, 1X/X2/12, BTTS, DNB). Aprueba HASTA 2 OPCIONES independientes en un mismo partido ÚNICAMENTE si cada una supera Probabilidad >= 65%, Cuota >= 1.45 y EV > 0; si solo 1 cumple, muestra solo 1; si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."""
-
 from datetime import datetime
 import io
 import json
@@ -41,9 +39,42 @@ from nucleo_montecarlo import (
     evaluar_todos_los_mercados,
 )
 from consejo_ia import (
+    REGLA_AUDITORIA_DISCIPLINA,
     consultar_consejo_ia,
     enviar_alerta_telegram,
 )
+
+
+def _es_nba(competicion: str) -> bool:
+    comp_low = str(competicion or "").lower()
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
+
+
+def _es_mercado_prohibido_nba(mercado: str) -> bool:
+    """Detecta mercados exclusivos de fútbol (X, 1X, X2, 12) usando límites de palabra para no bloquear líneas como 212.5 Pts."""
+    m_low = str(mercado or "").strip().lower()
+    return bool(re.search(r"\b(empate|1x|x2|12)\b|\(x\)", m_low))
+
+
+def _familia_mercado_independiente(mercado: str) -> str:
+    """Clasifica el mercado en macro-familias independientes ('GOLES' vs 'RESULTADO') con límites de palabra."""
+    m = str(mercado or "").strip().lower()
+    m_norm = (
+        m.replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+        .replace(",", ".")
+    )
+    if re.search(r"\b(total|over|under|mas\s+de|menos\s+de|pts|goles|ambos|btts)\b", m_norm):
+        return "GOLES"
+    if (
+        re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb|draw\s+no\s+bet|ganador|moneyline|1x2|ml)\b", m_norm)
+        or any(k in m_norm for k in ("local (1)", "visita (2)", "empate (x)"))
+    ):
+        return "RESULTADO"
+    return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_norm)).strip().upper()
 
 
 def _obtener_webhook_sheets() -> str:
@@ -277,7 +308,7 @@ def _construir_tabla_calibrada(
         tabla_lista = []
         for f in filas_sync:
             mercado = str(f.get("Mercado", ""))
-            if deporte_norm == "nba" and any(x in mercado.lower() for x in ("empate", "(x)", "1x", "x2", "12")):
+            if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
                 continue
 
             fila_norm = dict(f)
@@ -338,7 +369,7 @@ def _construir_tabla_calibrada(
         if prob_cruda is None:
             continue
 
-        if deporte_norm == "nba" and any(x in mercado.lower() for x in ("empate", "(x)", "1x", "x2", "12")):
+        if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
             continue
 
         prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
@@ -396,26 +427,46 @@ def _enriquecer_tabla_con_kelly(
     banca_cop: float,
     dictamen: str,
     confianza: str,
+    competicion: str = "",
 ) -> list[dict]:
-    tabla_con_stake = []
-    picks_candidatos = []
+    # AXIOM v2.0 FINAL:
+    # - NBA: Prob >= 66.5%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 1 pick/partido
+    # - Fútbol: Prob >= 65.0%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 2 picks de familias independientes ('GOLES' vs 'RESULTADO')
+    es_nba = _es_nba(competicion)
+    prob_minima = 66.5 if es_nba else 65.0
+    max_picks_partido = 1 if es_nba else 2
 
-    for fila in tabla_completa:
-        fila_out = dict(fila)
+    # Priorizar por mayor Prob_Modelo_% y luego mayor EV_%
+    indices_ordenados = sorted(
+        range(len(tabla_completa)),
+        key=lambda i: (
+            float(tabla_completa[i].get("Prob_Modelo_%", 0.0) or 0.0),
+            float(tabla_completa[i].get("EV_%", -999.0) or -999.0),
+        ),
+        reverse=True,
+    )
+
+    tabla_con_stake = [dict(f) for f in tabla_completa]
+    picks_candidatos = []
+    familias_aprobadas = set()
+
+    for idx in indices_ordenados:
+        fila_out = tabla_con_stake[idx]
         cuota_val = float(fila_out["Cuota_BetPlay"]) if fila_out.get("Cuota_BetPlay") not in ("", None) else 0.0
         ev_val = float(fila_out["EV_%"]) if fila_out.get("EV_%") not in ("", None) else -1.0
         prob_mod = float(fila_out.get("Prob_Modelo_%", 0.0))
         prob_imp = float(fila_out.get("Prob_Implicita_%", round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0))
+        familia_mkt = _familia_mercado_independiente(fila_out.get("Mercado", ""))
 
         div = abs(prob_mod - prob_imp)
         apto_filtro = (
             cuota_val >= 1.45
             and 0.0 < ev_val <= 30.0
             and div <= 30.0
-            and prob_mod >= 65.0
+            and prob_mod >= prob_minima
         )
 
-        if apto_filtro and len(picks_candidatos) < 2:
+        if apto_filtro and len(picks_candidatos) < max_picks_partido and familia_mkt not in familias_aprobadas:
             st_info = calcular_stake_kelly(
                 prob_modelo_pct=prob_mod,
                 cuota_betplay=cuota_val,
@@ -425,15 +476,20 @@ def _enriquecer_tabla_con_kelly(
             )
             fila_out["stake"] = st_info
             picks_candidatos.append(fila_out)
+            familias_aprobadas.add(familia_mkt)
         else:
+            motivo_rechazo = (
+                f"Familia repetida ({familia_mkt})"
+                if apto_filtro and familia_mkt in familias_aprobadas
+                else f"No cumple filtro v2.0 (Prob>={prob_minima}%, 0<EV<=30%, Div<=30) o excede máx. {max_picks_partido} pick(s)"
+            )
             fila_out["stake"] = {
                 "ejecutable": False,
                 "stake_pct": 0.0,
                 "stake_cop": 0,
                 "unidades": 0.0,
-                "motivo": "No cumple filtro o excede máx. 2 picks",
+                "motivo": motivo_rechazo,
             }
-        tabla_con_stake.append(fila_out)
 
     aplicar_control_exposicion_diaria(picks_candidatos, banca_cop)
 
@@ -447,7 +503,7 @@ def _enriquecer_tabla_con_kelly(
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual")
+st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.0)")
 
 with st.sidebar:
     st.header("Gestión de Banca (Kelly Blindado)")
@@ -458,7 +514,7 @@ with st.sidebar:
         value=1000000,
         step=50000,
     )
-    st.caption("Quarter-Kelly | Topes: 2.5% Alta, 1.5% Media, 0.75% Baja | Recorte 0.5x si hay RIESGO.")
+    st.caption("AXIOM v2.0 | Fútbol: Prob>=65%, máx 2 fam. indep. | NBA: Prob>=66.5%, máx 1 pick | Cuota>=1.45, 0<EV<=30%, Div<=30.")
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -574,7 +630,14 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             competicion=comp_sel,
         )
         auditoria, veredicto = consultar_consejo_ia(
-            comp_sel, eq_loc, eq_vis, meta, intel, tabla_completa, contexto_manual
+            comp_sel,
+            eq_loc,
+            eq_vis,
+            meta,
+            intel,
+            tabla_completa,
+            contexto_manual,
+            regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
         )
         dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
         tabla_final = _enriquecer_tabla_con_kelly(
@@ -582,9 +645,15 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             banca_cop=banca_cop,
             dictamen=dictamen_ctx,
             confianza=confianza_ctx,
+            competicion=comp_sel,
         )
 
     st.success(f"Cuotas extraídas correctamente: {len(cuotas_leidas)} mercados detectados.")
+    if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
+        "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
+    ):
+        st.warning("Aviso AXIOM v2.0 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+
     st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
 
     c_aud, c_ver = st.columns(2)
@@ -619,7 +688,7 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
     bloque_stakes = "\n".join(stakes_activos) if stakes_activos else "Sin ejecucion (ningun mercado supero filtros de riesgo)."
 
     msg_tg = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA: {eq_loc} vs {eq_vis}\n"
+        f"AUDITORIA DEPORTIVA (AXIOM v2.0): {eq_loc} vs {eq_vis}\n"
         f"Fase: {intel['tipo_partido']} | Dictamen: {dictamen_ctx}\n"
         f"Proyeccion: {meta.get('goles_esperados_totales', meta.get('total_proyectado'))}\n\n"
         f"STAKE KELLY BLINDADO (Banca ${int(banca_cop):,} COP):\n{bloque_stakes}\n\n"

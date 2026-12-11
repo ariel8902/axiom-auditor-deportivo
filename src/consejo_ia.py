@@ -14,6 +14,21 @@ from rapidocr_onnxruntime import RapidOCR
 DIR_BASE = Path(__file__).resolve().parent.parent
 ARCHIVO_ENV = DIR_BASE / ".env"
 
+# Única fuente de verdad para AXIOM v2.0 (importada directamente por panel_control.py)
+REGLA_AUDITORIA_DISCIPLINA = (
+    "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
+    "En NBA aprueba MÁXIMO 1 OPCIÓN por partido (la de mayor probabilidad) ÚNICAMENTE si supera Probabilidad >= 66.5%, Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts. "
+    "En Fútbol se auditan mercados principales y secundarios (1X2, Goles, 1X/X2/12, BTTS, DNB) y aprueba HASTA 2 OPCIONES de familias independientes "
+    "(1 de RESULTADO y 1 de GOLES, prohibido duplicar 2 mercados de goles o 2 de resultado en el mismo juego) "
+    "ÚNICAMENTE si cada una supera Probabilidad >= 65.0%, Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts; si solo 1 cumple, muestra solo 1; si ninguna cumple, dicta NO OPERAR. "
+    "No inventes bajas, lesiones ni noticias no verificadas."
+)
+
+
+def _es_deporte_nba(competicion: str) -> bool:
+    comp_low = str(competicion or "").lower()
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
+
 
 def _crear_sesion_robusta() -> requests.Session:
     s = requests.Session()
@@ -271,7 +286,7 @@ def _extraer_cuotas_ocr_respaldo(
 
 
 def _sanitizar_texto_veredicto(texto: str, max_picks: int = 2) -> str:
-    """Corrige 'Problema:' -> 'Probabilidad:' y limita estrictamente a max_picks jugadas."""
+    """Corrige 'Problema:' -> 'Probabilidad:' y limita a max_picks únicamente dentro del bloque de opciones aprobadas."""
     if not texto:
         return texto
 
@@ -280,17 +295,29 @@ def _sanitizar_texto_veredicto(texto: str, max_picks: int = 2) -> str:
 
     lineas = texto.splitlines()
     filtradas: List[str] = []
+    en_bloque_opciones = False
+
     for ln in lineas:
-        m_num = re.match(r"^\s*(\d+)\.\s+", ln)
-        if m_num and int(m_num.group(1)) > max_picks:
+        ln_up = ln.strip().upper()
+        if "OPCIONES DE APUESTA APROBADAS" in ln_up:
+            en_bloque_opciones = True
+            filtradas.append(ln)
             continue
+        if any(sec in ln_up for sec in ("LECTURA CONTEXTUAL", "CONFIANZA Y RIESGO", "OPERACIÓN BLOQUEADA", "OPERACION BLOQUEADA")):
+            en_bloque_opciones = False
+
+        if en_bloque_opciones:
+            m_num = re.match(r"^\s*(\d+)\.\s+", ln)
+            if m_num and int(m_num.group(1)) > max_picks:
+                continue
+
         filtradas.append(ln)
 
     return "\n".join(filtradas).strip()
 
 
 def _normalizar_familia_freno(mercado: str) -> str:
-    """Normaliza la etiqueta del mercado a su familia lógica (ej. -1.5 y +0.5 -> 'handicap')."""
+    """Agrupa mercados en familias independientes: 'GOLES' vs 'RESULTADO' usando límites de palabra."""
     m = (mercado or "").strip().lower()
     m_sin_acento = (
         m.replace("á", "a")
@@ -300,19 +327,16 @@ def _normalizar_familia_freno(mercado: str) -> str:
         .replace("ú", "u")
         .replace(",", ".")
     )
-    if any(k in m_sin_acento for k in ("handicap", "spread")):
-        return "handicap"
-    if any(k in m_sin_acento for k in ("total", "over", "under", "mas de", "menos de", "pts")):
-        return "total"
-    if any(k in m_sin_acento for k in ("doble oportunidad", "1x", "x2", "12")):
-        return "doble_oportunidad"
-    if any(k in m_sin_acento for k in ("sin empate", "dnb", "draw no bet")):
-        return "dnb"
-    if any(k in m_sin_acento for k in ("ambos", "btts")):
-        return "btts"
-    if any(k in m_sin_acento for k in ("ganador", "moneyline", "1x2", "ml")):
-        return "ganador"
-    return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_sin_acento)).strip()
+    # 1. Macro-familia GOLES (totales de partido, totales de equipo, puntos y ambos marcan)
+    if re.search(r"\b(total|over|under|mas\s+de|menos\s+de|pts|goles|ambos|btts)\b", m_sin_acento):
+        return "GOLES"
+    # 2. Macro-familia RESULTADO (ganador 1X2, doble oportunidad con bordes de palabra \b12\b, DNB y hándicap)
+    if (
+        re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb|draw\s+no\s+bet|ganador|moneyline|1x2|ml)\b", m_sin_acento)
+        or any(k in m_sin_acento for k in ("local (1)", "visita (2)", "empate (x)"))
+    ):
+        return "RESULTADO"
+    return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_sin_acento)).strip().upper()
 
 
 def _extraer_numero_freno(data: Dict[str, Any], claves: List[str], default: float = 0.0) -> float:
@@ -360,11 +384,11 @@ def filtrar_picks_seguros(
     max_ev: float = 0.30,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
-    Aplica frenos de seguridad sobre candidatos:
+    Aplica frenos de seguridad AXIOM v2.0 sobre candidatos:
       1) Divergencia máxima |prob_modelo - (1/cuota)| <= max_divergencia (default 30 pts).
       2) Tope de EV <= max_ev (default +30%); si supera el tope, pasa a 'sospechosos'.
-      3) Deduplicación por equipo + familia normalizada de mercado.
-      4) Límite estricto de max_picks.
+      3) Independencia de familia de mercado a nivel de partido ('GOLES' vs 'RESULTADO').
+      4) Límite estricto de max_picks (1 en NBA, 2 en Fútbol).
     """
     aprobados: List[Dict[str, Any]] = []
     bloqueados: List[Dict[str, Any]] = []
@@ -372,8 +396,7 @@ def filtrar_picks_seguros(
     familias_vistas = set()
 
     for pick in mapear_picks_a_frenos(picks):
-        equipo = pick["equipo"].lower()
-        familia = pick["mercado"].lower()
+        familia = pick["mercado"].upper()
         cuota = pick["cuota"]
         prob = pick["prob_modelo"]
         ev_eval = pick["ev"]
@@ -395,11 +418,10 @@ def filtrar_picks_seguros(
             })
             continue
 
-        clave_familia = f"{equipo}|{familia}" if equipo else familia
-        if clave_familia and clave_familia in familias_vistas:
+        if familia and familia in familias_vistas:
             bloqueados.append({
                 **pick,
-                "motivo": f"DUPLICADO_FAMILIA ({clave_familia})",
+                "motivo": f"MISMA_FAMILIA_PARTIDO ({familia})",
             })
             continue
 
@@ -410,8 +432,8 @@ def filtrar_picks_seguros(
             })
             continue
 
-        if clave_familia:
-            familias_vistas.add(clave_familia)
+        if familia:
+            familias_vistas.add(familia)
         aprobados.append(pick)
 
     return {
@@ -447,12 +469,17 @@ def consultar_consejo_ia(
     meta: Dict[str, Any],
     inteligencia: Dict[str, Any],
     tabla_mercados: List[Dict[str, Any]],
-    contexto_usuario: str = ""
+    contexto_usuario: str = "",
+    regla_disciplina: str = REGLA_AUDITORIA_DISCIPLINA,
 ) -> Tuple[str, str]:
     cfg = _cargar_env()
     groq_key = _buscar_llave(cfg, ["GROQ"], "gsk_") or _buscar_llave(cfg, ["GROQ"])
     gemini_key = _buscar_llave(cfg, ["GEMINI", "GOOGLE"], "AIza") or _buscar_llave(cfg, ["GEMINI", "GOOGLE"])
     sesion = _crear_sesion_robusta()
+
+    es_nba = _es_deporte_nba(competicion)
+    prob_minima = 66.5 if es_nba else 65.0
+    max_picks_deporte = 1 if es_nba else 2
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
@@ -486,7 +513,7 @@ def consultar_consejo_ia(
                 mercados_descartados.append(f"{linea_m} [DESCARTADO: {equipo_visita} tiene {len(bajas_vis)} bajas confirmadas]")
                 continue
 
-            if c_bp >= 1.45 and prob_m >= 65.0 and ev_m > 0:
+            if c_bp >= 1.45 and prob_m >= prob_minima and ev_m > 0:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
                 candidatos_brutos.append({
                     **m,
@@ -499,16 +526,25 @@ def consultar_consejo_ia(
                 })
             else:
                 razones = []
-                if prob_m < 65.0:
-                    razones.append(f"Probabilidad {prob_m}% < 65%")
+                if prob_m < prob_minima:
+                    razones.append(f"Probabilidad {prob_m}% < {prob_minima}%")
                 if c_bp < 1.45:
                     razones.append(f"Cuota {c_bp} < 1.45")
                 if ev_m <= 0:
                     razones.append(f"EV {ev_m}% <= 0%")
                 mercados_descartados.append(f"{linea_m} [DESCARTADO: {', '.join(razones)}]")
 
-    candidatos_brutos.sort(key=lambda x: float(x.get("EV_%", 0.0)), reverse=True)
-    res_frenos = filtrar_picks_seguros(candidatos_brutos, max_picks=2, max_divergencia=0.30, max_ev=0.30)
+    # Ordenar por Probabilidad primero y EV segundo (idéntico al motor de panel_control.py)
+    candidatos_brutos.sort(
+        key=lambda x: (float(x.get("Prob_Modelo_%", 0.0)), float(x.get("EV_%", 0.0))),
+        reverse=True,
+    )
+    res_frenos = filtrar_picks_seguros(
+        candidatos_brutos,
+        max_picks=max_picks_deporte,
+        max_divergencia=0.30,
+        max_ev=0.30,
+    )
 
     for b in res_frenos["bloqueados"]:
         mercados_descartados.append(f"{b.get('_linea_base', b.get('Mercado', ''))} [DESCARTADO: {b.get('motivo', 'BLOQUEADO')}]")
@@ -523,13 +559,13 @@ def consultar_consejo_ia(
             f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | "
             f"CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}% | Mov={ap.get('Señal_Mercado')}"
         )
-        mercados_unicos.append(f"{linea_ap} | Clasificación={tag_val}")
+        mercados_unicos.append(f"{linea_ap} | Familia={ap.get('mercado', '')} | Clasificación={tag_val}")
 
     meta_limpia = dict(meta or {})
     resumen_validos = (
         "\n".join(mercados_unicos)
         if mercados_unicos
-        else "NINGUNO (Ningún mercado superó simultáneamente los filtros de probabilidad, cuota, EV, coherencia de bajas, divergencia <= 30 pts, tope EV <= 30% y deduplicación por familia)"
+        else f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, Cuota >= 1.45, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia)"
     )
 
     toks_loc = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
@@ -540,6 +576,9 @@ def consultar_consejo_ia(
     ]
 
     expediente = f"""
+REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.0):
+{regla_disciplina}
+
 PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
 INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
 ÚLTIMOS 5 {equipo_local}: {', '.join(inteligencia.get('local', {}).get('ultimos_5', [])) or 'Sin datos'}
@@ -549,17 +588,18 @@ BAJAS {equipo_visita}: {', '.join(bajas_vis) or 'Sin bajas confirmadas en parte 
 TITULARES / NOTICIAS PREVIAS (PRENSA OFICIAL <40H): {' | '.join(titulares_filtrados) or 'Sin titulares verificados para estos equipos'}
 NOTA TÁCTICA DEL OPERADOR: {contexto_usuario or 'Ninguna'}
 PARÁMETROS SIMULACIÓN: {json.dumps(meta_limpia, ensure_ascii=False)}
-RESUMEN AUDITORÍA CUANTITATIVA: {len(tabla_mercados)} mercados analizados | {len(mercados_unicos)} seleccionados (máx 2) | {len(mercados_descartados)} descartados/retenidos.
+RESUMEN AUDITORÍA CUANTITATIVA: {len(tabla_mercados)} mercados analizados | {len(mercados_unicos)} seleccionados (máx {max_picks_deporte}) | {len(mercados_descartados)} descartados/retenidos.
 
-MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL NOMBRE Y CIFRAS:
+MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - COPIA TEXTUALMENTE EL NOMBRE Y CIFRAS:
 {resumen_validos}
 """
 
     prompt_auditor = (
         f"Eres el Auditor Contextual y Táctico (Primera Línea) para {equipo_local} vs {equipo_visita}. "
+        f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_disciplina}). "
         "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
         "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
-        "Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES)'. "
+        f"Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)'. "
         "En máximo 4 líneas directas, evalúa el contexto y al final escribe obligatoriamente en una línea aparte UNO de estos 3 dictámenes exactos:\n"
         "- 'DICTAMEN_CONTEXTO: RESPALDA' -> Si el contexto confirma o no invalida las líneas aprobadas.\n"
         "- 'DICTAMEN_CONTEXTO: RESPALDA CON RIESGO' -> Si existe riesgo moderado (baja de jugador clave que exige stake bajo o cautela en alguno de los mercados, pero hay opciones viables).\n"
@@ -569,15 +609,16 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL 
 
     prompt_juez = (
         "Eres el Juez Cuantitativo y Táctico final. REGLAS INQUEBRANTABLES:\n"
+        f"0) {regla_disciplina}\n"
         "1) PROHIBIDO recomendar porcentajes de bankroll o Kelly.\n"
         "2) PROHIBIDO inventar nombres de jugadores, alineaciones o estadísticas que no aparezcan textualmente en el expediente.\n"
-        "3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES)' (nunca más de 2).\n"
+        f"3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)' (nunca más de {max_picks_deporte}).\n"
         "4) Escribe la palabra completa 'Probabilidad:' (NUNCA abrevies como 'Prob' ni escribas 'Problema').\n"
         "5) Si la lista aprobada dice NINGUNO, tu única salida en el bloque 1 es: NO OPERAR.\n"
         "6) Si el Auditor exige priorizar mercados totales/no afectados ante una baja clave, NO apruebes hándicaps ni ganadores directamente afectados por esa baja.\n\n"
         "Redacta el veredicto con una estructura visual limpia, directa y fácil de leer, exactamente con estos 3 bloques:\n\n"
         "✅ OPCIONES DE APUESTA APROBADAS\n"
-        "Lista numerada (máximo 1. y 2.) usando este formato exacto por línea:\n"
+        f"Lista numerada (máximo {max_picks_deporte} ítem/s) usando este formato exacto por línea:\n"
         "1. **[Nombre Exacto del Mercado]** | Cuota BetPlay: **[X.XX]** (Justa: [X.XX]) | Probabilidad: **[XX.X%]** | EV: **[+X.XX%]**\n\n"
         "📊 LECTURA CONTEXTUAL Y DE MERCADO\n"
         "- Máximo 3 viñetas cortas y concretas explicando cómo la instancia, bajas confirmadas o movimiento de cuota respaldan o condicionan estas entradas.\n\n"
@@ -620,7 +661,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL 
         motivo_bloqueo = (
             "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
             if desacuerdo_ia else
-            "Ningún mercado superó simultáneamente Probabilidad >= 65%, Cuota >= 1.45, EV > 0% y los filtros de divergencia/EV/deduplicación."
+            f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, Cuota >= 1.45, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia."
         )
         veredicto_txt = (
             "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n"
@@ -631,7 +672,10 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL 
             "- **Confianza:** Nula (Operación bloqueada por candado de consenso)\n"
             "- **Riesgo principal:** Entrar sin alineación entre datos estadísticos y contexto táctico."
         )
-        return _sanitizar_texto_veredicto(auditoria_txt, max_picks=2), _sanitizar_texto_veredicto(veredicto_txt, max_picks=2)
+        return (
+            _sanitizar_texto_veredicto(auditoria_txt, max_picks=max_picks_deporte),
+            _sanitizar_texto_veredicto(veredicto_txt, max_picks=max_picks_deporte),
+        )
 
     regla_stake = (
         "\nREGLA OBLIGATORIA DE RIESGO: El Auditor marcó 'RESPALDA CON RIESGO'. "
@@ -653,7 +697,10 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO 2 OPCIONES) - COPIA TEXTUALMENTE EL 
         if ok_jg:
             veredicto_txt = veredicto_groq
 
-    return _sanitizar_texto_veredicto(auditoria_txt, max_picks=2), _sanitizar_texto_veredicto(veredicto_txt, max_picks=2)
+    return (
+        _sanitizar_texto_veredicto(auditoria_txt, max_picks=max_picks_deporte),
+        _sanitizar_texto_veredicto(veredicto_txt, max_picks=max_picks_deporte),
+    )
 
 
 def enviar_alerta_telegram(mensaje: str) -> Tuple[bool, str]:
