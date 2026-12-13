@@ -135,25 +135,31 @@ def _sincronizar_picks_google_sheets(
     enviados = 0
     ultimo_estado = ""
 
+    stake_label = "Bajo / Minimo" if ("RIESGO" in dictamen.upper() or confianza.lower() == "baja") else "Estandar"
+
     for fila in tabla_final:
         stake_pct = float(fila.get("Stake_%", 0) or 0)
         if stake_pct > 0:
+            # Esquema unificado A:O de Bitacora_AXIOM:
+            # A:Fecha | B:Hora | C:Competicion | D:Partido | E:Pick | F:Prob_Modelo_%
+            # G:Cuota_Justa | H:Cuota_Tomada | I:EV_% | J:Dictamen_Auditor | K:Stake_Sugerido
+            # L:Cuota_Cierre | M:Resultado | N:Ganancia_Neta | O:Origen
             fila_gs = [
                 fecha_txt,
                 hora_txt,
                 competicion,
                 partido_txt,
                 fila.get("Mercado", ""),
-                fila.get("Prob_Modelo_%", ""),
-                fila.get("Cuota_BetPlay", ""),
-                fila.get("Cuota_Justa", ""),
-                fila.get("EV_%", ""),
+                str(fila.get("Prob_Modelo_%", "")).replace(".", ","),
+                str(fila.get("Cuota_Justa", "")).replace(".", ","),
+                str(fila.get("Cuota_BetPlay", "")).replace(".", ","),
+                str(fila.get("EV_%", "")).replace(".", ","),
                 dictamen,
-                confianza.capitalize(),
-                fila.get("Stake_COP", "$0"),
-                origen_puerta,
-                "PENDIENTE",
-                "",
+                stake_label,
+                "",            # L: Cuota_Cierre
+                "",            # M: Resultado
+                "",            # N: Ganancia_Neta
+                origen_puerta, # O: Origen ('WEB' o 'LOCAL')
             ]
             try:
                 resp = requests.post(
@@ -163,8 +169,16 @@ def _sincronizar_picks_google_sheets(
                     timeout=15,
                 )
                 if resp.status_code == 200:
-                    enviados += 1
-                    ultimo_estado = "HTTP 200"
+                    try:
+                        data_resp = resp.json()
+                        if data_resp.get("ok"):
+                            enviados += 1
+                            ultimo_estado = "OK (Sincronizado en Drive)"
+                        else:
+                            ultimo_estado = f"Error Apps Script: {data_resp.get('error', 'desconocido')}"
+                    except Exception:
+                        enviados += 1
+                        ultimo_estado = "HTTP 200"
                 else:
                     cola_url = webhook_url[-18:] if len(webhook_url) >= 18 else webhook_url
                     ultimo_estado = f"HTTP {resp.status_code} | fin_url=...{cola_url} | len={len(webhook_url)}"
@@ -175,6 +189,27 @@ def _sincronizar_picks_google_sheets(
         ultimo_estado = "No hubo filas con Stake_% > 0"
 
     return enviados, ultimo_estado
+
+
+def _leer_bitacora_google_sheets() -> tuple[pd.DataFrame | None, str]:
+    """Consulta la bitácora completa en Google Drive mediante el endpoint doGet del Web App."""
+    webhook_url = "".join(_obtener_webhook_sheets().split())
+    if not webhook_url:
+        return None, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
+    try:
+        resp = requests.get(webhook_url, allow_redirects=True, timeout=15)
+        if resp.status_code != 200:
+            return None, f"HTTP {resp.status_code}"
+        data = resp.json()
+        if not data.get("ok"):
+            return None, str(data.get("error", "Respuesta sin ok=true"))
+        rows = data.get("rows", [])
+        if len(rows) < 2:
+            return pd.DataFrame(), "Hoja sin registros aún."
+        df_gs = pd.DataFrame(rows[1:], columns=rows[0])
+        return df_gs, "OK"
+    except Exception as exc:
+        return None, str(exc)
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
@@ -989,3 +1024,19 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         st.caption(f"Telegram: {resp_tg}")
     else:
         st.warning(f"Telegram: {resp_tg}")
+
+# ==============================================================================
+# VISOR DE BITÁCORA SINCRONIZADA EN GOOGLE DRIVE (ACCESIBLE DESDE PC Y HONOR)
+# ==============================================================================
+st.divider()
+with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIOM)", expanded=False):
+    if st.button("🔄 Actualizar Bitácora desde Google Drive", use_container_width=True):
+        with st.spinner("Consultando Bitacora_AXIOM en Google Sheets..."):
+            df_gs, msg_gs = _leer_bitacora_google_sheets()
+            if df_gs is not None and not df_gs.empty:
+                st.success(f"Total registros sincronizados en Drive: {len(df_gs)}")
+                st.dataframe(df_gs.tail(25), use_container_width=True, hide_index=True)
+            elif df_gs is not None:
+                st.info(msg_gs)
+            else:
+                st.error(f"No se pudo leer Bitacora_AXIOM: {msg_gs}")
