@@ -9,13 +9,14 @@ import requests
 import streamlit as st
 from PIL import Image, ImageGrab
 
-# Importar Módulo 1 (Calibración) y Módulo 2 (Kelly Blindado + Sanitizador Telegram)
+# Importar Módulo 1 (Calibración), Módulo 2 (Kelly Blindado + Sanitizador Telegram) y Puente Aleia
 from lector_cuotas import calibrar_probabilidad
 from gestion_stake import (
     calcular_stake_kelly,
     aplicar_control_exposicion_diaria,
     sanitizar_texto_plano,
 )
+from puente_aleia import consultar_parte_oficial_aleia
 
 # Compatibilidad si lector_cuotas.py conservó o no las funciones antiguas
 try:
@@ -75,6 +76,33 @@ def _familia_mercado_independiente(mercado: str) -> str:
     ):
         return "RESULTADO"
     return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_norm)).strip().upper()
+
+
+def _prioridad_estabilidad_mercado(mercado: str) -> int:
+    """
+    Desempate determinístico por estabilidad estadística del mercado (mayor = más estable):
+    4: Hándicap / Spread / Doble Oportunidad / Sin Empate (mayor colchón táctico)
+    3: Ganador Directo / Moneyline
+    2: Total de Puntos / Goles del Partido (Over/Under)
+    1: Total Individual de Equipo / Ambos Marcan
+    """
+    m = str(mercado or "").strip().lower()
+    m_norm = (
+        m.replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    if re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb)\b", m_norm):
+        return 4
+    if re.search(r"\b(ganador|moneyline|ml|local\s*\(1\)|visita\s*\(2\))\b", m_norm):
+        return 3
+    if re.search(r"\b(total\s+de\s+(?:puntos|goles)\s+de|local\s+over|visita\s+over|ambos|btts)\b", m_norm):
+        return 1
+    if re.search(r"\b(total|over|under|mas\s+de|menos\s+de)\b", m_norm):
+        return 2
+    return 0
 
 
 def _obtener_webhook_sheets() -> str:
@@ -557,20 +585,27 @@ def _enriquecer_tabla_con_kelly(
     confianza: str,
     competicion: str = "",
 ) -> list[dict]:
-    # AXIOM v2.0 FINAL:
+    # AXIOM v2.2 FINAL (Pick Único Sincronizado):
     # - NBA: Prob >= 66.5%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 1 pick/partido
-    # - Fútbol: Prob >= 65.0%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 2 picks de familias independientes ('GOLES' vs 'RESULTADO')
+    # - Fútbol: Prob >= 65.0%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 1 pick/partido
+    # - Desempate determinístico: Prob_Modelo_% -> EV_% -> Estabilidad del Mercado -> Margen de Cuota
     es_nba = _es_nba(competicion)
     prob_minima = 66.5 if es_nba else 65.0
-    max_picks_partido = 1 if es_nba else 2
+    max_picks_partido = 1
 
-    # Priorizar por mayor Prob_Modelo_% y luego mayor EV_%
+    def _clave_orden_pick(i: int) -> tuple:
+        fila = tabla_completa[i]
+        prob = round(float(fila.get("Prob_Modelo_%", 0.0) or 0.0), 4)
+        ev = round(float(fila.get("EV_%", -999.0) or -999.0), 4)
+        estabilidad = _prioridad_estabilidad_mercado(fila.get("Mercado", ""))
+        cuota_bp = float(fila.get("Cuota_BetPlay", 0.0) or 0.0)
+        cuota_jt = float(fila.get("Cuota_Justa", cuota_bp) or cuota_bp)
+        holgura_cuota = round(cuota_bp - cuota_jt, 4)
+        return (prob, ev, estabilidad, holgura_cuota)
+
     indices_ordenados = sorted(
         range(len(tabla_completa)),
-        key=lambda i: (
-            float(tabla_completa[i].get("Prob_Modelo_%", 0.0) or 0.0),
-            float(tabla_completa[i].get("EV_%", -999.0) or -999.0),
-        ),
+        key=_clave_orden_pick,
         reverse=True,
     )
 
@@ -607,9 +642,9 @@ def _enriquecer_tabla_con_kelly(
             familias_aprobadas.add(familia_mkt)
         else:
             motivo_rechazo = (
-                f"Familia repetida ({familia_mkt})"
-                if apto_filtro and familia_mkt in familias_aprobadas
-                else f"No cumple filtro v2.0 (Prob>={prob_minima}%, 0<EV<=30%, Div<=30) o excede máx. {max_picks_partido} pick(s)"
+                "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
+                if apto_filtro
+                else f"No cumple filtro v2.2 (Prob>={prob_minima}%, 0<EV<=30%, Div<=30)"
             )
             fila_out["stake"] = {
                 "ejecutable": False,
@@ -631,7 +666,7 @@ def _enriquecer_tabla_con_kelly(
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.0)")
+st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.2)")
 
 with st.sidebar:
     st.header("Gestión de Banca (Kelly Blindado)")
@@ -642,7 +677,7 @@ with st.sidebar:
         value=1000000,
         step=50000,
     )
-    st.caption("AXIOM v2.0 | Fútbol: Prob>=65%, máx 2 fam. indep. | NBA: Prob>=66.5%, máx 1 pick | Cuota>=1.45, 0<EV<=30%, Div<=30.")
+    st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -669,30 +704,81 @@ with c2:
 
 if "intel" not in st.session_state:
     st.session_state["intel"] = {}
+if "parte_aleia_map" not in st.session_state:
+    st.session_state["parte_aleia_map"] = {}
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
-if st.button("Analizar Contexto Real del Partido (Fase, Últimos 5, Bajas y Noticias)", type="primary"):
-    with st.spinner("Consultando calendario, fase del torneo, últimos 5 juegos y noticias..."):
+
+# ==============================================================================
+# PASO 1: RADAR TÁCTICO Y PARTE MÉDICO OFICIAL EN ALEIA (ANTES DE METER CUOTAS)
+# ==============================================================================
+st.divider()
+st.subheader("🔍 1. Consultar Parte Oficial en Aleia (Sede, Existencia y Bajas)")
+
+c_p1, c_p2 = st.columns([2, 2])
+with c_p1:
+    fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now()).strftime("%Y-%m-%d")
+with c_p2:
+    forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
+
+clave_parte_fecha = f"{clave_partido}|{fecha_partido_txt}"
+
+if st.button("🔍 1. Consultar Parte Oficial en Aleia", type="primary", use_container_width=True):
+    with st.spinner("Aleia verificando calendario oficial, sede y parte médico por equipo..."):
+        deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
+        res_parte = consultar_parte_oficial_aleia(
+            deporte=deporte_txt,
+            competicion=comp_sel,
+            equipo_local=eq_loc,
+            equipo_visitante=eq_vis,
+            fecha_partido=fecha_partido_txt,
+            forzar_actualizacion=forzar_aleia,
+        )
+        st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
         st.session_state["intel"][clave_partido] = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
 
+parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
 intel = st.session_state["intel"].get(clave_partido)
 
+parte_editado = ""
+if parte:
+    if not parte.get("ok"):
+        st.error(parte.get("mensaje_estado", "Error en el puente con Aleia."))
+    else:
+        if parte.get("alerta_critica"):
+            st.error(
+                f"⛔ ALERTA CRÍTICA ALEIA — NO METAS CUOTAS TODAVÍA:\n\n{parte.get('reporte_tactico', '')[:600]}"
+            )
+        elif parte.get("desde_cache"):
+            st.caption(f"⚡ Reporte desde caché compartida (válido 2h) | {parte.get('timestamp', '')} | Ruta: {parte.get('ruta_usada', '')}")
+        else:
+            st.caption(f"🌐 Reporte verificado en vivo | Ruta: {parte.get('ruta_usada', '')}")
+
+        parte_editado = st.text_area(
+            "Reporte oficial verificado por equipo y sede (edítalo si deseas ajustar algo antes de simular):",
+            value=parte.get("reporte_tactico", ""),
+            height=210,
+            key=f"txt_parte_{clave_parte_fecha}",
+        )
+else:
+    st.info("Ejecuta primero el **Paso 1** para verificar que el partido se juega hoy, confirmar sede y revisar bajas oficiales antes de digitar cuotas.")
+
 if intel:
-    st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede:** {intel['sede']}")
+    st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
     col_l, col_v = st.columns(2)
     with col_l:
         st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas {eq_loc}:** {', '.join(intel['local']['bajas']) or 'Sin bajas reportadas'}")
+        st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or 'Sin bajas reportadas'}")
     with col_v:
         st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas {eq_vis}:** {', '.join(intel['visita']['bajas']) or 'Sin bajas reportadas'}")
+        st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or 'Sin bajas reportadas'}")
     if intel["titulares_previa"]:
-        with st.expander("Titulares y Noticias Previas Detectadas", expanded=True):
+        with st.expander("Titulares y Noticias Previas Detectadas", expanded=False):
             for t in intel["titulares_previa"]:
                 st.write(f"- {t}")
 
 contexto_manual = st.text_input(
-    "Dato Táctico Adicional del Operador (opcional, ej: 'Final de vuelta, local obligado a remontar 2 goles' o 'Visita juega con suplentes')",
+    "Dato Táctico Adicional del Operador (opcional, ej: 'Final de vuelta, local obligado a remontar' o 'Visita con rotación')",
     value=""
 )
 
@@ -703,22 +789,29 @@ with st.expander("Ajustes Tácticos Aplicados (Ponderación 70% Forma Reciente +
     aj_atq_vis = a3.number_input("Ataque Visita %", value=float(intel["ajuste_ataque_visita"]) if intel else 0.0, step=1.0)
     aj_def_vis = a4.number_input("Defensa Visita %", value=float(intel["ajuste_defensa_visita"]) if intel else 0.0, step=1.0)
 
-st.subheader("Cuotas del Partido (Formato Texto o JSON)")
+# ==============================================================================
+# PASO 2: CUOTAS BETPLAY Y SIMULACIÓN HÍBRIDA AUDITADA
+# ==============================================================================
+st.divider()
+st.subheader("⚡ 2. Cuotas BetPlay y Simulación Híbrida")
 texto_cuotas_pegadas = st.text_area(
-    "Pega aquí las cuotas (una por línea: Mercado: Cuota o en JSON)",
-    height=110,
+    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota o en JSON)",
+    height=115,
     placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85"
 )
 
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
-if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True):
+if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True):
+    if not parte or not parte.get("ok"):
+        st.error("Primero ejecuta el **Paso 1 (Consultar Parte Oficial en Aleia)** para verificar sede y bajas antes de simular.")
+        st.stop()
     if not cuotas_manuales:
         st.error("Primero pega al menos una cuota válida en el cuadro de texto.")
         st.stop()
 
     if not intel:
-        with st.spinner("Obteniendo contexto del partido automáticamente..."):
+        with st.spinner("Obteniendo contexto estadístico del partido..."):
             intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
 
@@ -727,6 +820,12 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
         aj_def_loc = float(intel.get("ajuste_defensa_local", 0.0))
         aj_atq_vis = float(intel.get("ajuste_ataque_visita", 0.0))
         aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
+
+    contexto_consolidado = (
+        f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
+        f"{parte_editado.strip()}\n\n"
+        f"NOTA TÁCTICA ADICIONAL DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
+    ).strip()
 
     with st.spinner("Consolidando cuotas, simulando 15.000 escenarios y auditando contexto..."):
         cuotas_leidas = _normalizar_nombres_cuotas(
@@ -762,17 +861,32 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
             equipo_visita=eq_vis,
             competicion=comp_sel,
         )
+
+        # 1. Pre-seleccionar el ÚNICO pick ganador con desempate determinístico ANTES de llamar al Juez
+        tabla_pre_kelly = _enriquecer_tabla_con_kelly(
+            tabla_completa=tabla_completa,
+            banca_cop=banca_cop,
+            dictamen="RESPALDA",
+            confianza="alta",
+            competicion=comp_sel,
+        )
+        picks_ganadores = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
+        # El Juez recibe únicamente el pick ganador (o toda la tabla si ninguno superó filtros)
+        tabla_para_juez = picks_ganadores if picks_ganadores else tabla_completa
+
         auditoria, veredicto = consultar_consejo_ia(
             comp_sel,
             eq_loc,
             eq_vis,
             meta,
             intel,
-            tabla_completa,
-            contexto_manual,
+            tabla_para_juez,
+            contexto_consolidado,
             regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
         )
         dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
+
+        # 2. Recalcular stake final exacto con el dictamen y confianza reales del Juez
         tabla_final = _enriquecer_tabla_con_kelly(
             tabla_completa=tabla_completa,
             banca_cop=banca_cop,
@@ -785,7 +899,7 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
-        st.warning("Aviso AXIOM v2.0 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+        st.warning("Aviso AXIOM v2.2 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
 
     st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
 
@@ -852,7 +966,7 @@ if st.button("Ejecutar Simulación Híbrida y Auditoría Contextual", type="prim
     proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
 
     encabezado_limpio = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA (AXIOM v2.0)\n"
+        f"AUDITORIA DEPORTIVA (AXIOM v2.2)\n"
         f"Partido: {eq_loc} vs {eq_vis}\n"
         f"{linea_comp_hora}\n"
         f"Fase: {intel.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"

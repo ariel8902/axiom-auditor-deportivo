@@ -14,13 +14,12 @@ from rapidocr_onnxruntime import RapidOCR
 DIR_BASE = Path(__file__).resolve().parent.parent
 ARCHIVO_ENV = DIR_BASE / ".env"
 
-# Única fuente de verdad para AXIOM v2.0 (importada directamente por panel_control.py)
+# Única fuente de verdad para AXIOM v2.2 (importada directamente por panel_control.py)
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
-    "En NBA aprueba MÁXIMO 1 OPCIÓN por partido (la de mayor probabilidad) ÚNICAMENTE si supera Probabilidad >= 66.5%, Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts. "
-    "En Fútbol se auditan mercados principales y secundarios (1X2, Goles, 1X/X2/12, BTTS, DNB) y aprueba HASTA 2 OPCIONES de familias independientes "
-    "(1 de RESULTADO y 1 de GOLES, prohibido duplicar 2 mercados de goles o 2 de resultado en el mismo juego) "
-    "ÚNICAMENTE si cada una supera Probabilidad >= 65.0%, Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts; si solo 1 cumple, muestra solo 1; si ninguna cumple, dicta NO OPERAR. "
+    "En todos los deportes (Fútbol y NBA) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
+    "ÚNICAMENTE si supera Probabilidad >= 66.5% en NBA (o >= 65.0% en Fútbol), Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts; "
+    "si ninguna cumple, dicta NO OPERAR. "
     "No inventes bajas, lesiones ni noticias no verificadas."
 )
 
@@ -285,7 +284,7 @@ def _extraer_cuotas_ocr_respaldo(
     return cuotas, movimientos, "\n".join(lineas_debug)
 
 
-def _sanitizar_texto_veredicto(texto: str, max_picks: int = 2) -> str:
+def _sanitizar_texto_veredicto(texto: str, max_picks: int = 1) -> str:
     """Corrige 'Problema:' -> 'Probabilidad:' y limita a max_picks únicamente dentro del bloque de opciones aprobadas."""
     if not texto:
         return texto
@@ -327,10 +326,8 @@ def _normalizar_familia_freno(mercado: str) -> str:
         .replace("ú", "u")
         .replace(",", ".")
     )
-    # 1. Macro-familia GOLES (totales de partido, totales de equipo, puntos y ambos marcan)
     if re.search(r"\b(total|over|under|mas\s+de|menos\s+de|pts|goles|ambos|btts)\b", m_sin_acento):
         return "GOLES"
-    # 2. Macro-familia RESULTADO (ganador 1X2, doble oportunidad con bordes de palabra \b12\b, DNB y hándicap)
     if (
         re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb|draw\s+no\s+bet|ganador|moneyline|1x2|ml)\b", m_sin_acento)
         or any(k in m_sin_acento for k in ("local (1)", "visita (2)", "empate (x)"))
@@ -379,16 +376,16 @@ def mapear_picks_a_frenos(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def filtrar_picks_seguros(
     picks: List[Dict[str, Any]],
-    max_picks: int = 2,
+    max_picks: int = 1,
     max_divergencia: float = 0.30,
     max_ev: float = 0.30,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
-    Aplica frenos de seguridad AXIOM v2.0 sobre candidatos:
+    Aplica frenos de seguridad AXIOM v2.2 sobre candidatos:
       1) Divergencia máxima |prob_modelo - (1/cuota)| <= max_divergencia (default 30 pts).
       2) Tope de EV <= max_ev (default +30%); si supera el tope, pasa a 'sospechosos'.
       3) Independencia de familia de mercado a nivel de partido ('GOLES' vs 'RESULTADO').
-      4) Límite estricto de max_picks (1 en NBA, 2 en Fútbol).
+      4) Límite estricto de max_picks = 1 pick único sincronizado por partido.
     """
     aprobados: List[Dict[str, Any]] = []
     bloqueados: List[Dict[str, Any]] = []
@@ -479,15 +476,10 @@ def consultar_consejo_ia(
 
     es_nba = _es_deporte_nba(competicion)
     prob_minima = 66.5 if es_nba else 65.0
-    max_picks_deporte = 1 if es_nba else 2
+    max_picks_deporte = 1
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
-    loc_desmantelado = len(bajas_loc) >= 3
-    vis_desmantelado = len(bajas_vis) >= 3
-
-    toks_loc_chk = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 3 and w.lower() not in {"los", "angeles", "new", "york", "san", "antonio", "club", "real", "city"}]
-    toks_vis_chk = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_visita).split() if len(w) >= 3 and w.lower() not in {"los", "angeles", "new", "york", "san", "antonio", "club", "real", "city"}]
 
     candidatos_brutos: List[Dict[str, Any]] = []
     mercados_descartados: List[str] = []
@@ -497,21 +489,9 @@ def consultar_consejo_ia(
         prob_m = m.get("Prob_Modelo_%")
         ev_m = m.get("EV_%")
         nom_m = str(m.get("Mercado", ""))
-        nom_low = nom_m.lower()
 
         if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
             linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
-
-            es_totales = ("más de" in nom_low or "mas de" in nom_low or "menos de" in nom_low)
-            apoya_loc = any(tk in nom_low for tk in toks_loc_chk) and not es_totales
-            apoya_vis = any(tk in nom_low for tk in toks_vis_chk) and not es_totales
-
-            if loc_desmantelado and apoya_loc:
-                mercados_descartados.append(f"{linea_m} [DESCARTADO: {equipo_local} tiene {len(bajas_loc)} bajas confirmadas]")
-                continue
-            if vis_desmantelado and apoya_vis:
-                mercados_descartados.append(f"{linea_m} [DESCARTADO: {equipo_visita} tiene {len(bajas_vis)} bajas confirmadas]")
-                continue
 
             if c_bp >= 1.45 and prob_m >= prob_minima and ev_m > 0:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
@@ -576,7 +556,7 @@ def consultar_consejo_ia(
     ]
 
     expediente = f"""
-REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.0):
+REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.2):
 {regla_disciplina}
 
 PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})

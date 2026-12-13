@@ -1,0 +1,142 @@
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import sys
+
+# Ruta absoluta de Aleia en tu equipo local
+RUTA_ALEIA = r"D:\Proyectos\Aleia"
+if RUTA_ALEIA not in sys.path:
+    sys.path.insert(0, RUTA_ALEIA)
+
+try:
+    from cerebro_aleia import ejecutar_consejo_aleia
+    ALEIA_DISPONIBLE = True
+except Exception as _err_import:
+    ALEIA_DISPONIBLE = False
+    ERROR_IMPORT_ALEIA = str(_err_import)
+
+ARCHIVO_CACHE_PUENTE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "puente_aleia_axiom.json",
+)
+ZONA_COLOMBIA = timezone(timedelta(hours=-5))
+TTL_CACHE_MINUTOS = 120  # 2 horas de vigencia por partido
+
+
+def _clave_partido(deporte: str, local: str, visitante: str, fecha_str: str) -> str:
+    raw = f"{deporte.strip().lower()}|{local.strip().lower()}|{visitante.strip().lower()}|{fecha_str.strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _leer_cache() -> dict:
+    if not os.path.exists(ARCHIVO_CACHE_PUENTE):
+        return {}
+    try:
+        with open(ARCHIVO_CACHE_PUENTE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _guardar_cache(data: dict) -> None:
+    try:
+        with open(ARCHIVO_CACHE_PUENTE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def consultar_parte_oficial_aleia(
+    deporte: str,
+    competicion: str,
+    equipo_local: str,
+    equipo_visitante: str,
+    fecha_partido: str = "",
+    forzar_actualizacion: bool = False,
+) -> dict:
+    """
+    Paso 1 del flujo AXIOM v2.1:
+    Consulta en Aleia (vía rápida directa sin Streamlit 8502) la existencia real
+    del partido, la instancia/sede oficial y las bajas/lesiones o sanciones por equipo.
+    """
+    ahora = datetime.now(ZONA_COLOMBIA)
+    fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
+    clave = _clave_partido(deporte, equipo_local, equipo_visitante, fecha_ref)
+
+    cache = _leer_cache()
+    if not forzar_actualizacion and clave in cache:
+        registro = cache[clave]
+        try:
+            ts_guardado = datetime.fromisoformat(registro.get("timestamp", ""))
+            if (ahora - ts_guardado) <= timedelta(minutes=TTL_CACHE_MINUTOS):
+                registro["desde_cache"] = True
+                return registro
+        except Exception:
+            pass
+
+    if not ALEIA_DISPONIBLE:
+        return {
+            "ok": False,
+            "alerta_critica": True,
+            "mensaje_estado": f"No se pudo importar cerebro_aleia.py desde {RUTA_ALEIA}: {ERROR_IMPORT_ALEIA}",
+            "reporte_tactico": "",
+            "ruta_usada": "Error de importación local",
+            "timestamp": ahora.isoformat(),
+            "desde_cache": False,
+        }
+
+    es_nba = "nba" in deporte.lower() or "baloncesto" in deporte.lower()
+    if es_nba:
+        prompt_sensor = (
+            f"Verifica el partido oficial de {competicion or 'NBA'} entre {equipo_local} (Local) y "
+            f"{equipo_visitante} (Visitante) para la fecha {fecha_ref}. "
+            "1) Confirma primero si el partido existe hoy y cuál es la sede oficial exacta (si no se enfrentan entre sí hoy o la localía está invertida, adviértelo en la primera línea). "
+            "2) Entrega el reporte oficial de lesiones/bajas (Out, Doubtful, Questionable, Day-To-Day) separado estrictamente por equipo, sin mezclar plantillas."
+        )
+    else:
+        prompt_sensor = (
+            f"Verifica el partido oficial de {competicion or 'Fútbol'} entre {equipo_local} (Local) y "
+            f"{equipo_visitante} (Visitante) para la fecha {fecha_ref}. "
+            "1) Confirma primero si el encuentro está programado en esa fecha, la competición exacta, la instancia (si es final ida/vuelta, eliminación directa o fase regular) y la sede/estadio oficial. "
+            "2) Lista únicamente las bajas confirmadas por lesión, sanción o novedades oficiales de convocados/plantilla separadas por equipo (si no hay parte oficial publicado aún, decláralo sin inventar nombres)."
+        )
+
+    resultado_aleia = ejecutar_consejo_aleia(
+        consulta=prompt_sensor,
+        forzar_web=True,
+        modo_rapido_axiom=True,
+    )
+
+    veredicto = (resultado_aleia.get("veredicto") or "").strip()
+    veredicto_low = veredicto.lower()
+
+    # Detección automática de alertas críticas para frenar cuotas antes de digitarlas
+    marcadores_alerta = [
+        "no se enfrentan entre sí",
+        "no disputan un partido",
+        "localía está invertida",
+        "no existe ningún partido",
+        "sin parte oficial publicado aún",
+        "no está programado",
+    ]
+    alerta_critica = any(m in veredicto_low for m in marcadores_alerta)
+
+    registro_salida = {
+        "ok": True,
+        "alerta_critica": alerta_critica,
+        "partido": f"{equipo_local} vs {equipo_visitante}",
+        "deporte": deporte,
+        "competicion": competicion,
+        "fecha_partido": fecha_ref,
+        "reporte_tactico": veredicto,
+        "ruta_usada": resultado_aleia.get("ruta_usada", ""),
+        "datos_crudos_espn": (resultado_aleia.get("datos_vivos") or "")[:3000],
+        "timestamp": ahora.isoformat(),
+        "desde_cache": False,
+    }
+
+    cache[clave] = registro_salida
+    _guardar_cache(cache)
+    return registro_salida
