@@ -288,7 +288,7 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
             for k, v in data.items():
                 try:
                     val = float(str(v).replace(",", "."))
-                    if 1.01 < val <= 25.0:
+                    if 1.01 < val <= 35.0:
                         out_j[str(k).strip()] = val
                 except Exception:
                     pass
@@ -298,7 +298,6 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
             pass
 
     # 2. Parseo línea por línea con separador explícito (: = | @ -> tab)
-    # EXIGE decimales (\d+[.,]\d+) para bloquear horas o enteros sueltos como 19 o 7
     out = {}
     for linea in s.splitlines():
         l = linea.strip().lstrip("-*•").strip()
@@ -311,7 +310,7 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
                 continue
             try:
                 cuota = float(m.group(2).replace(",", "."))
-                if 1.01 < cuota <= 25.0 and clave:
+                if 1.01 < cuota <= 35.0 and clave:
                     out[clave] = cuota
             except Exception:
                 pass
@@ -333,15 +332,13 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
         "ganador del partido",
     }
     for ln in lineas_limpias:
-        # Ignorar horas (19:00), fechas o contadores enteros (19, 7, +145)
         if re.match(r"^\d{1,2}:\d{2}$", ln) or re.match(r"^[+-]?\d+$", ln):
             continue
-        # Si la línea es una cuota decimal pura (ej. "1.77" o "4,35")
         if re.match(r"^\d+[.,]\d{1,3}$", ln):
             if etiqueta_pendiente:
                 try:
                     cuota = float(ln.replace(",", "."))
-                    if 1.01 < cuota <= 25.0:
+                    if 1.01 < cuota <= 35.0:
                         out[etiqueta_pendiente] = cuota
                 except Exception:
                     pass
@@ -384,71 +381,73 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
                         k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
 
         k_low = k_clean.lower()
-        sin_modificadores = not any(
+
+        # Excluir explícitamente mercados combinados/parciales de ser confundidos con 1X2
+        es_mercado_compuesto = any(
             w in k_low
             for w in (
-                "handicap", "hándicap", "spread", "total", "over", "under",
-                "mas", "más", "menos", "puntos", "pts", "goles", "cuarto",
-                "mitad", "margen", "empate", "doble", "1x", "x2", "12",
-                "ambos", "btts", "sin empate", "dnb", "+",
-                "-0.", "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9",
+                "primera parte", "1ra parte", "2da parte", "segunda parte",
+                "descanso", "mitad", "ambas mitades", "tiempo reglamentario/",
+                "/", "handicap", "hándicap", "spread", "total", "over", "under",
+                "mas de", "más de", "menos de", "puntos", "pts", "goles",
+                "cuarto", "margen", "doble", "1x", "x2", "12",
+                "ambos", "btts", "sin empate", "dnb", "victoria de", "gol en",
+                "+", "-0.", "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9",
             )
         )
 
-        # Limpiar prefijos comunes de casas de apuestas ("Resultado Final - Atalanta", "1X2: Genoa")
+        # Limpiar prefijos válidos del 1X2 principal ("Resultado Final - Atalanta")
         k_sin_prefijo = re.sub(
-            r"^(?:resultado\s+final|tiempo\s+reglamentario|1x2|ganador(?:\s+del\s+partido)?)\s*[-:|]\s*",
+            r"^(?:resultado\s+final|1x2|ganador(?:\s+del\s+partido)?)\s*[-:|]\s*",
             "",
             k_low,
         ).strip()
 
-        es_ml_local = (
+        es_ml_local = (not es_mercado_compuesto) and (
             k_low.startswith("local (1)")
             or k_sin_prefijo in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)", ap_loc, f"gana {ap_loc}")
             or (
-                sin_modificadores
-                and (loc_low in k_sin_prefijo or (len(ap_loc) >= 4 and ap_loc in k_sin_prefijo))
-            )
-            or (
                 es_nba
-                and sin_modificadores
                 and any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
                 and (loc_low in k_low or (ap_loc and ap_loc in k_low) or "local" in k_low)
             )
         )
-        es_ml_visita = (
+        es_ml_visita = (not es_mercado_compuesto) and (
             k_low.startswith("visita (2)")
             or k_sin_prefijo in ("2", "visita", "visitante", f"gana {vis_low}", vis_low, f"{vis_low} (2)", ap_vis, f"gana {ap_vis}")
             or (
-                sin_modificadores
-                and (vis_low in k_sin_prefijo or (len(ap_vis) >= 4 and ap_vis in k_sin_prefijo))
-            )
-            or (
                 es_nba
-                and sin_modificadores
                 and any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
                 and (vis_low in k_low or (ap_vis and ap_vis in k_low) or "visita" in k_low)
             )
         )
+        es_ml_empate = (not es_mercado_compuesto) and (
+            k_low.startswith("empate (x)") or k_sin_prefijo in ("x", "empate", "draw")
+        )
 
         if es_ml_local:
-            k_clean = "Ganador Local (Incl. Prórroga)" if es_nba else "Local (1)"
-        elif k_low.startswith("empate (x)") or k_sin_prefijo in ("x", "empate", "draw"):
-            k_clean = "Empate (X)"
+            clave_dest = "Ganador Local (Incl. Prórroga)" if es_nba else "Local (1)"
+            cuotas_norm.setdefault(clave_dest, v)
+            continue
+        elif es_ml_empate:
+            cuotas_norm.setdefault("Empate (X)", v)
+            continue
         elif es_ml_visita:
-            k_clean = "Ganador Visita (Incl. Prórroga)" if es_nba else "Visita (2)"
+            clave_dest = "Ganador Visita (Incl. Prórroga)" if es_nba else "Visita (2)"
+            cuotas_norm.setdefault(clave_dest, v)
+            continue
         elif (
-            k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad 1x", f"doble oportunidad {loc_low} o empate")
+            k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad - 1x", "doble oportunidad 1x")
             or re.search(r"\bdoble\s+oportunidad\b.*\b1x\b", k_low)
         ):
             k_clean = "1X (Local o Empate)"
         elif (
-            k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad x2", f"doble oportunidad {vis_low} o empate")
+            k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad - x2", "doble oportunidad x2")
             or re.search(r"\bdoble\s+oportunidad\b.*\bx2\b", k_low)
         ):
             k_clean = "X2 (Visita o Empate)"
         elif (
-            k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad 12")
+            k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad - 12", "doble oportunidad 12")
             or re.search(r"\bdoble\s+oportunidad\b.*\b12\b", k_low)
         ):
             k_clean = "12 (Cualquiera Gana)"
@@ -464,8 +463,9 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
             k_clean = "Ambos Marcan (NO)"
         else:
             m_eq_ov = re.match(r"^total\s+de\s+goles\s+de\s+(.+?)\s*-\s*(?:más|mas|over)\s+de\s+(\d+(?:[.,]\d+)?)$", k_low)
-            m_ov = re.match(r"^(?:más|mas|over)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
-            m_un = re.match(r"^(?:menos|under)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
+            m_eq_un = re.match(r"^total\s+de\s+goles\s+de\s+(.+?)\s*-\s*(?:menos|under)\s+de\s+(\d+(?:[.,]\d+)?)$", k_low)
+            m_ov = re.match(r"^(?:total\s+de\s+goles\s*-\s*)?(?:más|mas|over)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
+            m_un = re.match(r"^(?:total\s+de\s+goles\s*-\s*)?(?:menos|under)\s+(?:de\s+)?(\d+(?:[.,]\d+)?)\s*(?:goles)?$", k_low)
             if m_eq_ov:
                 eq_txt = m_eq_ov.group(1).strip()
                 ln_txt = m_eq_ov.group(2).replace(",", ".")
@@ -473,6 +473,13 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
                     k_clean = f"Local Over {ln_txt} Goles"
                 elif vis_low in eq_txt or eq_txt in vis_low:
                     k_clean = f"Visita Over {ln_txt} Goles"
+            elif m_eq_un:
+                eq_txt = m_eq_un.group(1).strip()
+                ln_txt = m_eq_un.group(2).replace(",", ".")
+                if loc_low in eq_txt or eq_txt in loc_low:
+                    k_clean = f"Local Under {ln_txt} Goles"
+                elif vis_low in eq_txt or eq_txt in vis_low:
+                    k_clean = f"Visita Under {ln_txt} Goles"
             elif m_ov:
                 k_clean = f"Over {m_ov.group(1).replace(',', '.')} Goles"
             elif m_un:
@@ -1151,7 +1158,6 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
         st.success(f"Total registros sincronizados en Drive: {len(df_gs_cache)} (mostrando los 25 más recientes arriba)")
         df_vista = df_gs_cache.iloc[::-1].head(25).copy().reset_index(drop=True)
 
-        # Panel táctil nativo para móvil y PC (desplegable grande)
         st.markdown("#### 📱 Actualizar Resultado (Táctil Móvil / PC)")
         opciones_filas = [
             f"{i + 1}. [{df_vista.loc[i, 'Fecha']} {df_vista.loc[i, 'Hora']}] {df_vista.loc[i, 'Partido']} — {df_vista.loc[i, 'Pick']} (Actual: {df_vista.loc[i, 'Resultado'] or 'PENDIENTE'})"
