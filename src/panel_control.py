@@ -273,14 +273,11 @@ def _actualizar_resultado_google_sheets(
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
-    if _parsear_externo is not None:
-        res_ext = _parsear_externo(texto_raw)
-        if res_ext:
-            return res_ext
-
     if not isinstance(texto_raw, str) or not texto_raw.strip():
         return {}
     s = texto_raw.strip()
+
+    # 1. Intentar JSON primero
     m_json = re.search(r"\{.*\}", s, flags=re.DOTALL)
     if m_json:
         try:
@@ -291,7 +288,7 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
             for k, v in data.items():
                 try:
                     val = float(str(v).replace(",", "."))
-                    if val > 1.0:
+                    if 1.01 < val <= 25.0:
                         out_j[str(k).strip()] = val
                 except Exception:
                     pass
@@ -300,21 +297,36 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
         except Exception:
             pass
 
+    # 2. Parseo línea por línea estricto (evita capturar horas como 19:00 o números sueltos)
     out = {}
     for linea in s.splitlines():
         l = linea.strip().lstrip("-*•").strip()
         if not l:
             continue
-        m = re.match(r"^(.+?)\s*(?:[:=|@]|->)\s*(\d+(?:[.,]\d+)?)\s*$", l)
+        if re.match(r"^\d{1,2}:\d{2}$", l):
+            continue
+        m = re.match(r"^(.+?)\s*(?:[:=|@]|->|\t)\s*(\d+(?:[.,]\d+)?)\s*$", l)
         if m:
             clave = m.group(1).strip()
+            if clave.isdigit():
+                continue
             try:
                 cuota = float(m.group(2).replace(",", "."))
-                if cuota > 1.0 and clave:
+                if 1.01 < cuota <= 25.0 and clave:
                     out[clave] = cuota
             except Exception:
                 pass
-    return out
+
+    if out:
+        return out
+
+    # 3. Respaldo externo solo si el formato pegado es bloque crudo de BetPlay
+    if _parsear_externo is not None:
+        res_ext = _parsear_externo(texto_raw)
+        if res_ext:
+            return {k: v for k, v in res_ext.items() if 1.01 < float(v) <= 25.0}
+
+    return {}
 
 
 def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: bool = False) -> dict:
@@ -684,7 +696,6 @@ def _enriquecer_tabla_con_kelly(
         cuota_bp = float(fila.get("Cuota_BetPlay", 0.0) or 0.0)
         cuota_jt = float(fila.get("Cuota_Justa", cuota_bp) or cuota_bp)
         holgura_cuota = round(cuota_bp - cuota_jt, 4)
-        # Prioriza alta probabilidad primero; si no hay >=65%, ordena por mayor EV positivo
         es_alta_prob = 1 if prob >= prob_minima_estandar else 0
         return (es_alta_prob, prob if es_alta_prob else ev, ev, estabilidad, holgura_cuota)
 
@@ -735,7 +746,6 @@ def _enriquecer_tabla_con_kelly(
                 confianza="baja" if apto_underdog_ev else confianza,
                 dictamen_contexto="RESPALDA CON RIESGO" if (apto_underdog_ev and dictamen == "RESPALDA") else dictamen,
             )
-            # Recorte de protección del 50% en stake si es carril Underdog (<65% prob)
             if apto_underdog_ev and st_info.get("ejecutable"):
                 st_info["stake_pct"] = round(st_info["stake_pct"] * 0.5, 2)
                 st_info["unidades"] = round(st_info["unidades"] * 0.5, 2)
