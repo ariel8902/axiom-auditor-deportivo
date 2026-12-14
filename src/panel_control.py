@@ -348,79 +348,73 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
                         k_clean = re.sub(re.escape(largo), eq_panel, k_clean, flags=re.IGNORECASE)
 
         k_low = k_clean.lower()
-        sin_linea_ni_total = not any(
+        sin_modificadores = not any(
             w in k_low
             for w in (
-                "handicap",
-                "hándicap",
-                "spread",
-                "total",
-                "over",
-                "under",
-                "mas",
-                "más",
-                "menos",
-                "puntos",
-                "pts",
-                "cuarto",
-                "mitad",
-                "margen",
-                "+",
-                "-0.",
-                "-1",
-                "-2",
-                "-3",
-                "-4",
-                "-5",
-                "-6",
-                "-7",
-                "-8",
-                "-9",
+                "handicap", "hándicap", "spread", "total", "over", "under",
+                "mas", "más", "menos", "puntos", "pts", "goles", "cuarto",
+                "mitad", "margen", "empate", "doble", "1x", "x2", "12",
+                "ambos", "btts", "sin empate", "dnb", "+",
+                "-0.", "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9",
             )
         )
 
+        # Limpiar prefijos comunes de casas de apuestas ("Resultado Final - Atalanta", "1X2: Genoa")
+        k_sin_prefijo = re.sub(
+            r"^(?:resultado\s+final|tiempo\s+reglamentario|1x2|ganador(?:\s+del\s+partido)?)\s*[-:|]\s*",
+            "",
+            k_low,
+        ).strip()
+
         es_ml_local = (
             k_low.startswith("local (1)")
-            or k_low in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)")
+            or k_sin_prefijo in ("1", "local", f"gana {loc_low}", loc_low, f"{loc_low} (1)", ap_loc, f"gana {ap_loc}")
+            or (
+                sin_modificadores
+                and (loc_low in k_sin_prefijo or (len(ap_loc) >= 4 and ap_loc in k_sin_prefijo))
+            )
             or (
                 es_nba
-                and sin_linea_ni_total
-                and (
-                    k_low in (ap_loc, f"gana {ap_loc}", "ganador local", "ganador local (incl. prórroga)", "ganador local (incl. prorroga)")
-                    or (
-                        any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
-                        and (loc_low in k_low or (ap_loc and ap_loc in k_low) or "local" in k_low)
-                    )
-                )
+                and sin_modificadores
+                and any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
+                and (loc_low in k_low or (ap_loc and ap_loc in k_low) or "local" in k_low)
             )
         )
         es_ml_visita = (
             k_low.startswith("visita (2)")
-            or k_low in ("2", "visita", "visitante", f"gana {vis_low}", vis_low, f"{vis_low} (2)")
+            or k_sin_prefijo in ("2", "visita", "visitante", f"gana {vis_low}", vis_low, f"{vis_low} (2)", ap_vis, f"gana {ap_vis}")
+            or (
+                sin_modificadores
+                and (vis_low in k_sin_prefijo or (len(ap_vis) >= 4 and ap_vis in k_sin_prefijo))
+            )
             or (
                 es_nba
-                and sin_linea_ni_total
-                and (
-                    k_low in (ap_vis, f"gana {ap_vis}", "ganador visita", "ganador visita (incl. prórroga)", "ganador visita (incl. prorroga)")
-                    or (
-                        any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
-                        and (vis_low in k_low or (ap_vis and ap_vis in k_low) or "visita" in k_low)
-                    )
-                )
+                and sin_modificadores
+                and any(w in k_low for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga", "incl."))
+                and (vis_low in k_low or (ap_vis and ap_vis in k_low) or "visita" in k_low)
             )
         )
 
         if es_ml_local:
             k_clean = "Ganador Local (Incl. Prórroga)" if es_nba else "Local (1)"
-        elif k_low.startswith("empate (x)") or k_low in ("x", "empate", "draw"):
+        elif k_low.startswith("empate (x)") or k_sin_prefijo in ("x", "empate", "draw"):
             k_clean = "Empate (X)"
         elif es_ml_visita:
             k_clean = "Ganador Visita (Incl. Prórroga)" if es_nba else "Visita (2)"
-        elif k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad 1x", f"doble oportunidad {loc_low} o empate"):
+        elif (
+            k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad 1x", f"doble oportunidad {loc_low} o empate")
+            or re.search(r"\bdoble\s+oportunidad\b.*\b1x\b", k_low)
+        ):
             k_clean = "1X (Local o Empate)"
-        elif k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad x2", f"doble oportunidad {vis_low} o empate"):
+        elif (
+            k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad x2", f"doble oportunidad {vis_low} o empate")
+            or re.search(r"\bdoble\s+oportunidad\b.*\bx2\b", k_low)
+        ):
             k_clean = "X2 (Visita o Empate)"
-        elif k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad 12"):
+        elif (
+            k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad 12")
+            or re.search(r"\bdoble\s+oportunidad\b.*\b12\b", k_low)
+        ):
             k_clean = "12 (Cualquiera Gana)"
         elif (
             ("ambos" in k_low and ("marcar" in k_low or "anot" in k_low) and ("si" in k_low or "sí" in k_low))
@@ -679,7 +673,7 @@ def _enriquecer_tabla_con_kelly(
     competicion: str = "",
 ) -> list[dict]:
     es_nba = _es_nba(competicion)
-    prob_minima = 66.5 if es_nba else 65.0
+    prob_minima_estandar = 66.5 if es_nba else 65.0
     max_picks_partido = 1
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -690,7 +684,9 @@ def _enriquecer_tabla_con_kelly(
         cuota_bp = float(fila.get("Cuota_BetPlay", 0.0) or 0.0)
         cuota_jt = float(fila.get("Cuota_Justa", cuota_bp) or cuota_bp)
         holgura_cuota = round(cuota_bp - cuota_jt, 4)
-        return (prob, ev, estabilidad, holgura_cuota)
+        # Prioriza alta probabilidad primero; si no hay >=65%, ordena por mayor EV positivo
+        es_alta_prob = 1 if prob >= prob_minima_estandar else 0
+        return (es_alta_prob, prob if es_alta_prob else ev, ev, estabilidad, holgura_cuota)
 
     indices_ordenados = sorted(
         range(len(tabla_completa)),
@@ -711,21 +707,41 @@ def _enriquecer_tabla_con_kelly(
         familia_mkt = _familia_mercado_independiente(fila_out.get("Mercado", ""))
 
         div = abs(prob_mod - prob_imp)
-        apto_filtro = (
+
+        # Carril 1: Pick Estándar de Alta Probabilidad (>=65% Fútbol / >=66.5% NBA)
+        apto_estandar = (
             cuota_val >= 1.45
             and 0.0 < ev_val <= 30.0
             and div <= 30.0
-            and prob_mod >= prob_minima
+            and prob_mod >= prob_minima_estandar
         )
+
+        # Carril 2: Pick de Valor Underdog / Doble Oportunidad (ej. Genoa @ 4.35 o X2 @ 2.06)
+        apto_underdog_ev = (
+            not es_nba
+            and cuota_val >= 1.85
+            and 8.0 <= ev_val <= 30.0
+            and div <= 15.0
+            and 25.0 <= prob_mod < prob_minima_estandar
+        )
+
+        apto_filtro = apto_estandar or apto_underdog_ev
 
         if apto_filtro and len(picks_candidatos) < max_picks_partido and familia_mkt not in familias_aprobadas:
             st_info = calcular_stake_kelly(
                 prob_modelo_pct=prob_mod,
                 cuota_betplay=cuota_val,
                 banca_cop=banca_cop,
-                confianza=confianza,
-                dictamen_contexto=dictamen,
+                confianza="baja" if apto_underdog_ev else confianza,
+                dictamen_contexto="RESPALDA CON RIESGO" if (apto_underdog_ev and dictamen == "RESPALDA") else dictamen,
             )
+            # Recorte de protección del 50% en stake si es carril Underdog (<65% prob)
+            if apto_underdog_ev and st_info.get("ejecutable"):
+                st_info["stake_pct"] = round(st_info["stake_pct"] * 0.5, 2)
+                st_info["unidades"] = round(st_info["unidades"] * 0.5, 2)
+                st_info["stake_cop"] = int(round(st_info["stake_cop"] * 0.5, -2))
+                fila_out["Mercado"] = f"{fila_out['Mercado']} [Valor +EV]"
+
             fila_out["stake"] = st_info
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
@@ -733,7 +749,7 @@ def _enriquecer_tabla_con_kelly(
             motivo_rechazo = (
                 "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
                 if apto_filtro
-                else f"No cumple filtro v2.2 (Prob>={prob_minima}%, 0<EV<=30%, Div<=30)"
+                else f"No cumple filtro v2.3 (Estándar Prob>={prob_minima_estandar}% o Underdog EV>=8% y Prob>=25%)"
             )
             fila_out["stake"] = {
                 "ejecutable": False,
@@ -755,7 +771,7 @@ def _enriquecer_tabla_con_kelly(
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.2)")
+st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.3)")
 
 with st.sidebar:
     st.header("Gestión de Banca (Kelly Blindado)")
@@ -766,7 +782,10 @@ with st.sidebar:
         value=1000000,
         step=50000,
     )
-    st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
+    st.caption(
+        "AXIOM v2.3 | Estándar: Prob>=65% (NBA >=66.5%) | "
+        "Underdog +EV: Prob>=25%, 8%<=EV<=30%, Div<=15% (½ Kelly) | Máx 1 pick/partido."
+    )
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -985,7 +1004,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
-        st.warning("Aviso AXIOM v2.2 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+        st.warning("Aviso AXIOM v2.3 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
 
     st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
 
@@ -1054,7 +1073,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
 
     encabezado_limpio = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA (AXIOM v2.2)\n"
+        f"AUDITORIA DEPORTIVA (AXIOM v2.3)\n"
         f"Partido: {eq_loc} vs {eq_vis}\n"
         f"{linea_comp_hora}\n"
         f"Fase: {intel.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
