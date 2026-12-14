@@ -34,7 +34,6 @@ def _cargar_env_local() -> None:
 
 _cargar_env_local()
 
-# Importar Módulo 1 (Calibración), Módulo 2 (Kelly Blindado + Sanitizador Telegram) y Puente Aleia
 from lector_cuotas import calibrar_probabilidad
 from gestion_stake import (
     calcular_stake_kelly,
@@ -43,7 +42,6 @@ from gestion_stake import (
 )
 from puente_aleia import consultar_parte_oficial_aleia
 
-# Compatibilidad si lector_cuotas.py conservó o no las funciones antiguas
 try:
     from lector_cuotas import parsear_cuotas_texto as _parsear_externo
 except ImportError:
@@ -77,13 +75,11 @@ def _es_nba(competicion: str) -> bool:
 
 
 def _es_mercado_prohibido_nba(mercado: str) -> bool:
-    """Detecta mercados exclusivos de fútbol (X, 1X, X2, 12) usando límites de palabra para no bloquear líneas como 212.5 Pts."""
     m_low = str(mercado or "").strip().lower()
     return bool(re.search(r"\b(empate|1x|x2|12)\b|\(x\)", m_low))
 
 
 def _familia_mercado_independiente(mercado: str) -> str:
-    """Clasifica el mercado en macro-familias independientes ('GOLES' vs 'RESULTADO') con límites de palabra."""
     m = str(mercado or "").strip().lower()
     m_norm = (
         m.replace("á", "a")
@@ -104,13 +100,6 @@ def _familia_mercado_independiente(mercado: str) -> str:
 
 
 def _prioridad_estabilidad_mercado(mercado: str) -> int:
-    """
-    Desempate determinístico por estabilidad estadística del mercado (mayor = más estable):
-    4: Hándicap / Spread / Doble Oportunidad / Sin Empate (mayor colchón táctico)
-    3: Ganador Directo / Moneyline
-    2: Total de Puntos / Goles del Partido (Over/Under)
-    1: Total Individual de Equipo / Ambos Marcan
-    """
     m = str(mercado or "").strip().lower()
     m_norm = (
         m.replace("á", "a")
@@ -141,9 +130,7 @@ def _obtener_webhook_sheets() -> str:
 
 
 def _enviar_fila_apps_script(webhook_url: str, fila_gs: list) -> tuple[bool, str]:
-    """Envía una fila a Google Apps Script blindando la redirección HTTP 302."""
     try:
-        # 1. Intento directo vía POST con text/plain para evitar preflight CORS
         resp = requests.post(
             webhook_url,
             data=json.dumps({"row": fila_gs}, ensure_ascii=False).encode("utf-8"),
@@ -159,7 +146,6 @@ def _enviar_fila_apps_script(webhook_url: str, fila_gs: list) -> tuple[bool, str
             except Exception:
                 pass
 
-        # 2. Canal de respaldo si Google convirtió el POST 302 en GET
         resp_get = requests.get(
             webhook_url,
             params={"row": json.dumps(fila_gs, ensure_ascii=False)},
@@ -209,10 +195,6 @@ def _sincronizar_picks_google_sheets(
 
     stake_label = "Bajo / Minimo" if ("RIESGO" in dict_up or confianza.lower() == "baja") else "Estandar"
 
-    # Esquema unificado A:O de Bitacora_AXIOM (únicamente picks aprobados):
-    # A:Fecha | B:Hora | C:Competicion | D:Partido | E:Pick | F:Prob_Modelo_%
-    # G:Cuota_Justa | H:Cuota_Tomada | I:EV_% | J:Dictamen_Auditor | K:Stake_Sugerido
-    # L:Cuota_Cierre | M:Resultado | N:Ganancia_Neta | O:Origen
     for fila in filas_aprobadas:
         fila_gs = [
             fecha_txt,
@@ -226,10 +208,10 @@ def _sincronizar_picks_google_sheets(
             str(fila.get("EV_%", "")).replace(".", ","),
             dictamen,
             f"{stake_label} ({fila.get('Unidades', 0)}u / {fila.get('Stake_COP', '$0')})",
-            "",            # L: Cuota_Cierre
-            "",            # M: Resultado
-            "",            # N: Ganancia_Neta
-            origen_puerta, # O: Origen ('WEB' o 'LOCAL')
+            "",
+            "",
+            "",
+            origen_puerta,
         ]
         ok_envio, estado = _enviar_fila_apps_script(webhook_url, fila_gs)
         if ok_envio:
@@ -240,7 +222,6 @@ def _sincronizar_picks_google_sheets(
 
 
 def _leer_bitacora_google_sheets() -> tuple[pd.DataFrame | None, str]:
-    """Consulta la bitácora completa en Google Drive mediante el endpoint doGet del Web App."""
     webhook_url = "".join(_obtener_webhook_sheets().split())
     if not webhook_url:
         return None, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
@@ -258,6 +239,37 @@ def _leer_bitacora_google_sheets() -> tuple[pd.DataFrame | None, str]:
         return df_gs, "OK"
     except Exception as exc:
         return None, str(exc)
+
+
+def _actualizar_resultado_google_sheets(
+    fecha: str, hora: str, partido: str, pick: str, resultado: str
+) -> tuple[bool, str]:
+    """Envía el cambio de la celda Resultado (GANADO / PERDIDO / NULO) a Bitacora_AXIOM."""
+    webhook_url = "".join(_obtener_webhook_sheets().split())
+    if not webhook_url:
+        return False, "Falta GOOGLE_SHEETS_WEBHOOK_URL"
+    try:
+        payload = {
+            "Fecha": str(fecha).strip(),
+            "Hora": str(hora).strip(),
+            "Partido": str(partido).strip(),
+            "Pick": str(pick).strip(),
+            "Resultado": str(resultado).strip(),
+        }
+        resp = requests.get(
+            webhook_url,
+            params={"update_resultado": json.dumps(payload, ensure_ascii=False)},
+            allow_redirects=True,
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok") and int(data.get("actualizados", 0)) > 0:
+                return True, "Actualizado"
+            return False, f"Fila no encontrada o Apps Script sin actualizar ({data})"
+        return False, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, str(exc)
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
@@ -450,7 +462,6 @@ def _extraer_linea_limpia(mercado: str) -> float:
 
 
 def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
-    """Resuelve cruces directos y equivalentes (especialmente Ganador Local/Visita Incl. Prórroga en NBA)."""
     if not cuotas_leidas:
         return None
     if mercado in cuotas_leidas:
@@ -496,7 +507,6 @@ def _completar_cuotas_faltantes_en_tabla(
     equipo_local: str,
     equipo_visita: str,
 ) -> list[dict]:
-    """Garantiza que ninguna fila (como Ganador Local/Visita Incl. Prórroga) quede sin cuota si fue ingresada."""
     tabla_out = []
     for fila in tabla:
         fila_norm = dict(fila)
@@ -789,7 +799,7 @@ if "parte_aleia_map" not in st.session_state:
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
 
 # ==============================================================================
-# PASO 1: RADAR TÁCTICO Y PARTE MÉDICO OFICIAL EN ALEIA (ANTES DE METER CUOTAS)
+# PASO 1: RADAR TÁCTICO Y PARTE MÉDICO OFICIAL EN ALEIA
 # ==============================================================================
 st.divider()
 st.subheader("🔍 1. Consultar Parte Oficial en Aleia (Sede, Existencia y Bajas)")
@@ -941,7 +951,6 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
             competicion=comp_sel,
         )
 
-        # 1. Pre-seleccionar el ÚNICO pick ganador con desempate determinístico ANTES de llamar al Juez
         tabla_pre_kelly = _enriquecer_tabla_con_kelly(
             tabla_completa=tabla_completa,
             banca_cop=banca_cop,
@@ -964,7 +973,6 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         )
         dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
-        # 2. Recalcular stake final exacto con el dictamen y confianza reales del Juez
         tabla_final = _enriquecer_tabla_con_kelly(
             tabla_completa=tabla_completa,
             banca_cop=banca_cop,
@@ -1071,7 +1079,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         st.warning(f"Telegram: {resp_tg}")
 
 # ==============================================================================
-# VISOR DE BITÁCORA SINCRONIZADA EN GOOGLE DRIVE (ACCESIBLE DESDE PC Y HONOR)
+# VISOR Y LIQUIDACIÓN TÁCTIL EN GOOGLE DRIVE (PC Y CELULAR)
 # ==============================================================================
 st.divider()
 with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIOM)", expanded=False):
@@ -1079,9 +1087,60 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
         with st.spinner("Consultando Bitacora_AXIOM en Google Sheets..."):
             df_gs, msg_gs = _leer_bitacora_google_sheets()
             if df_gs is not None and not df_gs.empty:
-                st.success(f"Total registros sincronizados en Drive: {len(df_gs)} (mostrando los 25 más recientes arriba)")
-                st.dataframe(df_gs.iloc[::-1].head(25), use_container_width=True, hide_index=True)
+                st.session_state["df_bitacora_gs"] = df_gs
             elif df_gs is not None:
                 st.info(msg_gs)
             else:
                 st.error(f"No se pudo leer Bitacora_AXIOM: {msg_gs}")
+
+    df_gs_cache = st.session_state.get("df_bitacora_gs")
+    if df_gs_cache is not None and not df_gs_cache.empty:
+        st.success(f"Total registros sincronizados en Drive: {len(df_gs_cache)} (mostrando los 25 más recientes arriba)")
+        df_vista = df_gs_cache.iloc[::-1].head(25).copy().reset_index(drop=True)
+
+        # Panel táctil nativo para móvil y PC (desplegable grande)
+        st.markdown("#### 📱 Actualizar Resultado (Táctil Móvil / PC)")
+        opciones_filas = [
+            f"{i + 1}. [{df_vista.loc[i, 'Fecha']} {df_vista.loc[i, 'Hora']}] {df_vista.loc[i, 'Partido']} — {df_vista.loc[i, 'Pick']} (Actual: {df_vista.loc[i, 'Resultado'] or 'PENDIENTE'})"
+            for i in range(len(df_vista))
+        ]
+        sel_txt = st.selectbox(
+            "1️⃣ Selecciona el partido / pick a liquidar:",
+            opciones_filas,
+            key="sel_pick_liquidar_movil",
+        )
+        idx_sel = opciones_filas.index(sel_txt)
+        fila_sel = df_vista.loc[idx_sel]
+
+        res_actual = str(fila_sel.get("Resultado", "")).strip().upper()
+        opciones_estado = ["GANADO", "PERDIDO", "NULO"]
+        idx_radio = opciones_estado.index(res_actual) if res_actual in opciones_estado else 0
+
+        nuevo_estado = st.radio(
+            "2️⃣ Elige cómo cerró el pick:",
+            opciones_estado,
+            index=idx_radio,
+            horizontal=True,
+            key=f"radio_res_{idx_sel}_{fila_sel.get('Fecha', '')}_{fila_sel.get('Hora', '')}",
+        )
+
+        if st.button("💾 Guardar Resultado en Google Sheets", type="primary", use_container_width=True):
+            with st.spinner("Actualizando celda Resultado en Bitacora_AXIOM..."):
+                ok_u, msg_u = _actualizar_resultado_google_sheets(
+                    fecha=fila_sel.get("Fecha", ""),
+                    hora=fila_sel.get("Hora", ""),
+                    partido=fila_sel.get("Partido", ""),
+                    pick=fila_sel.get("Pick", ""),
+                    resultado=nuevo_estado,
+                )
+                if ok_u:
+                    df_recarga, _ = _leer_bitacora_google_sheets()
+                    if df_recarga is not None and not df_recarga.empty:
+                        st.session_state["df_bitacora_gs"] = df_recarga
+                    st.success(f"✅ {fila_sel.get('Partido', '')} actualizado a **{nuevo_estado}** en Bitacora_AXIOM.")
+                    st.rerun()
+                else:
+                    st.error(f"Error al actualizar: {msg_u}")
+
+        st.divider()
+        st.dataframe(df_vista, use_container_width=True, hide_index=True)
