@@ -2,12 +2,37 @@ from datetime import datetime
 import io
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import pandas as pd
 import requests
 import streamlit as st
 from PIL import Image, ImageGrab
+
+
+def _cargar_env_local() -> None:
+    """Carga variables desde .env en la raíz del proyecto para ejecución local (localhost:8501)."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if env_path.exists():
+        for linea in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            l = linea.strip()
+            if not l or l.startswith("#") or "=" not in l:
+                continue
+            clave, valor = l.split("=", 1)
+            clave = clave.strip()
+            valor = valor.strip().strip('"').strip("'")
+            if clave and clave not in os.environ:
+                os.environ[clave] = valor
+
+
+_cargar_env_local()
 
 # Importar Módulo 1 (Calibración), Módulo 2 (Kelly Blindado + Sanitizador Telegram) y Puente Aleia
 from lector_cuotas import calibrar_probabilidad
@@ -115,6 +140,45 @@ def _obtener_webhook_sheets() -> str:
     return url.strip('"').strip("'").strip()
 
 
+def _enviar_fila_apps_script(webhook_url: str, fila_gs: list) -> tuple[bool, str]:
+    """Envía una fila a Google Apps Script blindando la redirección HTTP 302."""
+    try:
+        # 1. Intento directo vía POST con text/plain para evitar preflight CORS
+        resp = requests.post(
+            webhook_url,
+            data=json.dumps({"row": fila_gs}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            allow_redirects=True,
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            try:
+                data_resp = resp.json()
+                if data_resp.get("ok"):
+                    return True, f"POST OK (fila {data_resp.get('total_rows', '')})"
+            except Exception:
+                pass
+
+        # 2. Canal de respaldo si Google convirtió el POST 302 en GET
+        resp_get = requests.get(
+            webhook_url,
+            params={"row": json.dumps(fila_gs, ensure_ascii=False)},
+            allow_redirects=True,
+            timeout=15,
+        )
+        if resp_get.status_code == 200:
+            try:
+                data_get = resp_get.json()
+                if data_get.get("ok"):
+                    return True, f"GET_APPEND OK (fila {data_get.get('total_rows', '')})"
+                return False, f"Apps Script error: {data_get.get('error', 'sin detalle')}"
+            except Exception:
+                return False, "Respuesta no JSON desde Apps Script"
+        return False, f"HTTP {resp_get.status_code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _sincronizar_picks_google_sheets(
     competicion: str,
     equipo_local: str,
@@ -127,6 +191,14 @@ def _sincronizar_picks_google_sheets(
     if not webhook_url:
         return 0, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
 
+    dict_up = (dictamen or "").upper()
+    if "BLOQUEA" in dict_up or "RECHAZA" in dict_up or "NO OPERAR" in dict_up:
+        return 0, "NO OPERAR / BLOQUEADO (bitácora limpia, sin registro)"
+
+    filas_aprobadas = [f for f in tabla_final if float(f.get("Stake_%", 0) or 0) > 0]
+    if not filas_aprobadas:
+        return 0, "NO OPERAR (0 picks aprobados; bitácora limpia)"
+
     origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
     ahora = datetime.now()
     fecha_txt = ahora.strftime("%d/%m/%Y")
@@ -135,58 +207,34 @@ def _sincronizar_picks_google_sheets(
     enviados = 0
     ultimo_estado = ""
 
-    stake_label = "Bajo / Minimo" if ("RIESGO" in dictamen.upper() or confianza.lower() == "baja") else "Estandar"
+    stake_label = "Bajo / Minimo" if ("RIESGO" in dict_up or confianza.lower() == "baja") else "Estandar"
 
-    for fila in tabla_final:
-        stake_pct = float(fila.get("Stake_%", 0) or 0)
-        if stake_pct > 0:
-            # Esquema unificado A:O de Bitacora_AXIOM:
-            # A:Fecha | B:Hora | C:Competicion | D:Partido | E:Pick | F:Prob_Modelo_%
-            # G:Cuota_Justa | H:Cuota_Tomada | I:EV_% | J:Dictamen_Auditor | K:Stake_Sugerido
-            # L:Cuota_Cierre | M:Resultado | N:Ganancia_Neta | O:Origen
-            fila_gs = [
-                fecha_txt,
-                hora_txt,
-                competicion,
-                partido_txt,
-                fila.get("Mercado", ""),
-                str(fila.get("Prob_Modelo_%", "")).replace(".", ","),
-                str(fila.get("Cuota_Justa", "")).replace(".", ","),
-                str(fila.get("Cuota_BetPlay", "")).replace(".", ","),
-                str(fila.get("EV_%", "")).replace(".", ","),
-                dictamen,
-                stake_label,
-                "",            # L: Cuota_Cierre
-                "",            # M: Resultado
-                "",            # N: Ganancia_Neta
-                origen_puerta, # O: Origen ('WEB' o 'LOCAL')
-            ]
-            try:
-                resp = requests.post(
-                    webhook_url,
-                    json={"row": fila_gs},
-                    allow_redirects=True,
-                    timeout=15,
-                )
-                if resp.status_code == 200:
-                    try:
-                        data_resp = resp.json()
-                        if data_resp.get("ok"):
-                            enviados += 1
-                            ultimo_estado = "OK (Sincronizado en Drive)"
-                        else:
-                            ultimo_estado = f"Error Apps Script: {data_resp.get('error', 'desconocido')}"
-                    except Exception:
-                        enviados += 1
-                        ultimo_estado = "HTTP 200"
-                else:
-                    cola_url = webhook_url[-18:] if len(webhook_url) >= 18 else webhook_url
-                    ultimo_estado = f"HTTP {resp.status_code} | fin_url=...{cola_url} | len={len(webhook_url)}"
-            except Exception as exc:
-                ultimo_estado = str(exc)
-
-    if enviados == 0 and not ultimo_estado:
-        ultimo_estado = "No hubo filas con Stake_% > 0"
+    # Esquema unificado A:O de Bitacora_AXIOM (únicamente picks aprobados):
+    # A:Fecha | B:Hora | C:Competicion | D:Partido | E:Pick | F:Prob_Modelo_%
+    # G:Cuota_Justa | H:Cuota_Tomada | I:EV_% | J:Dictamen_Auditor | K:Stake_Sugerido
+    # L:Cuota_Cierre | M:Resultado | N:Ganancia_Neta | O:Origen
+    for fila in filas_aprobadas:
+        fila_gs = [
+            fecha_txt,
+            hora_txt,
+            competicion,
+            partido_txt,
+            fila.get("Mercado", ""),
+            str(fila.get("Prob_Modelo_%", "")).replace(".", ","),
+            str(fila.get("Cuota_Justa", "")).replace(".", ","),
+            str(fila.get("Cuota_BetPlay", "")).replace(".", ","),
+            str(fila.get("EV_%", "")).replace(".", ","),
+            dictamen,
+            f"{stake_label} ({fila.get('Unidades', 0)}u / {fila.get('Stake_COP', '$0')})",
+            "",            # L: Cuota_Cierre
+            "",            # M: Resultado
+            "",            # N: Ganancia_Neta
+            origen_puerta, # O: Origen ('WEB' o 'LOCAL')
+        ]
+        ok_envio, estado = _enviar_fila_apps_script(webhook_url, fila_gs)
+        if ok_envio:
+            enviados += 1
+        ultimo_estado = estado
 
     return enviados, ultimo_estado
 
@@ -620,10 +668,6 @@ def _enriquecer_tabla_con_kelly(
     confianza: str,
     competicion: str = "",
 ) -> list[dict]:
-    # AXIOM v2.2 FINAL (Pick Único Sincronizado):
-    # - NBA: Prob >= 66.5%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 1 pick/partido
-    # - Fútbol: Prob >= 65.0%, Cuota >= 1.45, 0% < EV <= 30%, Div <= 30 pts, máx 1 pick/partido
-    # - Desempate determinístico: Prob_Modelo_% -> EV_% -> Estabilidad del Mercado -> Margen de Cuota
     es_nba = _es_nba(competicion)
     prob_minima = 66.5 if es_nba else 65.0
     max_picks_partido = 1
@@ -906,7 +950,6 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
             competicion=comp_sel,
         )
         picks_ganadores = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
-        # El Juez recibe únicamente el pick ganador (o toda la tabla si ninguno superó filtros)
         tabla_para_juez = picks_ganadores if picks_ganadores else tabla_completa
 
         auditoria, veredicto = consultar_consejo_ia(
@@ -958,9 +1001,11 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         )
         puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
         if n_gs > 0:
-            st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}].")
+            st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}] ({estado_gs}).")
+        elif "NO OPERAR" in estado_gs or "BLOQUEADO" in estado_gs:
+            st.caption(f"Google Sheets [{puerta_txt}]: sin registro ({estado_gs}).")
         else:
-            st.caption(f"Google Sheets [{puerta_txt}]: sin envío ({estado_gs})")
+            st.error(f"Google Sheets [{puerta_txt}] falló: {estado_gs}")
 
     stakes_activos = [
         f"📍- {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
@@ -1034,8 +1079,8 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
         with st.spinner("Consultando Bitacora_AXIOM en Google Sheets..."):
             df_gs, msg_gs = _leer_bitacora_google_sheets()
             if df_gs is not None and not df_gs.empty:
-                st.success(f"Total registros sincronizados en Drive: {len(df_gs)}")
-                st.dataframe(df_gs.tail(25), use_container_width=True, hide_index=True)
+                st.success(f"Total registros sincronizados en Drive: {len(df_gs)} (mostrando los 25 más recientes arriba)")
+                st.dataframe(df_gs.iloc[::-1].head(25), use_container_width=True, hide_index=True)
             elif df_gs is not None:
                 st.info(msg_gs)
             else:
