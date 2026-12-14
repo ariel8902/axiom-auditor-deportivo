@@ -716,7 +716,7 @@ def _enriquecer_tabla_con_kelly(
     competicion: str = "",
 ) -> list[dict]:
     es_nba = _es_nba(competicion)
-    prob_minima_estandar = 66.5 if es_nba else 65.0
+    prob_minima = 66.5 if es_nba else 65.0
     max_picks_partido = 1
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -727,8 +727,7 @@ def _enriquecer_tabla_con_kelly(
         cuota_bp = float(fila.get("Cuota_BetPlay", 0.0) or 0.0)
         cuota_jt = float(fila.get("Cuota_Justa", cuota_bp) or cuota_bp)
         holgura_cuota = round(cuota_bp - cuota_jt, 4)
-        es_alta_prob = 1 if prob >= prob_minima_estandar else 0
-        return (es_alta_prob, prob if es_alta_prob else ev, ev, estabilidad, holgura_cuota)
+        return (prob, ev, estabilidad, holgura_cuota)
 
     indices_ordenados = sorted(
         range(len(tabla_completa)),
@@ -750,39 +749,22 @@ def _enriquecer_tabla_con_kelly(
 
         div = abs(prob_mod - prob_imp)
 
-        # Carril 1: Pick Estándar de Alta Probabilidad (>=65% Fútbol / >=66.5% NBA)
-        apto_estandar = (
+        # Filtro estricto AXIOM: Alta probabilidad (>=65% Fútbol / >=66.5% NBA) y valor real
+        apto_filtro = (
             cuota_val >= 1.45
             and 0.0 < ev_val <= 30.0
             and div <= 30.0
-            and prob_mod >= prob_minima_estandar
+            and prob_mod >= prob_minima
         )
-
-        # Carril 2: Pick de Valor Underdog / Doble Oportunidad (ej. Genoa @ 4.35 o X2 @ 2.06)
-        apto_underdog_ev = (
-            not es_nba
-            and cuota_val >= 1.85
-            and 8.0 <= ev_val <= 30.0
-            and div <= 15.0
-            and 25.0 <= prob_mod < prob_minima_estandar
-        )
-
-        apto_filtro = apto_estandar or apto_underdog_ev
 
         if apto_filtro and len(picks_candidatos) < max_picks_partido and familia_mkt not in familias_aprobadas:
             st_info = calcular_stake_kelly(
                 prob_modelo_pct=prob_mod,
                 cuota_betplay=cuota_val,
                 banca_cop=banca_cop,
-                confianza="baja" if apto_underdog_ev else confianza,
-                dictamen_contexto="RESPALDA CON RIESGO" if (apto_underdog_ev and dictamen == "RESPALDA") else dictamen,
+                confianza=confianza,
+                dictamen_contexto=dictamen,
             )
-            if apto_underdog_ev and st_info.get("ejecutable"):
-                st_info["stake_pct"] = round(st_info["stake_pct"] * 0.5, 2)
-                st_info["unidades"] = round(st_info["unidades"] * 0.5, 2)
-                st_info["stake_cop"] = int(round(st_info["stake_cop"] * 0.5, -2))
-                fila_out["Mercado"] = f"{fila_out['Mercado']} [Valor +EV]"
-
             fila_out["stake"] = st_info
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
@@ -790,7 +772,7 @@ def _enriquecer_tabla_con_kelly(
             motivo_rechazo = (
                 "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
                 if apto_filtro
-                else f"No cumple filtro v2.3 (Estándar Prob>={prob_minima_estandar}% o Underdog EV>=8% y Prob>=25%)"
+                else f"No cumple filtro AXIOM (Prob>={prob_minima}%, Cuota>=1.45, 0<EV<=30%, Div<=30)"
             )
             fila_out["stake"] = {
                 "ejecutable": False,
@@ -812,7 +794,7 @@ def _enriquecer_tabla_con_kelly(
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.3)")
+st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.2)")
 
 with st.sidebar:
     st.header("Gestión de Banca (Kelly Blindado)")
@@ -823,10 +805,7 @@ with st.sidebar:
         value=1000000,
         step=50000,
     )
-    st.caption(
-        "AXIOM v2.3 | Estándar: Prob>=65% (NBA >=66.5%) | "
-        "Underdog +EV: Prob>=25%, 8%<=EV<=30%, Div<=15% (½ Kelly) | Máx 1 pick/partido."
-    )
+    st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -1045,7 +1024,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
-        st.warning("Aviso AXIOM v2.3 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+        st.warning("Aviso AXIOM v2.2 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
 
     st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
 
@@ -1114,7 +1093,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
 
     encabezado_limpio = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA (AXIOM v2.3)\n"
+        f"AUDITORIA DEPORTIVA (AXIOM v2.2)\n"
         f"Partido: {eq_loc} vs {eq_vis}\n"
         f"{linea_comp_hora}\n"
         f"Fase: {intel.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
