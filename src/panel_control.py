@@ -297,15 +297,14 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
         except Exception:
             pass
 
-    # 2. Parseo línea por línea estricto (evita capturar horas como 19:00 o números sueltos)
+    # 2. Parseo línea por línea con separador explícito (: = | @ -> tab)
+    # EXIGE decimales (\d+[.,]\d+) para bloquear horas o enteros sueltos como 19 o 7
     out = {}
     for linea in s.splitlines():
         l = linea.strip().lstrip("-*•").strip()
-        if not l:
+        if not l or re.match(r"^\d{1,2}:\d{2}$", l):
             continue
-        if re.match(r"^\d{1,2}:\d{2}$", l):
-            continue
-        m = re.match(r"^(.+?)\s*(?:[:=|@]|->|\t)\s*(\d+(?:[.,]\d+)?)\s*$", l)
+        m = re.match(r"^(.+?)\s*(?:[:=|@]|->|\t)\s*(\d+[.,]\d+)\s*$", l)
         if m:
             clave = m.group(1).strip()
             if clave.isdigit():
@@ -320,13 +319,38 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
     if out:
         return out
 
-    # 3. Respaldo externo solo si el formato pegado es bloque crudo de BetPlay
-    if _parsear_externo is not None:
-        res_ext = _parsear_externo(texto_raw)
-        if res_ext:
-            return {k: v for k, v in res_ext.items() if 1.01 < float(v) <= 25.0}
+    # 3. Parseo de bloque copiado directo de BetPlay (etiqueta en una línea, cuota decimal abajo)
+    lineas_limpias = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    etiqueta_pendiente = None
+    titulos_ignorar = {
+        "resultado final",
+        "doble oportunidad",
+        "total de goles",
+        "ambos equipos marcarán",
+        "ambos equipos marcan",
+        "1x2",
+        "tiempo reglamentario",
+        "ganador del partido",
+    }
+    for ln in lineas_limpias:
+        # Ignorar horas (19:00), fechas o contadores enteros (19, 7, +145)
+        if re.match(r"^\d{1,2}:\d{2}$", ln) or re.match(r"^[+-]?\d+$", ln):
+            continue
+        # Si la línea es una cuota decimal pura (ej. "1.77" o "4,35")
+        if re.match(r"^\d+[.,]\d{1,3}$", ln):
+            if etiqueta_pendiente:
+                try:
+                    cuota = float(ln.replace(",", "."))
+                    if 1.01 < cuota <= 25.0:
+                        out[etiqueta_pendiente] = cuota
+                except Exception:
+                    pass
+                etiqueta_pendiente = None
+        else:
+            if ln.lower() not in titulos_ignorar:
+                etiqueta_pendiente = ln
 
-    return {}
+    return out
 
 
 def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: bool = False) -> dict:
@@ -913,7 +937,7 @@ with st.expander("Ajustes Tácticos Aplicados (Ponderación 70% Forma Reciente +
 st.divider()
 st.subheader("⚡ 2. Cuotas BetPlay y Simulación Híbrida")
 texto_cuotas_pegadas = st.text_area(
-    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota o en JSON)",
+    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
     height=115,
     placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85"
 )
@@ -925,7 +949,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         st.error("Primero ejecuta el **Paso 1 (Consultar Parte Oficial en Aleia)** para verificar sede y bajas antes de simular.")
         st.stop()
     if not cuotas_manuales:
-        st.error("Primero pega al menos una cuota válida en el cuadro de texto.")
+        st.error("Primero pega al menos una cuota válida con decimales (ej. 1.85) en el cuadro de texto.")
         st.stop()
 
     if not intel:
