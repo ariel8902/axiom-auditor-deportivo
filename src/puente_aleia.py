@@ -73,7 +73,7 @@ def consultar_parte_oficial_aleia(
     Paso 1 del flujo AXIOM v2.1:
     Consulta en Aleia (vía rápida directa sin Streamlit 8502) la existencia real
     del partido, la instancia/sede oficial y las bajas/lesiones o sanciones por equipo.
-    Si es fútbol y ESPN no publica parte oficial, activa respaldo web filtrado con Aleia.
+    Si es fútbol y ESPN no publica parte oficial, activa respaldo web con ddgs filtrado por Aleia.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -129,42 +129,37 @@ def consultar_parte_oficial_aleia(
     frases_espn_vacio = [
         "sin parte oficial publicado",
         "no hay parte oficial disponible",
-        "aún no publica una lista nominal",
+        "aún no publica",
         "no publica una lista nominal",
+        "no publica la lista nominal",
         "sin novedades oficiales de convocados",
         "no ha publicado la lista nominal",
+        "ninguno de los dos equipos",
     ]
     es_vacio_espn = any(f in veredicto_low for f in frases_espn_vacio)
 
-    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web filtrado (sin basura)
+    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web con ddgs filtrado por Aleia
     if (not es_nba) and es_vacio_espn:
         try:
-            from duckduckgo_search import DDGS
+            from ddgs import DDGS
 
-            dominios = (
-                "site:flashscore.com OR site:sofascore.com OR site:whoscored.com "
-                "OR site:sports.yahoo.com OR site:espn.com OR site:transfermarkt.com"
-            )
-            query = (
-                f'"{equipo_local}" "{equipo_visitante}" '
-                f'(injuries OR lineups OR bajas OR lesiones) {fecha_ref} ({dominios})'
-            )
+            query = f"{equipo_local} vs {equipo_visitante} injuries lineups {fecha_ref}"
             with DDGS() as ddgs:
                 resultados_web = list(ddgs.text(query, max_results=6))
 
             if resultados_web:
                 fragmentos = "\n\n".join(
-                    f"- Fuente: {r.get('href', '')}\n  {r.get('title', '')}: {r.get('body', '')}"
+                    f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}"
                     for r in resultados_web
                 )
                 prompt_filtro = (
                     f"Actúa como filtro estricto de datos deportivos.\n"
                     f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
-                    "A partir ÚNICAMENTE de los siguientes fragmentos de portales confiables, extrae:\n"
+                    "A partir ÚNICAMENTE de los siguientes fragmentos web, extrae:\n"
                     f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
                     f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
                     "3. Dudas o alineación confirmada si aparece.\n\n"
-                    "REGLAS: Ignora blogs, apuestas, cuotas o noticias viejas. No inventes nombres.\n"
+                    "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
                     "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                     f"Fragmentos:\n{fragmentos}"
                 )
@@ -182,7 +177,7 @@ def consultar_parte_oficial_aleia(
                     )
                     veredicto_low = veredicto.lower()
         except Exception as _err_ddg:
-            veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web: {_err_ddg}]"
+            veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
 
     # Detección automática de alertas críticas para frenar cuotas antes de digitarlas
     marcadores_alerta = [
