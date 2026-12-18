@@ -73,6 +73,7 @@ def consultar_parte_oficial_aleia(
     Paso 1 del flujo AXIOM v2.1:
     Consulta en Aleia (vía rápida directa sin Streamlit 8502) la existencia real
     del partido, la instancia/sede oficial y las bajas/lesiones o sanciones por equipo.
+    Si es fútbol y ESPN no publica parte oficial, activa respaldo web filtrado con Aleia.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -125,15 +126,66 @@ def consultar_parte_oficial_aleia(
     veredicto = (resultado_aleia.get("veredicto") or "").strip()
     veredicto_low = veredicto.lower()
 
+    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web filtrado (sin basura)
+    if (not es_nba) and ("sin parte oficial publicado" in veredicto_low):
+        try:
+            from duckduckgo_search import DDGS
+
+            dominios = (
+                "site:flashscore.com OR site:sofascore.com OR site:whoscored.com "
+                "OR site:sports.yahoo.com OR site:espn.com OR site:transfermarkt.com"
+            )
+            query = (
+                f'"{equipo_local}" "{equipo_visitante}" '
+                f'(injuries OR lineups OR bajas OR lesiones) {fecha_ref} ({dominios})'
+            )
+            with DDGS() as ddgs:
+                resultados_web = list(ddgs.text(query, max_results=6))
+
+            if resultados_web:
+                fragmentos = "\n\n".join(
+                    f"- Fuente: {r.get('href', '')}\n  {r.get('title', '')}: {r.get('body', '')}"
+                    for r in resultados_web
+                )
+                prompt_filtro = (
+                    f"Actúa como filtro estricto de datos deportivos.\n"
+                    f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
+                    "A partir ÚNICAMENTE de los siguientes fragmentos de portales confiables, extrae:\n"
+                    f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
+                    f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
+                    "3. Dudas o alineación confirmada si aparece.\n\n"
+                    "REGLAS: Ignora blogs, apuestas, cuotas o noticias viejas. No inventes nombres.\n"
+                    "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
+                    f"Fragmentos:\n{fragmentos}"
+                )
+                res_filtrado = ejecutar_consejo_aleia(
+                    consulta=prompt_filtro,
+                    forzar_web=False,
+                    modo_rapido_axiom=True,
+                )
+                veredicto_web = (res_filtrado.get("veredicto") or "").strip()
+                if veredicto_web:
+                    veredicto = (
+                        f"{veredicto}\n\n"
+                        f"--- RESPALDO WEB FILTRADO POR ALEIA (ESPN vacío) ---\n"
+                        f"{veredicto_web}"
+                    )
+                    veredicto_low = veredicto.lower()
+        except Exception as _err_ddg:
+            veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web: {_err_ddg}]"
+
     # Detección automática de alertas críticas para frenar cuotas antes de digitarlas
     marcadores_alerta = [
         "no se enfrentan entre sí",
         "no disputan un partido",
         "localía está invertida",
         "no existe ningún partido",
-        "sin parte oficial publicado aún",
         "no está programado",
     ]
+    # Solo mantenemos la alerta roja por falta de parte si NO se encontró nada ni en el respaldo web
+    if "respaldo web filtrado por aleia" not in veredicto_low:
+        marcadores_alerta.append("sin parte oficial publicado aún")
+
     alerta_critica = any(m in veredicto_low for m in marcadores_alerta)
 
     registro_salida = {
