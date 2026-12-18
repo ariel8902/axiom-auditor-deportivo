@@ -7,3 +7,7 @@ duckduckgo-search
 python-dotenv
 edge-tts
 google-genai
+groq
+openai
+httpx
+beautifulsoup4
