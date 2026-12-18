@@ -3,7 +3,7 @@ pandas
 requests
 urllib3
 rapidocr-onnxruntime
-duckduckgo-search
+ddgs
 python-dotenv
 edge-tts
 google-genai
