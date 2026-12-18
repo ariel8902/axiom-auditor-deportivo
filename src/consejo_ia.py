@@ -481,6 +481,17 @@ def consultar_consejo_ia(
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
 
+    bajas_loc_txt = (
+        ", ".join(bajas_loc)
+        if bajas_loc
+        else "SIN PARTE OFICIAL PUBLICADO (NO asumir que la plantilla está al 100%; incertidumbre de plantilla)"
+    )
+    bajas_vis_txt = (
+        ", ".join(bajas_vis)
+        if bajas_vis
+        else "SIN PARTE OFICIAL PUBLICADO (NO asumir que la plantilla está al 100%; incertidumbre de plantilla)"
+    )
+
     candidatos_brutos: List[Dict[str, Any]] = []
     mercados_descartados: List[str] = []
 
@@ -563,8 +574,8 @@ PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
 INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
 ÚLTIMOS 5 {equipo_local}: {', '.join(inteligencia.get('local', {}).get('ultimos_5', [])) or 'Sin datos'}
 ÚLTIMOS 5 {equipo_visita}: {', '.join(inteligencia.get('visita', {}).get('ultimos_5', [])) or 'Sin datos'}
-BAJAS {equipo_local}: {', '.join(bajas_loc) or 'Sin bajas confirmadas en parte oficial'}
-BAJAS {equipo_visita}: {', '.join(bajas_vis) or 'Sin bajas confirmadas en parte oficial'}
+BAJAS {equipo_local}: {bajas_loc_txt}
+BAJAS {equipo_visita}: {bajas_vis_txt}
 TITULARES / NOTICIAS PREVIAS (PRENSA OFICIAL <40H): {' | '.join(titulares_filtrados) or 'Sin titulares verificados para estos equipos'}
 NOTA TÁCTICA DEL OPERADOR: {contexto_usuario or 'Ninguna'}
 PARÁMETROS SIMULACIÓN: {json.dumps(meta_limpia, ensure_ascii=False)}
@@ -579,6 +590,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_disciplina}). "
         "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
         "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
+        "Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', está PROHIBIDO afirmar que ambos equipos están al 100% o sin bajas; trátalo como incertidumbre de plantilla que exige verificación manual antes de apostar. "
         f"Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)'. "
         "En máximo 4 líneas directas, evalúa el contexto y al final escribe obligatoriamente en una línea aparte UNO de estos 3 dictámenes exactos:\n"
         "- 'DICTAMEN_CONTEXTO: RESPALDA' -> Si el contexto confirma o no invalida las líneas aprobadas.\n"
@@ -595,7 +607,8 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         f"3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)' (nunca más de {max_picks_deporte}).\n"
         "4) Escribe la palabra completa 'Probabilidad:' (NUNCA abrevies como 'Prob' ni escribas 'Problema').\n"
         "5) Si la lista aprobada dice NINGUNO, tu única salida en el bloque 1 es: NO OPERAR.\n"
-        "6) Si el Auditor exige priorizar mercados totales/no afectados ante una baja clave, NO apruebes hándicaps ni ganadores directamente afectados por esa baja.\n\n"
+        "6) Si el Auditor exige priorizar mercados totales/no afectados ante una baja clave, NO apruebes hándicaps ni ganadores directamente afectados por esa baja.\n"
+        "7) Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', no afirmes que las alineaciones están al 100%; aclara que no hay parte oficial publicado y fija Confianza máxima: Media.\n\n"
         "Redacta el veredicto con una estructura visual limpia, directa y fácil de leer, exactamente con estos 3 bloques:\n\n"
         "✅ OPCIONES DE APUESTA APROBADAS\n"
         f"Lista numerada (máximo {max_picks_deporte} ítem/s) usando este formato exacto por línea:\n"
