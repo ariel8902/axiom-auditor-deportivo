@@ -893,13 +893,15 @@ else:
 
 if intel:
     st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
+    tiene_respaldo_web = "RESPALDO WEB FILTRADO POR ALEIA" in (parte_editado or "")
+    txt_sin_bajas = "Sin bajas en ESPN (ver respaldo web de Aleia arriba)" if tiene_respaldo_web else "Sin bajas reportadas"
     col_l, col_v = st.columns(2)
     with col_l:
         st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or 'Sin bajas reportadas'}")
+        st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or txt_sin_bajas}")
     with col_v:
         st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or 'Sin bajas reportadas'}")
+        st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or txt_sin_bajas}")
     if intel["titulares_previa"]:
         with st.expander("Titulares y Noticias Previas Detectadas", expanded=False):
             for t in intel["titulares_previa"]:
