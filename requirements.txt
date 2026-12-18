@@ -12,3 +12,5 @@ openai
 httpx
 beautifulsoup4
 pillow
+python-docx
+pypdf
