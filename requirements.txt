@@ -4,3 +4,4 @@ requests
 urllib3
 rapidocr-onnxruntime
 duckduckgo-search
+python-dotenv
