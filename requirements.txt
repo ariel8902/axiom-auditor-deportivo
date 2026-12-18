@@ -14,3 +14,5 @@ beautifulsoup4
 pillow
 python-docx
 pypdf
+openpyxl
+python-pptx
