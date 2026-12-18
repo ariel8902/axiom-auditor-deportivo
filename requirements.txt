@@ -6,3 +6,4 @@ rapidocr-onnxruntime
 duckduckgo-search
 python-dotenv
 edge-tts
+google-genai
