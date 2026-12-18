@@ -11,3 +11,4 @@ groq
 openai
 httpx
 beautifulsoup4
+pillow
