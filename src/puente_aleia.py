@@ -126,8 +126,18 @@ def consultar_parte_oficial_aleia(
     veredicto = (resultado_aleia.get("veredicto") or "").strip()
     veredicto_low = veredicto.lower()
 
+    frases_espn_vacio = [
+        "sin parte oficial publicado",
+        "no hay parte oficial disponible",
+        "aún no publica una lista nominal",
+        "no publica una lista nominal",
+        "sin novedades oficiales de convocados",
+        "no ha publicado la lista nominal",
+    ]
+    es_vacio_espn = any(f in veredicto_low for f in frases_espn_vacio)
+
     # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web filtrado (sin basura)
-    if (not es_nba) and ("sin parte oficial publicado" in veredicto_low):
+    if (not es_nba) and es_vacio_espn:
         try:
             from duckduckgo_search import DDGS
 
@@ -184,7 +194,7 @@ def consultar_parte_oficial_aleia(
     ]
     # Solo mantenemos la alerta roja por falta de parte si NO se encontró nada ni en el respaldo web
     if "respaldo web filtrado por aleia" not in veredicto_low:
-        marcadores_alerta.append("sin parte oficial publicado aún")
+        marcadores_alerta.extend(frases_espn_vacio)
 
     alerta_critica = any(m in veredicto_low for m in marcadores_alerta)
 
