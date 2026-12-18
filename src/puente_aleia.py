@@ -4,20 +4,33 @@ import json
 import os
 import sys
 
-# Ruta absoluta de Aleia en tu equipo local
+# 1) Intenta importar cerebro_aleia desde la misma carpeta src (ideal para Streamlit Cloud)
+# 2) Si no existe ahí, usa la ruta absoluta local de Aleia en Windows
+RUTA_LOCAL_SRC = os.path.dirname(os.path.abspath(__file__))
+if RUTA_LOCAL_SRC not in sys.path:
+    sys.path.insert(0, RUTA_LOCAL_SRC)
+
 RUTA_ALEIA = r"D:\Proyectos\Aleia"
-if RUTA_ALEIA not in sys.path:
-    sys.path.insert(0, RUTA_ALEIA)
+ERROR_IMPORT_ALEIA = ""
 
 try:
     from cerebro_aleia import ejecutar_consejo_aleia
     ALEIA_DISPONIBLE = True
-except Exception as _err_import:
-    ALEIA_DISPONIBLE = False
-    ERROR_IMPORT_ALEIA = str(_err_import)
+    ORIGEN_ALEIA = "local src (nube/repo)"
+except Exception as _err_src:
+    try:
+        if os.path.isdir(RUTA_ALEIA) and RUTA_ALEIA not in sys.path:
+            sys.path.insert(0, RUTA_ALEIA)
+        from cerebro_aleia import ejecutar_consejo_aleia
+        ALEIA_DISPONIBLE = True
+        ORIGEN_ALEIA = RUTA_ALEIA
+    except Exception as _err_local:
+        ALEIA_DISPONIBLE = False
+        ORIGEN_ALEIA = ""
+        ERROR_IMPORT_ALEIA = f"src: {_err_src} | {RUTA_ALEIA}: {_err_local}"
 
 ARCHIVO_CACHE_PUENTE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
+    RUTA_LOCAL_SRC,
     "puente_aleia_axiom.json",
 )
 ZONA_COLOMBIA = timezone(timedelta(hours=-5))
@@ -80,9 +93,9 @@ def consultar_parte_oficial_aleia(
         return {
             "ok": False,
             "alerta_critica": True,
-            "mensaje_estado": f"No se pudo importar cerebro_aleia.py desde {RUTA_ALEIA}: {ERROR_IMPORT_ALEIA}",
+            "mensaje_estado": f"No se pudo importar cerebro_aleia.py ({ERROR_IMPORT_ALEIA})",
             "reporte_tactico": "",
-            "ruta_usada": "Error de importación local",
+            "ruta_usada": "Error de importación",
             "timestamp": ahora.isoformat(),
             "desde_cache": False,
         }
@@ -131,7 +144,7 @@ def consultar_parte_oficial_aleia(
         "competicion": competicion,
         "fecha_partido": fecha_ref,
         "reporte_tactico": veredicto,
-        "ruta_usada": resultado_aleia.get("ruta_usada", ""),
+        "ruta_usada": resultado_aleia.get("ruta_usada", ORIGEN_ALEIA),
         "datos_crudos_espn": (resultado_aleia.get("datos_vivos") or "")[:3000],
         "timestamp": ahora.isoformat(),
         "desde_cache": False,
