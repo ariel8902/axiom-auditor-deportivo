@@ -714,9 +714,22 @@ def _enriquecer_tabla_con_kelly(
     dictamen: str,
     confianza: str,
     competicion: str = "",
+    modo_perfil: str = "Bitácora (BetPlay)",
 ) -> list[dict]:
     es_nba = _es_nba(competicion)
-    prob_minima = 66.5 if es_nba else 65.0
+    es_b2i = "AXIOM_Quant" in str(modo_perfil)
+
+    if es_b2i:
+        # Filtro alineado a líneas principales de Pinnacle / Bet2Invest
+        cuota_minima = 1.65
+        prob_minima = 60.0
+        ev_minimo = 3.0
+    else:
+        # Filtro conservador para Bitacora_AXIOM / BetPlay
+        cuota_minima = 1.45
+        prob_minima = 66.5 if es_nba else 65.0
+        ev_minimo = 0.0
+
     max_picks_partido = 1
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -749,10 +762,12 @@ def _enriquecer_tabla_con_kelly(
 
         div = abs(prob_mod - prob_imp)
 
-        # Filtro estricto AXIOM: Alta probabilidad (>=65% Fútbol / >=66.5% NBA) y valor real
+        # EV>=3.0% exacto para AXIOM_Quant | EV>0.0% para Bitácora
+        cond_ev = (ev_minimo <= ev_val <= 30.0) if es_b2i else (0.0 < ev_val <= 30.0)
+
         apto_filtro = (
-            cuota_val >= 1.45
-            and 0.0 < ev_val <= 30.0
+            cuota_val >= cuota_minima
+            and cond_ev
             and div <= 30.0
             and prob_mod >= prob_minima
         )
@@ -769,10 +784,11 @@ def _enriquecer_tabla_con_kelly(
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
         else:
+            op_ev = ">=" if es_b2i else ">"
             motivo_rechazo = (
                 "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
                 if apto_filtro
-                else f"No cumple filtro AXIOM (Prob>={prob_minima}%, Cuota>=1.45, 0<EV<=30%, Div<=30)"
+                else f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota>={cuota_minima}, EV{op_ev}{ev_minimo}% y <=30%, Div<=30)"
             )
             fila_out["stake"] = {
                 "ejecutable": False,
@@ -808,6 +824,18 @@ with st.sidebar:
     st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
 
     st.divider()
+    modo_perfil = st.radio(
+        "Modo de Filtrado",
+        ["Bitácora (BetPlay)", "AXIOM_Quant | Bet2Invest"],
+        index=0,
+        key="modo_perfil_axiom",
+    )
+    if "AXIOM_Quant" in modo_perfil:
+        st.caption("Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=60% | EV>=3.0% (No duplica en Google Sheets).")
+    else:
+        st.caption("Bitácora BetPlay: Cuota>=1.45 | Prob>=65% (Fút) / 66.5% (NBA) | EV>0%.")
+
+    st.divider()
     st.header("Base de Datos ESPN")
     if st.button("Sincronizar 14 Ligas (ESPN)", use_container_width=True):
         with st.spinner("Descargando estadísticas oficiales..."):
@@ -834,6 +862,8 @@ if "intel" not in st.session_state:
     st.session_state["intel"] = {}
 if "parte_aleia_map" not in st.session_state:
     st.session_state["parte_aleia_map"] = {}
+if "ultimo_resultado_sim" not in st.session_state:
+    st.session_state["ultimo_resultado_sim"] = {}
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
 
@@ -932,7 +962,9 @@ texto_cuotas_pegadas = st.text_area(
 
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
-if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True):
+ejecutar_sim = st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True)
+
+if ejecutar_sim:
     if not parte or not parte.get("ok"):
         st.error("Primero ejecuta el **Paso 1 (Consultar Parte Oficial en Aleia)** para verificar sede y bajas antes de simular.")
         st.stop()
@@ -998,6 +1030,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
             dictamen="RESPALDA",
             confianza="alta",
             competicion=comp_sel,
+            modo_perfil=modo_perfil,
         )
         picks_ganadores = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
         tabla_para_juez = picks_ganadores if picks_ganadores else tabla_completa
@@ -1014,15 +1047,48 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         )
         dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
-        tabla_final = _enriquecer_tabla_con_kelly(
-            tabla_completa=tabla_completa,
-            banca_cop=banca_cop,
-            dictamen=dictamen_ctx,
-            confianza=confianza_ctx,
-            competicion=comp_sel,
+        st.session_state["ultimo_resultado_sim"][clave_partido] = {
+            "cuotas_leidas": cuotas_leidas,
+            "tabla_completa": tabla_completa,
+            "meta": meta,
+            "intel": intel,
+            "auditoria": auditoria,
+            "veredicto": veredicto,
+            "dictamen_ctx": dictamen_ctx,
+            "confianza_ctx": confianza_ctx,
+            "modo_auditado": modo_perfil,
+            "ya_sincronizado_bitacora": False,
+        }
+
+res_sim = st.session_state["ultimo_resultado_sim"].get(clave_partido)
+if res_sim:
+    cuotas_leidas = res_sim["cuotas_leidas"]
+    tabla_completa = res_sim["tabla_completa"]
+    meta = res_sim["meta"]
+    intel_sim = res_sim["intel"]
+    auditoria = res_sim["auditoria"]
+    veredicto = res_sim["veredicto"]
+    dictamen_ctx = res_sim["dictamen_ctx"]
+    confianza_ctx = res_sim["confianza_ctx"]
+    modo_auditado = res_sim.get("modo_auditado", modo_perfil)
+    es_vista_previa = (modo_perfil != modo_auditado)
+
+    tabla_final = _enriquecer_tabla_con_kelly(
+        tabla_completa=tabla_completa,
+        banca_cop=banca_cop,
+        dictamen=dictamen_ctx,
+        confianza=confianza_ctx,
+        competicion=comp_sel,
+        modo_perfil=modo_perfil,
+    )
+
+    st.success(f"Cuotas extraídas: {len(cuotas_leidas)} mercados | Filtro activo: **{modo_perfil}**")
+    if es_vista_previa:
+        st.warning(
+            f"⚠️ Vista previa en **{modo_perfil}**: el Juez auditó originalmente **{modo_auditado}**. "
+            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 2 en el modo que vas a registrar."
         )
 
-    st.success(f"Cuotas extraídas correctamente: {len(cuotas_leidas)} mercados detectados.")
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
@@ -1037,24 +1103,32 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     with c_ver:
         st.subheader("Veredicto Final (Juez Cuantitativo)")
         st.success(veredicto)
-        try:
-            from bitacora import registrar_picks_aprobados
-            n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
-            if n_reg > 0:
-                st.caption(f"Bitácora local: {n_reg} pick(s) guardado(s) en historial_picks.csv")
-        except Exception as _e_bit:
-            st.caption(f"Bitácora local aviso: {_e_bit}")
 
-        n_gs, estado_gs = _sincronizar_picks_google_sheets(
-            comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
-        )
-        puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-        if n_gs > 0:
-            st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}] ({estado_gs}).")
-        elif "NO OPERAR" in estado_gs or "BLOQUEADO" in estado_gs:
-            st.caption(f"Google Sheets [{puerta_txt}]: sin registro ({estado_gs}).")
-        else:
-            st.error(f"Google Sheets [{puerta_txt}] falló: {estado_gs}")
+        es_modo_bitacora = "AXIOM_Quant" not in str(modo_perfil)
+        if es_modo_bitacora and not es_vista_previa and not res_sim.get("ya_sincronizado_bitacora"):
+            try:
+                from bitacora import registrar_picks_aprobados
+                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
+                if n_reg > 0:
+                    st.caption(f"Bitácora local: {n_reg} pick(s) guardado(s) en historial_picks.csv")
+            except Exception as _e_bit:
+                st.caption(f"Bitácora local aviso: {_e_bit}")
+
+            n_gs, estado_gs = _sincronizar_picks_google_sheets(
+                comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
+            )
+            puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+            if n_gs > 0:
+                st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}] ({estado_gs}).")
+            elif "NO OPERAR" in estado_gs or "BLOQUEADO" in estado_gs:
+                st.caption(f"Google Sheets [{puerta_txt}]: sin registro ({estado_gs}).")
+            else:
+                st.error(f"Google Sheets [{puerta_txt}] falló: {estado_gs}")
+            res_sim["ya_sincronizado_bitacora"] = True
+        elif es_vista_previa:
+            st.caption("Sincronización a Google Sheets bloqueada: cambia al modo auditado o re-ejecuta Paso 2.")
+        elif not es_modo_bitacora:
+            st.caption("Modo AXIOM_Quant | Bet2Invest activo: no se duplica registro en Google Sheets.")
 
     stakes_activos = [
         f"📍- {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
@@ -1064,7 +1138,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     ]
     hay_aprobadas = len(stakes_activos) > 0
     icono_estado = "✅" if hay_aprobadas else "⛔"
-    estado_titulo = "APROBADO" if hay_aprobadas else "NO OPERAR"
+    estado_titulo = f"APROBADO [{modo_perfil}]" if hay_aprobadas else f"NO OPERAR [{modo_perfil}]"
     bloque_stakes = (
         "\n".join(stakes_activos)
         if hay_aprobadas
@@ -1083,9 +1157,9 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     )
 
     hora_partido = (
-        intel.get("hora")
-        or intel.get("hora_partido")
-        or intel.get("fecha_hora")
+        intel_sim.get("hora")
+        or intel_sim.get("hora_partido")
+        or intel_sim.get("fecha_hora")
         or ""
     )
     linea_comp_hora = f"Competicion: {comp_sel}" + (f" | Hora: {hora_partido}" if hora_partido else "")
@@ -1098,7 +1172,7 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
         f"AUDITORIA DEPORTIVA (AXIOM v2.2)\n"
         f"Partido: {eq_loc} vs {eq_vis}\n"
         f"{linea_comp_hora}\n"
-        f"Fase: {intel.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
+        f"Fase: {intel_sim.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
         f"Proyeccion: {proy_txt}\n\n"
         f"APUESTA APROBADA (Banca ${int(banca_cop):,} COP):".replace(",", ".")
     )
@@ -1113,11 +1187,12 @@ if st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", typ
     st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
     st.code(msg_tg, language="text")
 
-    ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
-    if ok_tg:
-        st.caption(f"Telegram: {resp_tg}")
-    else:
-        st.warning(f"Telegram: {resp_tg}")
+    if ejecutar_sim:
+        ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
+        if ok_tg:
+            st.caption(f"Telegram: {resp_tg}")
+        else:
+            st.warning(f"Telegram: {resp_tg}")
 
 # ==============================================================================
 # VISOR Y LIQUIDACIÓN TÁCTIL EN GOOGLE DRIVE (PC Y CELULAR)
