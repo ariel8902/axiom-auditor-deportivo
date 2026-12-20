@@ -947,7 +947,10 @@ else:
 
 if intel:
     st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
-    tiene_respaldo_web = "RESPALDO WEB FILTRADO POR ALEIA" in (parte_editado or "")
+    tiene_respaldo_web = any(
+        k in (parte_editado or "").upper()
+        for k in ("RESPALDO WEB FILTRADO POR ALEIA", "FUENTES DE RESPALDO WEB VERIFICADAS")
+    )
     txt_sin_bajas = "Sin bajas en ESPN (ver respaldo web de Aleia arriba)" if tiene_respaldo_web else "Sin bajas reportadas"
     col_l, col_v = st.columns(2)
     with col_l:
@@ -1106,7 +1109,7 @@ if res_sim:
         modo_perfil=modo_perfil,
     )
 
-    st.success(f"Cuotas extraídas: {len(cuotas_leidas)} mercados | Filtro activo: **{modo_perfil}**")
+    st.success(f"Cuotas leídas: {len(cuotas_leidas)} | Mercados modelados en tabla: {len(tabla_final)} | Filtro activo: **{modo_perfil}**")
     if es_vista_previa:
         st.warning(
             f"⚠️ Vista previa en **{modo_perfil}**: el Juez auditó originalmente **{modo_auditado}**. "
