@@ -20,11 +20,13 @@ _CACHE_MODELO_GROQ = {"modelo": None, "ts": 0.0}
 # Única fuente de verdad para AXIOM v2.2 (importada directamente por panel_control.py)
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
-    "En todos los deportes (Fútbol y NBA) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
+    "En Bitácora (BetPlay) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
     "ÚNICAMENTE si supera Probabilidad >= 66.5% en NBA (o >= 65.0% en Fútbol), "
     "Cuota >= 1.50 en Fútbol (sin techo) o Cuota entre 1.45 y 1.64 en NBA, "
     "0% < EV <= 30% y Divergencia <= 30 pts; "
     "PROHIBIDO aprobar 'Más de / Over' (ni total partido ni total equipo) en NBA si la cuota es >= 1.65. "
+    "En modo AXIOM_Quant | Bet2Invest se permiten HASTA 2 PICKS INDEPENDIENTES por partido "
+    "(incluso de la misma familia) con Probabilidad >= 60.0%, Cuota >= 1.65, 3.0% <= EV <= 30% y Divergencia <= 30 pts. "
     "Si ninguna cumple, dicta NO OPERAR. "
     "No inventes bajas, lesiones ni noticias no verificadas."
 )
@@ -413,13 +415,15 @@ def filtrar_picks_seguros(
     max_picks: int = 1,
     max_divergencia: float = 0.30,
     max_ev: float = 0.30,
+    permitir_misma_familia: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Aplica frenos de seguridad AXIOM v2.2 sobre candidatos:
       1) Divergencia máxima |prob_modelo - (1/cuota)| <= max_divergencia (default 30 pts).
       2) Tope de EV <= max_ev (default +30%); si supera el tope, pasa a 'sospechosos'.
-      3) Independencia de familia de mercado a nivel de partido ('GOLES' vs 'RESULTADO').
-      4) Límite estricto de max_picks = 1 pick único sincronizado por partido.
+      3) Independencia de familia de mercado a nivel de partido ('GOLES' vs 'RESULTADO')
+         (desactivable cuando permitir_misma_familia=True en modo AXIOM_Quant | Bet2Invest).
+      4) Límite de picks por partido según modo activo (1 en Bitácora, 2 en Bet2Invest).
     """
     aprobados: List[Dict[str, Any]] = []
     bloqueados: List[Dict[str, Any]] = []
@@ -449,7 +453,7 @@ def filtrar_picks_seguros(
             })
             continue
 
-        if familia and familia in familias_vistas:
+        if (not permitir_misma_familia) and familia and familia in familias_vistas:
             bloqueados.append({
                 **pick,
                 "motivo": f"MISMA_FAMILIA_PARTIDO ({familia})",
@@ -502,6 +506,7 @@ def consultar_consejo_ia(
     tabla_mercados: List[Dict[str, Any]],
     contexto_usuario: str = "",
     regla_disciplina: str = REGLA_AUDITORIA_DISCIPLINA,
+    modo_perfil: str = "Bitácora (BetPlay)",
 ) -> Tuple[str, str]:
     cfg = _cargar_env()
     groq_key = _buscar_llave(cfg, ["GROQ"], "gsk_") or _buscar_llave(cfg, ["GROQ"])
@@ -509,10 +514,30 @@ def consultar_consejo_ia(
     sesion = _crear_sesion_robusta()
 
     es_nba = _es_deporte_nba(competicion)
-    prob_minima = 66.5 if es_nba else 65.0
-    cuota_min = 1.45 if es_nba else 1.50
-    cuota_max = 1.64 if es_nba else 999.0
-    max_picks_deporte = 1
+    es_b2i = "AXIOM_Quant" in str(modo_perfil)
+
+    if es_b2i:
+        prob_minima = 60.0
+        cuota_min = 1.65
+        cuota_max = 999.0
+        ev_minimo = 3.0
+        max_picks_deporte = 2
+        permitir_misma_familia = True
+        regla_activa = (
+            f"MODO ACTIVO: {modo_perfil}. "
+            "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
+            "Aprueba HASTA 2 PICKS INDEPENDIENTES por partido (incluso si son de la misma familia o correlacionados, ya que se publican por separado) "
+            "si cumplen Probabilidad >= 60.0%, Cuota >= 1.65, 3.0% <= EV <= 30% y Divergencia <= 30 pts. "
+            "Si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."
+        )
+    else:
+        prob_minima = 66.5 if es_nba else 65.0
+        cuota_min = 1.45 if es_nba else 1.50
+        cuota_max = 1.64 if es_nba else 999.0
+        ev_minimo = 0.0
+        max_picks_deporte = 1
+        permitir_misma_familia = False
+        regla_activa = regla_disciplina
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
@@ -539,10 +564,11 @@ def consultar_consejo_ia(
 
         if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
             linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
-            es_over_nba_alto = es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
+            es_over_nba_alto = (not es_b2i) and es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
             cuota_ok = (cuota_min <= c_bp <= cuota_max) and not es_over_nba_alto
+            ev_ok = (ev_m >= ev_minimo) if es_b2i else (ev_m > 0.0)
 
-            if cuota_ok and prob_m >= prob_minima and ev_m > 0:
+            if cuota_ok and prob_m >= prob_minima and ev_ok:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
                 candidatos_brutos.append({
                     **m,
@@ -563,8 +589,8 @@ def consultar_consejo_ia(
                     razones.append(f"Cuota {c_bp} > {cuota_max:.2f} (techo NBA Bitácora)")
                 if es_over_nba_alto:
                     razones.append("Bloqueo NBA Over alto (cuota >= 1.65)")
-                if ev_m <= 0:
-                    razones.append(f"EV {ev_m}% <= 0%")
+                if not ev_ok:
+                    razones.append(f"EV {ev_m}% no cumple mínimo ({ev_minimo}%)")
                 mercados_descartados.append(f"{linea_m} [DESCARTADO: {', '.join(razones)}]")
 
     # Ordenar por Probabilidad primero y EV segundo (idéntico al motor de panel_control.py)
@@ -577,6 +603,7 @@ def consultar_consejo_ia(
         max_picks=max_picks_deporte,
         max_divergencia=0.30,
         max_ev=0.30,
+        permitir_misma_familia=permitir_misma_familia,
     )
 
     for b in res_frenos["bloqueados"]:
@@ -595,11 +622,13 @@ def consultar_consejo_ia(
         mercados_unicos.append(f"{linea_ap} | Familia={ap.get('mercado', '')} | Clasificación={tag_val}")
 
     meta_limpia = dict(meta or {})
-    rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if es_nba else f"Cuota >= {cuota_min:.2f}"
+    rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if (es_nba and not es_b2i) else f"Cuota >= {cuota_min:.2f}"
+    op_ev = ">=" if es_b2i else ">"
+    regla_fam_txt = " (independientes permitidos)" if es_b2i else " e independencia de familia"
     resumen_validos = (
         "\n".join(mercados_unicos)
         if mercados_unicos
-        else f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia)"
+        else f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= 30%, Divergencia <= 30 pts{regla_fam_txt})"
     )
 
     toks_loc = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
@@ -610,8 +639,8 @@ def consultar_consejo_ia(
     ]
 
     expediente = f"""
-REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.2):
-{regla_disciplina}
+REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.2 - {modo_perfil}):
+{regla_activa}
 
 PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
 INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
@@ -630,7 +659,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
 
     prompt_auditor = (
         f"Eres el Auditor Contextual y Táctico (Primera Línea) para {equipo_local} vs {equipo_visita}. "
-        f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_disciplina}). "
+        f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_activa}). "
         "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
         "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
         "Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', está PROHIBIDO afirmar que ambos equipos están al 100% o sin bajas; trátalo como incertidumbre de plantilla que exige verificación manual antes de apostar. "
@@ -644,7 +673,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
 
     prompt_juez = (
         "Eres el Juez Cuantitativo y Táctico final. REGLAS INQUEBRANTABLES:\n"
-        f"0) {regla_disciplina}\n"
+        f"0) {regla_activa}\n"
         "1) PROHIBIDO recomendar porcentajes de bankroll o Kelly.\n"
         "2) PROHIBIDO inventar nombres de jugadores, alineaciones o estadísticas que no aparezcan textualmente en el expediente.\n"
         f"3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)' (nunca más de {max_picks_deporte}).\n"
@@ -697,7 +726,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         motivo_bloqueo = (
             "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
             if desacuerdo_ia else
-            f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia."
+            f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= 30%, Divergencia <= 30 pts{regla_fam_txt}."
         )
         veredicto_txt = (
             "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n"
@@ -949,4 +978,4 @@ def extraer_cuotas_imagen_local(
         for k in cuotas_limpias
     }
     resumen = f"Extraccion multimodal directa con {modelo_usado}: {len(cuotas_limpias)} mercados detectados."
-    return cuotas_limpias, movimientos, resumenmovimientos, resumen
+    return cuotas_limpias, movimientos, resumen

@@ -741,7 +741,8 @@ def _enriquecer_tabla_con_kelly(
         prob_minima = 66.5 if es_nba else 65.0
         ev_minimo = 0.0
 
-    max_picks_partido = 1
+    max_picks_partido = 2 if es_b2i else 1
+    permitir_misma_familia = es_b2i
 
     def _clave_orden_pick(i: int) -> tuple:
         fila = tabla_completa[i]
@@ -785,7 +786,11 @@ def _enriquecer_tabla_con_kelly(
             and prob_mod >= prob_minima
         )
 
-        if apto_filtro and len(picks_candidatos) < max_picks_partido and familia_mkt not in familias_aprobadas:
+        if (
+            apto_filtro
+            and len(picks_candidatos) < max_picks_partido
+            and (permitir_misma_familia or familia_mkt not in familias_aprobadas)
+        ):
             st_info = calcular_stake_kelly(
                 prob_modelo_pct=prob_mod,
                 cuota_betplay=cuota_val,
@@ -801,7 +806,7 @@ def _enriquecer_tabla_con_kelly(
             if es_over_nba_bloqueado:
                 motivo_rechazo = "Bloqueo Bitácora: Over/Más de en NBA con cuota >= 1.65"
             elif apto_filtro:
-                motivo_rechazo = "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
+                motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
             else:
                 rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
                 motivo_rechazo = f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, EV{op_ev}{ev_minimo}% y <=30%, Div<=30)"
@@ -850,7 +855,7 @@ with st.sidebar:
         key="modo_perfil_axiom",
     )
     if "AXIOM_Quant" in modo_perfil:
-        st.caption("Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=60% | EV>=3.0% (No duplica en Google Sheets).")
+        st.caption("Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=60% | EV>=3.0% | Máx 2 picks/partido (No duplica en Google Sheets).")
     else:
         st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Stake redondeado a $500.")
 
@@ -995,7 +1000,7 @@ if filtro_res:
     if picks_candidatos_activos:
         cand = picks_candidatos_activos[0]
         st.success(
-            f"✅ **VALOR MATEMÁTICO DETECTADO:** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
+            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
             f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
             "Ya puedes avanzar al **Paso 2 (Parte Oficial en Aleia)** para verificar bajas."
         )
@@ -1116,6 +1121,7 @@ if filtro_res and picks_candidatos_activos:
                 picks_candidatos_activos,
                 contexto_consolidado,
                 regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
+                modo_perfil=modo_perfil,
             )
             dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
