@@ -14,6 +14,9 @@ from rapidocr_onnxruntime import RapidOCR
 DIR_BASE = Path(__file__).resolve().parent.parent
 ARCHIVO_ENV = DIR_BASE / ".env"
 
+# Caché en memoria para evitar consultar GET /models en cada partido
+_CACHE_MODELO_GROQ = {"modelo": None, "ts": 0.0}
+
 # Única fuente de verdad para AXIOM v2.2 (importada directamente por panel_control.py)
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
@@ -32,7 +35,7 @@ def _es_deporte_nba(competicion: str) -> bool:
 def _crear_sesion_robusta() -> requests.Session:
     s = requests.Session()
     reintentos = Retry(
-        total=3,
+        total=0,
         backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "POST"],
@@ -67,6 +70,9 @@ def _buscar_llave(cfg: Dict[str, str], palabras: List[str], prefijo: str = "") -
 
 
 def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
+    ahora = time.time()
+    if _CACHE_MODELO_GROQ["modelo"] and (ahora - _CACHE_MODELO_GROQ["ts"] < 3600):
+        return _CACHE_MODELO_GROQ["modelo"]
     try:
         r = sesion.get(
             "https://api.groq.com/openai/v1/models",
@@ -84,13 +90,17 @@ def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
             ]
             for p in preferidos:
                 if p in modelos:
+                    _CACHE_MODELO_GROQ["modelo"] = p
+                    _CACHE_MODELO_GROQ["ts"] = ahora
                     return p
             for m in modelos:
                 if not any(x in m for x in ["whisper", "guard", "tts", "safeguard"]):
+                    _CACHE_MODELO_GROQ["modelo"] = m
+                    _CACHE_MODELO_GROQ["ts"] = ahora
                     return m
     except Exception:
         pass
-    return "llama-3.1-8b-instant"
+    return _CACHE_MODELO_GROQ["modelo"] or "llama-3.1-8b-instant"
 
 
 def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: float = 0.2) -> Tuple[bool, str]:
@@ -101,45 +111,61 @@ def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: flo
             ok_g, txt_g = _llamar_gemini_gratis(sesion, g_key, prompt)
             if ok_g and txt_g:
                 return True, txt_g
+
     modelo = _obtener_modelo_groq_activo(sesion, groq_key)
-    try:
-        r = sesion.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-            json={
-                "model": modelo,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": temp,
-            },
-            timeout=25,
-        )
-        if r.status_code == 200:
-            txt = r.json()["choices"][0]["message"]["content"].strip()
-            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
-            return True, f"[Modelo: {modelo}]\n{txt}"
-        return False, f"Error HTTP Groq ({r.status_code}) con {modelo}: {r.text[:160]}"
-    except Exception as e:
-        return False, f"Error conexión Groq: {e}"
+    ultimo_err = ""
+    for intento in range(3):
+        try:
+            r = sesion.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": modelo,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": temp,
+                },
+                timeout=10,
+            )
+            if r.status_code == 200:
+                txt = r.json()["choices"][0]["message"]["content"].strip()
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                return True, f"[Modelo: {modelo}]\n{txt}"
+            if r.status_code == 429 and intento < 2:
+                time.sleep(3 * (intento + 1))
+                continue
+            ultimo_err = f"Error HTTP Groq ({r.status_code}) con {modelo}: {r.text[:160]}"
+            break
+        except Exception as e:
+            ultimo_err = f"Error conexión Groq: {e}"
+            if intento < 2:
+                time.sleep(2)
+    return False, ultimo_err
 
 
 def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]:
     if not api_key:
         return False, "Sin clave Gemini"
     ultimo_err = "Sin respuesta"
-    for modelo in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+    for modelo in ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
-        try:
-            r = sesion.post(
-                url,
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
-                timeout=25,
-            )
-            if r.status_code == 200:
-                return True, r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            ultimo_err = f"HTTP {r.status_code} ({modelo}): {r.text[:140]}"
-        except Exception as e:
-            ultimo_err = f"{modelo}: {e}"
+        for intento in range(2):
+            try:
+                r = sesion.post(
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
+                    timeout=10,
+                )
+                if r.status_code == 200:
+                    return True, r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if r.status_code == 429 and intento == 0:
+                    time.sleep(4)
+                    continue
+                ultimo_err = f"HTTP {r.status_code} ({modelo}): {r.text[:140]}"
+                break
+            except Exception as e:
+                ultimo_err = f"{modelo}: {e}"
+                break
     return False, ultimo_err
 
 
@@ -683,6 +709,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
     veredicto_txt = "No se encontró llave de IA en .env."
     ok_gem = False
     if gemini_key:
+        pass
         ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_con_consenso)
 
     if not ok_gem and groq_key:
@@ -764,7 +791,7 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
     for _ in range(30):
         r_st = sesion.get(
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
-            timeout=15,
+            timeout=10,
         )
         if r_st.status_code == 200:
             st_val = r_st.json().get("state", "")
@@ -772,7 +799,7 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
                 return file_uri
             if st_val == "FAILED":
                 return ""
-        time.sleep(1.5)
+        pass
     return ""
 
 
@@ -799,7 +826,7 @@ def extraer_cuotas_imagen_local(
     equipo_visita: str = "",
 ) -> Tuple[Dict[str, float], Dict[str, str], str]:
     """
-    Extractor multimodal nativo de Google Gemini (gemini-2.5-flash).
+    Extractor multimodal nativo de Google Gemini (gemini-flash-latest).
     Procesa el video completo o la imagen en alta resolucion sin recortar fotogramas ni usar OCR local.
     """
     cfg = _cargar_env()
@@ -854,7 +881,7 @@ def extraer_cuotas_imagen_local(
     )
 
     sesion = _crear_sesion_robusta()
-    modelos = ["gemini-2.5-flash", "gemini-2.5-pro"]
+    modelos = ["gemini-flash-latest", "gemini-2.5-pro"]
     parsed = None
     modelo_usado = ""
     ultimo_error = ""
