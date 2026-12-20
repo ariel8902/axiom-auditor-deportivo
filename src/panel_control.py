@@ -74,6 +74,19 @@ def _es_nba(competicion: str) -> bool:
     return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
 
 
+def _es_mercado_over(mercado: str) -> bool:
+    m = str(mercado or "").lower().replace("á", "a")
+    return any(k in m for k in ("mas de", "over"))
+
+
+def _redondear_stake_cop(monto: float, paso: int = 500, minimo: int = 1000) -> int:
+    """Redondea el stake a múltiplos cerrados (ej. $500 COP) para evitar montos atípicos en BetPlay."""
+    if not monto or monto <= 0:
+        return 0
+    redondeado = int(round(float(monto) / paso) * paso)
+    return max(minimo, redondeado)
+
+
 def _es_mercado_prohibido_nba(mercado: str) -> bool:
     m_low = str(mercado or "").strip().lower()
     return bool(re.search(r"\b(empate|1x|x2|12)\b|\(x\)", m_low))
@@ -722,11 +735,13 @@ def _enriquecer_tabla_con_kelly(
     if es_b2i:
         # Filtro alineado a líneas principales de Pinnacle / Bet2Invest
         cuota_minima = 1.65
+        cuota_maxima = 999.0
         prob_minima = 60.0
         ev_minimo = 3.0
     else:
-        # Filtro conservador para Bitacora_AXIOM / BetPlay
-        cuota_minima = 1.45
+        # Filtro conservador para Bitacora_AXIOM / BetPlay (sincronizado con consejo_ia.py)
+        cuota_minima = 1.45 if es_nba else 1.50
+        cuota_maxima = 1.64 if es_nba else 999.0
         prob_minima = 66.5 if es_nba else 65.0
         ev_minimo = 0.0
 
@@ -754,19 +769,22 @@ def _enriquecer_tabla_con_kelly(
 
     for idx in indices_ordenados:
         fila_out = tabla_con_stake[idx]
+        mercado_txt = str(fila_out.get("Mercado", ""))
         cuota_val = float(fila_out["Cuota_BetPlay"]) if fila_out.get("Cuota_BetPlay") not in ("", None) else 0.0
         ev_val = float(fila_out["EV_%"]) if fila_out.get("EV_%") not in ("", None) else -1.0
         prob_mod = float(fila_out.get("Prob_Modelo_%", 0.0))
         prob_imp = float(fila_out.get("Prob_Implicita_%", round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0))
-        familia_mkt = _familia_mercado_independiente(fila_out.get("Mercado", ""))
+        familia_mkt = _familia_mercado_independiente(mercado_txt)
 
         div = abs(prob_mod - prob_imp)
 
-        # EV>=3.0% exacto para AXIOM_Quant | EV>0.0% para Bitácora
+        # Bloqueo NBA Over alto (cuota >= 1.65) solo en modo Bitácora
+        es_over_nba_bloqueado = (not es_b2i) and es_nba and _es_mercado_over(mercado_txt) and cuota_val >= 1.65
         cond_ev = (ev_minimo <= ev_val <= 30.0) if es_b2i else (0.0 < ev_val <= 30.0)
 
         apto_filtro = (
-            cuota_val >= cuota_minima
+            cuota_minima <= cuota_val <= cuota_maxima
+            and not es_over_nba_bloqueado
             and cond_ev
             and div <= 30.0
             and prob_mod >= prob_minima
@@ -785,11 +803,13 @@ def _enriquecer_tabla_con_kelly(
             familias_aprobadas.add(familia_mkt)
         else:
             op_ev = ">=" if es_b2i else ">"
-            motivo_rechazo = (
-                "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
-                if apto_filtro
-                else f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota>={cuota_minima}, EV{op_ev}{ev_minimo}% y <=30%, Div<=30)"
-            )
+            if es_over_nba_bloqueado:
+                motivo_rechazo = "Bloqueo Bitácora: Over/Más de en NBA con cuota >= 1.65"
+            elif apto_filtro:
+                motivo_rechazo = "Superado por opción principal con mayor estabilidad/margen (regla de 1 pick por partido)"
+            else:
+                rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
+                motivo_rechazo = f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, EV{op_ev}{ev_minimo}% y <=30%, Div<=30)"
             fila_out["stake"] = {
                 "ejecutable": False,
                 "stake_pct": 0.0,
@@ -804,7 +824,11 @@ def _enriquecer_tabla_con_kelly(
         st_info = fila_out.pop("stake")
         fila_out["Stake_%"] = st_info["stake_pct"]
         fila_out["Unidades"] = st_info["unidades"]
-        fila_out["Stake_COP"] = f"${st_info['stake_cop']:,}".replace(",", ".") if st_info["ejecutable"] else "$0"
+        if st_info["ejecutable"]:
+            stake_redondeado = _redondear_stake_cop(st_info["stake_cop"], paso=500, minimo=1000)
+            fila_out["Stake_COP"] = f"${stake_redondeado:,}".replace(",", ".")
+        else:
+            fila_out["Stake_COP"] = "$0"
 
     return tabla_con_stake
 
@@ -819,9 +843,9 @@ with st.sidebar:
         min_value=50000,
         max_value=500000000,
         value=100000,
-        step=50000,
+        step=10000,
     )
-    st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
+    st.caption("AXIOM v2.2 | Fútbol: Prob>=65%, Cuota>=1.50 | NBA: Prob>=66.5%, Cuota 1.45-1.64 (sin Over>=1.65) | Máx 1 pick único/partido.")
 
     st.divider()
     modo_perfil = st.radio(
@@ -833,7 +857,7 @@ with st.sidebar:
     if "AXIOM_Quant" in modo_perfil:
         st.caption("Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=60% | EV>=3.0% (No duplica en Google Sheets).")
     else:
-        st.caption("Bitácora BetPlay: Cuota>=1.45 | Prob>=65% (Fút) / 66.5% (NBA) | EV>0%.")
+        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Stake redondeado a $500.")
 
     st.divider()
     st.header("Base de Datos ESPN")
