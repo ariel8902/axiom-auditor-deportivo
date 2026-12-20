@@ -881,7 +881,7 @@ def extraer_cuotas_imagen_local(
     )
 
     sesion = _crear_sesion_robusta()
-    modelos = ["gemini-flash-latest", "gemini-2.5-pro"]
+    modelos = ["gemini-flash-latest", "gemini-3.1-flash-lite"]
     parsed = None
     modelo_usado = ""
     ultimo_error = ""
