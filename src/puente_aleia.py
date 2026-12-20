@@ -61,6 +61,75 @@ def _guardar_cache(data: dict) -> None:
         pass
 
 
+def _construir_queries_respaldo(
+    competicion: str,
+    equipo_local: str,
+    equipo_visitante: str,
+) -> list[str]:
+    """Genera 3 consultas en orden de prioridad según el idioma de la liga (sin fecha ISO rígida)."""
+    comp_low = (competicion or "").lower()
+    loc = equipo_local.strip()
+    vis = equipo_visitante.strip()
+
+    if any(k in comp_low for k in ("serie a", "italia", "coppa italia")):
+        return [
+            f"{loc} {vis} formazioni ufficiali infortunati squalificati",
+            f"{loc} {vis} convocati probabili formazioni",
+            f"{loc} {vis} lineups injuries",
+        ]
+    if any(k in comp_low for k in ("laliga", "la liga", "españa", "espana", "copa del rey", "colombia", "betplay", "libertadores", "sudamericana", "liga mx", "argentina")):
+        return [
+            f"{loc} {vis} alineaciones confirmadas bajas lesionados",
+            f"{loc} {vis} convocatoria parte medico sanciones",
+            f"{loc} {vis} lineups injuries",
+        ]
+    if any(k in comp_low for k in ("bundesliga", "alemania")):
+        return [
+            f"{loc} {vis} aufstellung verletzte sperren",
+            f"{loc} {vis} lineups injuries",
+            f"{loc} {vis} team news",
+        ]
+    if any(k in comp_low for k in ("ligue 1", "francia")):
+        return [
+            f"{loc} {vis} compositions probables blesses suspendus",
+            f"{loc} {vis} lineups injuries",
+            f"{loc} {vis} team news",
+        ]
+    # Premier, Champions, Europa League, etc.
+    return [
+        f"{loc} {vis} confirmed lineups injuries team news",
+        f"{loc} {vis} injury news starting xi",
+        f"{loc} {vis} alineaciones bajas lesionados",
+    ]
+
+
+def _buscar_web_ddgs_multiquery(
+    competicion: str,
+    equipo_local: str,
+    equipo_visitante: str,
+    max_resultados: int = 6,
+) -> tuple[list[dict], str]:
+    """Ejecuta búsquedas en cascada con ddgs para evitar bloqueos por 'No results found'."""
+    from ddgs import DDGS
+
+    queries = _construir_queries_respaldo(competicion, equipo_local, equipo_visitante)
+    ultimo_error = ""
+
+    with DDGS() as ddgs:
+        for q in queries:
+            try:
+                res = list(ddgs.text(q, max_results=max_resultados))
+                if res:
+                    return res, q
+            except Exception as exc:
+                ultimo_error = str(exc)
+                continue
+
+    if ultimo_error:
+        raise RuntimeError(ultimo_error)
+    return [], queries[-1]
+
+
 def consultar_parte_oficial_aleia(
     deporte: str,
     competicion: str,
@@ -70,10 +139,10 @@ def consultar_parte_oficial_aleia(
     forzar_actualizacion: bool = False,
 ) -> dict:
     """
-    Paso 1 del flujo AXIOM v2.1:
-    Consulta en Aleia (vía rápida directa sin Streamlit 8502) la existencia real
-    del partido, la instancia/sede oficial y las bajas/lesiones o sanciones por equipo.
-    Si es fútbol y ESPN no publica parte oficial, activa respaldo web con ddgs filtrado por Aleia.
+    Paso 2 del nuevo flujo AXIOM v2.2:
+    Consulta en Aleia la existencia real del partido, la instancia/sede oficial
+    y las bajas/lesiones o sanciones por equipo.
+    Si es fútbol y ESPN no publica parte oficial, activa respaldo web multi-idioma con ddgs.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -137,15 +206,17 @@ def consultar_parte_oficial_aleia(
         "ninguno de los dos equipos",
     ]
     es_vacio_espn = any(f in veredicto_low for f in frases_espn_vacio)
+    respaldo_web_exitoso = False
 
-    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web con ddgs filtrado por Aleia
+    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web multi-idioma con ddgs
     if (not es_nba) and es_vacio_espn:
         try:
-            from ddgs import DDGS
-
-            query = f"{equipo_local} vs {equipo_visitante} injuries lineups {fecha_ref}"
-            with DDGS() as ddgs:
-                resultados_web = list(ddgs.text(query, max_results=6))
+            resultados_web, query_usada = _buscar_web_ddgs_multiquery(
+                competicion=competicion,
+                equipo_local=equipo_local,
+                equipo_visitante=equipo_visitante,
+                max_resultados=6,
+            )
 
             if resultados_web:
                 fragmentos = "\n\n".join(
@@ -158,7 +229,7 @@ def consultar_parte_oficial_aleia(
                     "A partir ÚNICAMENTE de los siguientes fragmentos web, extrae:\n"
                     f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
                     f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
-                    "3. Dudas o alineación confirmada si aparece.\n\n"
+                    "3. Alineaciones confirmadas o probables y dudas si aparecen.\n\n"
                     "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
                     "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                     f"Fragmentos:\n{fragmentos}"
@@ -172,14 +243,17 @@ def consultar_parte_oficial_aleia(
                 if veredicto_web:
                     veredicto = (
                         f"{veredicto}\n\n"
-                        f"--- RESPALDO WEB FILTRADO POR ALEIA (ESPN vacío) ---\n"
+                        f"--- RESPALDO WEB FILTRADO POR ALEIA (ESPN vacío | query: {query_usada}) ---\n"
                         f"{veredicto_web}"
                     )
                     veredicto_low = veredicto.lower()
+                    respaldo_web_exitoso = True
+            else:
+                veredicto += "\n\n[Aviso: ddgs no devolvió resultados en ningún idioma. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
         except Exception as _err_ddg:
             veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
 
-    # Detección automática de alertas críticas para frenar cuotas antes de digitarlas
+    # Alerta crítica SOLO si el partido no existe, no está programado hoy o la localía está invertida
     marcadores_alerta = [
         "no se enfrentan entre sí",
         "no disputan un partido",
@@ -187,10 +261,6 @@ def consultar_parte_oficial_aleia(
         "no existe ningún partido",
         "no está programado",
     ]
-    # Solo mantenemos la alerta roja por falta de parte si NO se encontró nada ni en el respaldo web
-    if "respaldo web filtrado por aleia" not in veredicto_low:
-        marcadores_alerta.extend(frases_espn_vacio)
-
     alerta_critica = any(m in veredicto_low for m in marcadores_alerta)
 
     registro_salida = {
@@ -207,6 +277,9 @@ def consultar_parte_oficial_aleia(
         "desde_cache": False,
     }
 
-    cache[clave] = registro_salida
-    _guardar_cache(cache)
+    # No guardar en caché si ESPN estaba vacío y el respaldo web también falló
+    if not (es_vacio_espn and not respaldo_web_exitoso):
+        cache[clave] = registro_salida
+        _guardar_cache(cache)
+
     return registro_salida

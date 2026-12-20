@@ -395,7 +395,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
 
         k_low = k_clean.lower()
 
-        # Excluir explícitamente mercados combinados/parciales de ser confundidos con 1X2
         es_mercado_compuesto = any(
             w in k_low
             for w in (
@@ -409,7 +408,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
             )
         )
 
-        # Limpiar prefijos válidos del 1X2 principal ("Resultado Final - Atalanta")
         k_sin_prefijo = re.sub(
             r"^(?:resultado\s+final|1x2|ganador(?:\s+del\s+partido)?)\s*[-:|]\s*",
             "",
@@ -733,13 +731,11 @@ def _enriquecer_tabla_con_kelly(
     es_b2i = "AXIOM_Quant" in str(modo_perfil)
 
     if es_b2i:
-        # Filtro alineado a líneas principales de Pinnacle / Bet2Invest
         cuota_minima = 1.65
         cuota_maxima = 999.0
         prob_minima = 60.0
         ev_minimo = 3.0
     else:
-        # Filtro conservador para Bitacora_AXIOM / BetPlay (sincronizado con consejo_ia.py)
         cuota_minima = 1.45 if es_nba else 1.50
         cuota_maxima = 1.64 if es_nba else 999.0
         prob_minima = 66.5 if es_nba else 65.0
@@ -778,7 +774,6 @@ def _enriquecer_tabla_con_kelly(
 
         div = abs(prob_mod - prob_imp)
 
-        # Bloqueo NBA Over alto (cuota >= 1.65) solo en modo Bitácora
         es_over_nba_bloqueado = (not es_b2i) and es_nba and _es_mercado_over(mercado_txt) and cuota_val >= 1.65
         cond_ev = (ev_minimo <= ev_val <= 30.0) if es_b2i else (0.0 < ev_val <= 30.0)
 
@@ -886,137 +881,53 @@ if "intel" not in st.session_state:
     st.session_state["intel"] = {}
 if "parte_aleia_map" not in st.session_state:
     st.session_state["parte_aleia_map"] = {}
+if "filtro_cuantitativo_map" not in st.session_state:
+    st.session_state["filtro_cuantitativo_map"] = {}
 if "ultimo_resultado_sim" not in st.session_state:
     st.session_state["ultimo_resultado_sim"] = {}
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
-
-# ==============================================================================
-# PASO 1: RADAR TÁCTICO Y PARTE MÉDICO OFICIAL EN ALEIA
-# ==============================================================================
-st.divider()
-st.subheader("🔍 1. Consultar Parte Oficial en Aleia (Sede, Existencia y Bajas)")
-
-c_p1, c_p2 = st.columns([2, 2])
-with c_p1:
-    fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now()).strftime("%Y-%m-%d")
-with c_p2:
-    forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
-
+fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now()).strftime("%Y-%m-%d")
 clave_parte_fecha = f"{clave_partido}|{fecha_partido_txt}"
 
-if st.button("🔍 1. Consultar Parte Oficial en Aleia", type="primary", use_container_width=True):
-    with st.spinner("Aleia verificando calendario oficial, sede y parte médico por equipo..."):
-        deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
-        res_parte = consultar_parte_oficial_aleia(
-            deporte=deporte_txt,
-            competicion=comp_sel,
-            equipo_local=eq_loc,
-            equipo_visitante=eq_vis,
-            fecha_partido=fecha_partido_txt,
-            forzar_actualizacion=forzar_aleia,
-        )
-        st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
-        st.session_state["intel"][clave_partido] = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
+# ==============================================================================
+# PASO 1: FILTRO CUANTITATIVO RÁPIDO (CUOTAS + MONTE CARLO)
+# ==============================================================================
+st.divider()
+st.subheader("1️⃣ Filtro Cuantitativo Rápido (Cuotas BetPlay + Monte Carlo)")
+st.caption("Primero filtramos los números. Si ningún mercado supera tus reglas, descartamos el partido sin perder tiempo buscando bajas en Aleia.")
 
-parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
-intel = st.session_state["intel"].get(clave_partido)
-
-parte_editado = ""
-if parte:
-    if not parte.get("ok"):
-        st.error(parte.get("mensaje_estado", "Error en el puente con Aleia."))
-    else:
-        if parte.get("alerta_critica"):
-            st.error(
-                f"⛔ ALERTA CRÍTICA ALEIA — NO METAS CUOTAS TODAVÍA:\n\n{parte.get('reporte_tactico', '')[:600]}"
-            )
-        elif parte.get("desde_cache"):
-            st.caption(f"⚡ Reporte desde caché compartida (válido 2h) | {parte.get('timestamp', '')} | Ruta: {parte.get('ruta_usada', '')}")
-        else:
-            st.caption(f"🌐 Reporte verificado en vivo | Ruta: {parte.get('ruta_usada', '')}")
-
-        parte_editado = st.text_area(
-            "Reporte oficial verificado por equipo y sede (edítalo si deseas ajustar algo antes de simular):",
-            value=parte.get("reporte_tactico", ""),
-            height=210,
-            key=f"txt_parte_{clave_parte_fecha}",
-        )
-else:
-    st.info("Ejecuta primero el **Paso 1** para verificar que el partido se juega hoy, confirmar sede y revisar bajas oficiales antes de digitar cuotas.")
-
-if intel:
-    st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
-    tiene_respaldo_web = any(
-        k in (parte_editado or "").upper()
-        for k in ("RESPALDO WEB FILTRADO POR ALEIA", "FUENTES DE RESPALDO WEB VERIFICADAS")
-    )
-    txt_sin_bajas = "Sin bajas en ESPN (ver respaldo web de Aleia arriba)" if tiene_respaldo_web else "Sin bajas reportadas"
-    col_l, col_v = st.columns(2)
-    with col_l:
-        st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or txt_sin_bajas}")
-    with col_v:
-        st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
-        st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or txt_sin_bajas}")
-    if intel["titulares_previa"]:
-        with st.expander("Titulares y Noticias Previas Detectadas", expanded=False):
-            for t in intel["titulares_previa"]:
-                st.write(f"- {t}")
-
-contexto_manual = st.text_input(
-    "Dato Táctico Adicional del Operador (opcional, ej: 'Final de vuelta, local obligado a remontar' o 'Visita con rotación')",
-    value=""
+texto_cuotas_pegadas = st.text_area(
+    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
+    height=130,
+    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85",
 )
+cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
-with st.expander("Ajustes Tácticos Aplicados (Ponderación 70% Forma Reciente + Bajas + Instancia)", expanded=False):
+intel = st.session_state["intel"].get(clave_partido)
+with st.expander("Ajustes Tácticos Opcionales (si deseas mover ataque/defensa antes de simular)", expanded=False):
     a1, a2, a3, a4 = st.columns(4)
     aj_atq_loc = a1.number_input("Ataque Local %", value=float(intel["ajuste_ataque_local"]) if intel else 0.0, step=1.0)
     aj_def_loc = a2.number_input("Defensa Local %", value=float(intel["ajuste_defensa_local"]) if intel else 0.0, step=1.0)
     aj_atq_vis = a3.number_input("Ataque Visita %", value=float(intel["ajuste_ataque_visita"]) if intel else 0.0, step=1.0)
     aj_def_vis = a4.number_input("Defensa Visita %", value=float(intel["ajuste_defensa_visita"]) if intel else 0.0, step=1.0)
 
-# ==============================================================================
-# PASO 2: CUOTAS BETPLAY Y SIMULACIÓN HÍBRIDA AUDITADA
-# ==============================================================================
-st.divider()
-st.subheader("⚡ 2. Cuotas BetPlay y Simulación Híbrida")
-texto_cuotas_pegadas = st.text_area(
-    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
-    height=115,
-    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85"
-)
-
-cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
-
-ejecutar_sim = st.button("⚡ 2. Ejecutar Simulación Híbrida y Auditoría Contextual", type="primary", use_container_width=True)
-
-if ejecutar_sim:
-    if not parte or not parte.get("ok"):
-        st.error("Primero ejecuta el **Paso 1 (Consultar Parte Oficial en Aleia)** para verificar sede y bajas antes de simular.")
-        st.stop()
+if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_container_width=True):
     if not cuotas_manuales:
         st.error("Primero pega al menos una cuota válida con decimales (ej. 1.85) en el cuadro de texto.")
         st.stop()
 
-    if not intel:
-        with st.spinner("Obteniendo contexto estadístico del partido..."):
+    with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
+        if not intel:
             intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
 
-    if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
-        aj_atq_loc = float(intel.get("ajuste_ataque_local", 0.0))
-        aj_def_loc = float(intel.get("ajuste_defensa_local", 0.0))
-        aj_atq_vis = float(intel.get("ajuste_ataque_visita", 0.0))
-        aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
+        if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
+            aj_atq_loc = float(intel.get("ajuste_ataque_local", 0.0))
+            aj_def_loc = float(intel.get("ajuste_defensa_local", 0.0))
+            aj_atq_vis = float(intel.get("ajuste_ataque_visita", 0.0))
+            aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
 
-    contexto_consolidado = (
-        f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
-        f"{parte_editado.strip()}\n\n"
-        f"NOTA TÁCTICA ADICIONAL DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
-    ).strip()
-
-    with st.spinner("Consolidando cuotas, simulando 15.000 escenarios y auditando contexto..."):
         cuotas_leidas = _normalizar_nombres_cuotas(
             dict(cuotas_manuales),
             eq_loc,
@@ -1040,59 +951,198 @@ if ejecutar_sim:
             ajuste_ataque_visita=aj_atq_vis,
             ajuste_defensa_visita=aj_def_vis,
         )
-        movimientos = {}
         tabla_completa = _construir_tabla_calibrada(
             cuotas_leidas=cuotas_leidas,
             probs_base=probs,
             meta=meta,
-            movimientos=movimientos,
+            movimientos={},
             equipo_local=eq_loc,
             equipo_visita=eq_vis,
             competicion=comp_sel,
         )
 
-        tabla_pre_kelly = _enriquecer_tabla_con_kelly(
-            tabla_completa=tabla_completa,
-            banca_cop=banca_cop,
-            dictamen="RESPALDA",
-            confianza="alta",
-            competicion=comp_sel,
-            modo_perfil=modo_perfil,
-        )
-        picks_ganadores = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
-        tabla_para_juez = picks_ganadores if picks_ganadores else tabla_completa
-
-        auditoria, veredicto = consultar_consejo_ia(
-            comp_sel,
-            eq_loc,
-            eq_vis,
-            meta,
-            intel,
-            tabla_para_juez,
-            contexto_consolidado,
-            regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
-        )
-        dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
-
-        st.session_state["ultimo_resultado_sim"][clave_partido] = {
+        st.session_state["filtro_cuantitativo_map"][clave_partido] = {
             "cuotas_leidas": cuotas_leidas,
             "tabla_completa": tabla_completa,
             "meta": meta,
             "intel": intel,
-            "auditoria": auditoria,
-            "veredicto": veredicto,
-            "dictamen_ctx": dictamen_ctx,
-            "confianza_ctx": confianza_ctx,
-            "modo_auditado": modo_perfil,
-            "ya_sincronizado_bitacora": False,
         }
+        # Reiniciar veredicto previo al recalcular cuotas
+        st.session_state["ultimo_resultado_sim"].pop(clave_partido, None)
+
+filtro_res = st.session_state["filtro_cuantitativo_map"].get(clave_partido)
+picks_candidatos_activos = []
+tabla_pre_kelly = []
+
+if filtro_res:
+    tabla_pre_kelly = _enriquecer_tabla_con_kelly(
+        tabla_completa=filtro_res["tabla_completa"],
+        banca_cop=banca_cop,
+        dictamen="RESPALDA",
+        confianza="alta",
+        competicion=comp_sel,
+        modo_perfil=modo_perfil,
+    )
+    picks_candidatos_activos = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
+
+    st.success(
+        f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
+        f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
+        f"Filtro activo: **{modo_perfil}**"
+    )
+    st.dataframe(pd.DataFrame(tabla_pre_kelly), use_container_width=True, hide_index=True)
+
+    if picks_candidatos_activos:
+        cand = picks_candidatos_activos[0]
+        st.success(
+            f"✅ **VALOR MATEMÁTICO DETECTADO:** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
+            f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
+            "Ya puedes avanzar al **Paso 2 (Parte Oficial en Aleia)** para verificar bajas."
+        )
+    else:
+        st.error(
+            f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
+            "Ningún mercado superó los filtros de Prob/Cuota/EV. No es necesario consultar a Aleia."
+        )
+
+# ==============================================================================
+# PASO 2: PARTE OFICIAL EN ALEIA (SOLO SI HAY VALOR MATEMÁTICO)
+# ==============================================================================
+st.divider()
+st.subheader("2️⃣ Parte Oficial en Aleia (Solo para partidos con valor)")
+
+parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
+parte_editado = ""
+contexto_manual = ""
+
+if not filtro_res:
+    st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático antes de consultar a Aleia.")
+elif not picks_candidatos_activos:
+    st.caption("Paso 2 omitido automáticamente porque ningún mercado aprobó el filtro cuantitativo en el modo activo.")
+else:
+    forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
+    if st.button("🔍 2. Consultar Parte Oficial en Aleia", type="primary", use_container_width=True):
+        with st.spinner("Aleia verificando calendario oficial, sede y parte médico por equipo..."):
+            deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
+            res_parte = consultar_parte_oficial_aleia(
+                deporte=deporte_txt,
+                competicion=comp_sel,
+                equipo_local=eq_loc,
+                equipo_visitante=eq_vis,
+                fecha_partido=fecha_partido_txt,
+                forzar_actualizacion=forzar_aleia,
+            )
+            st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
+            parte = res_parte
+
+    if parte:
+        if not parte.get("ok"):
+            st.error(parte.get("mensaje_estado", "Error en el puente con Aleia."))
+        else:
+            if parte.get("alerta_critica"):
+                st.warning(
+                    f"⚠️ AVISO ALEIA (revisa o pega el parte real abajo antes del Paso 3):\n\n{parte.get('reporte_tactico', '')[:400]}"
+                )
+            elif parte.get("desde_cache"):
+                st.caption(f"⚡ Reporte desde caché compartida (válido 2h) | {parte.get('timestamp', '')} | Ruta: {parte.get('ruta_usada', '')}")
+            else:
+                st.caption(f"🌐 Reporte verificado en vivo | Ruta: {parte.get('ruta_usada', '')}")
+
+            parte_editado = st.text_area(
+                "Reporte oficial verificado (puedes pegar aquí bajas/alineaciones confirmadas antes de auditar):",
+                value=parte.get("reporte_tactico", ""),
+                height=210,
+                key=f"txt_parte_{clave_parte_fecha}",
+            )
+    else:
+        parte_editado = st.text_area(
+            "¿Tienes ya el parte oficial de la web? Pégalo aquí directo o pulsa '2. Consultar Parte Oficial en Aleia':",
+            value="",
+            height=140,
+            key=f"txt_parte_manual_{clave_parte_fecha}",
+        )
+
+    if intel:
+        st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
+        tiene_respaldo_web = any(
+            k in (parte_editado or "").upper()
+            for k in ("RESPALDO WEB FILTRADO POR ALEIA", "FUENTES DE RESPALDO WEB VERIFICADAS")
+        )
+        txt_sin_bajas = "Sin bajas en ESPN (ver respaldo web de Aleia arriba)" if tiene_respaldo_web else "Sin bajas reportadas"
+        col_l, col_v = st.columns(2)
+        with col_l:
+            st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
+            st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or txt_sin_bajas}")
+        with col_v:
+            st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
+            st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or txt_sin_bajas}")
+
+    contexto_manual = st.text_input(
+        "Dato Táctico Adicional del Operador (opcional, ej: 'Visita con rotación' o 'Final de vuelta')",
+        value="",
+    )
+
+# ==============================================================================
+# PASO 3: AUDITORÍA CONTEXTUAL FINAL (JUEZ + BITÁCORA + TELEGRAM)
+# ==============================================================================
+ejecutar_auditoria = False
+if filtro_res and picks_candidatos_activos:
+    st.divider()
+    st.subheader("3️⃣ Auditoría Contextual Final (Juez Cuantitativo)")
+    ejecutar_auditoria = st.button(
+        "⚖️ 3. Emitir Veredicto Final (Auditar con Parte Oficial)",
+        type="primary",
+        use_container_width=True,
+    )
+
+    if ejecutar_auditoria:
+        if not (parte_editado or "").strip() and not (contexto_manual or "").strip():
+            st.error("Primero consulta a Aleia o pega el parte oficial/bajas en el cuadro del **Paso 2** antes de auditar.")
+            st.stop()
+
+        contexto_consolidado = (
+            f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
+            f"{parte_editado.strip()}\n\n"
+            f"NOTA TÁCTICA ADICIONAL DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
+        ).strip()
+
+        with st.spinner("Auditando candidatos aprobados con contexto real y emitiendo veredicto..."):
+            auditoria, veredicto = consultar_consejo_ia(
+                comp_sel,
+                eq_loc,
+                eq_vis,
+                filtro_res["meta"],
+                filtro_res["intel"],
+                picks_candidatos_activos,
+                contexto_consolidado,
+                regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
+            )
+            dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
+
+            st.session_state["ultimo_resultado_sim"][clave_partido] = {
+                "cuotas_leidas": filtro_res["cuotas_leidas"],
+                "tabla_completa": filtro_res["tabla_completa"],
+                "meta": filtro_res["meta"],
+                "intel": filtro_res["intel"],
+                "auditoria": auditoria,
+                "veredicto": veredicto,
+                "dictamen_ctx": dictamen_ctx,
+                "confianza_ctx": confianza_ctx,
+                "modo_auditado": modo_perfil,
+                "ya_sincronizado_bitacora": False,
+            }
 
 res_sim = st.session_state["ultimo_resultado_sim"].get(clave_partido)
 if res_sim:
-    cuotas_leidas = res_sim["cuotas_leidas"]
-    tabla_completa = res_sim["tabla_completa"]
+    tabla_final = _enriquecer_tabla_con_kelly(
+        tabla_completa=res_sim["tabla_completa"],
+        banca_cop=banca_cop,
+        dictamen=res_sim["dictamen_ctx"],
+        confianza=res_sim["confianza_ctx"],
+        competicion=comp_sel,
+        modo_perfil=modo_perfil,
+    )
     meta = res_sim["meta"]
-    intel_sim = res_sim["intel"]
     auditoria = res_sim["auditoria"]
     veredicto = res_sim["veredicto"]
     dictamen_ctx = res_sim["dictamen_ctx"]
@@ -1100,28 +1150,16 @@ if res_sim:
     modo_auditado = res_sim.get("modo_auditado", modo_perfil)
     es_vista_previa = (modo_perfil != modo_auditado)
 
-    tabla_final = _enriquecer_tabla_con_kelly(
-        tabla_completa=tabla_completa,
-        banca_cop=banca_cop,
-        dictamen=dictamen_ctx,
-        confianza=confianza_ctx,
-        competicion=comp_sel,
-        modo_perfil=modo_perfil,
-    )
-
-    st.success(f"Cuotas leídas: {len(cuotas_leidas)} | Mercados modelados en tabla: {len(tabla_final)} | Filtro activo: **{modo_perfil}**")
     if es_vista_previa:
         st.warning(
             f"⚠️ Vista previa en **{modo_perfil}**: el Juez auditó originalmente **{modo_auditado}**. "
-            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 2 en el modo que vas a registrar."
+            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 3 en el modo que vas a registrar."
         )
 
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
         st.warning("Aviso AXIOM v2.2 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
-
-    st.dataframe(pd.DataFrame(tabla_final), use_container_width=True, hide_index=True)
 
     c_aud, c_ver = st.columns(2)
     with c_aud:
@@ -1153,7 +1191,7 @@ if res_sim:
                 st.error(f"Google Sheets [{puerta_txt}] falló: {estado_gs}")
             res_sim["ya_sincronizado_bitacora"] = True
         elif es_vista_previa:
-            st.caption("Sincronización a Google Sheets bloqueada: cambia al modo auditado o re-ejecuta Paso 2.")
+            st.caption("Sincronización a Google Sheets bloqueada: cambia al modo auditado o re-ejecuta Paso 3.")
         elif not es_modo_bitacora:
             st.caption("Modo AXIOM_Quant | Bet2Invest activo: no se duplica registro en Google Sheets.")
 
@@ -1204,7 +1242,7 @@ if res_sim:
     st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
     st.code(msg_tg, language="text")
 
-    if ejecutar_sim:
+    if ejecutar_auditoria:
         ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
         if ok_tg:
             st.caption(f"Telegram: {resp_tg}")
