@@ -818,7 +818,7 @@ with st.sidebar:
         "Banca Base (COP)",
         min_value=50000,
         max_value=500000000,
-        value=1000000,
+        value=100000,
         step=50000,
     )
     st.caption("AXIOM v2.2 | Fútbol: Prob>=65% | NBA: Prob>=66.5% | Cuota>=1.45, 0<EV<=30%, Div<=30 | Máx 1 pick único sincronizado/partido.")
