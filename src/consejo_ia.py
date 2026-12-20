@@ -21,8 +21,11 @@ _CACHE_MODELO_GROQ = {"modelo": None, "ts": 0.0}
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
     "En todos los deportes (Fútbol y NBA) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
-    "ÚNICAMENTE si supera Probabilidad >= 66.5% en NBA (o >= 65.0% en Fútbol), Cuota >= 1.45, 0% < EV <= 30% y Divergencia <= 30 pts; "
-    "si ninguna cumple, dicta NO OPERAR. "
+    "ÚNICAMENTE si supera Probabilidad >= 66.5% en NBA (o >= 65.0% en Fútbol), "
+    "Cuota >= 1.50 en Fútbol (sin techo) o Cuota entre 1.45 y 1.64 en NBA, "
+    "0% < EV <= 30% y Divergencia <= 30 pts; "
+    "PROHIBIDO aprobar 'Más de / Over' (ni total partido ni total equipo) en NBA si la cuota es >= 1.65. "
+    "Si ninguna cumple, dicta NO OPERAR. "
     "No inventes bajas, lesiones ni noticias no verificadas."
 )
 
@@ -30,6 +33,11 @@ REGLA_AUDITORIA_DISCIPLINA = (
 def _es_deporte_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
     return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
+
+
+def _es_mercado_over(nombre_mercado: str) -> bool:
+    m = (nombre_mercado or "").lower().replace("á", "a")
+    return any(k in m for k in ("mas de", "over"))
 
 
 def _crear_sesion_robusta() -> requests.Session:
@@ -502,6 +510,8 @@ def consultar_consejo_ia(
 
     es_nba = _es_deporte_nba(competicion)
     prob_minima = 66.5 if es_nba else 65.0
+    cuota_min = 1.45 if es_nba else 1.50
+    cuota_max = 1.64 if es_nba else 999.0
     max_picks_deporte = 1
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
@@ -529,8 +539,10 @@ def consultar_consejo_ia(
 
         if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
             linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
+            es_over_nba_alto = es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
+            cuota_ok = (cuota_min <= c_bp <= cuota_max) and not es_over_nba_alto
 
-            if c_bp >= 1.45 and prob_m >= prob_minima and ev_m > 0:
+            if cuota_ok and prob_m >= prob_minima and ev_m > 0:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
                 candidatos_brutos.append({
                     **m,
@@ -545,8 +557,12 @@ def consultar_consejo_ia(
                 razones = []
                 if prob_m < prob_minima:
                     razones.append(f"Probabilidad {prob_m}% < {prob_minima}%")
-                if c_bp < 1.45:
-                    razones.append(f"Cuota {c_bp} < 1.45")
+                if c_bp < cuota_min:
+                    razones.append(f"Cuota {c_bp} < {cuota_min:.2f}")
+                if c_bp > cuota_max:
+                    razones.append(f"Cuota {c_bp} > {cuota_max:.2f} (techo NBA Bitácora)")
+                if es_over_nba_alto:
+                    razones.append("Bloqueo NBA Over alto (cuota >= 1.65)")
                 if ev_m <= 0:
                     razones.append(f"EV {ev_m}% <= 0%")
                 mercados_descartados.append(f"{linea_m} [DESCARTADO: {', '.join(razones)}]")
@@ -579,10 +595,11 @@ def consultar_consejo_ia(
         mercados_unicos.append(f"{linea_ap} | Familia={ap.get('mercado', '')} | Clasificación={tag_val}")
 
     meta_limpia = dict(meta or {})
+    rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if es_nba else f"Cuota >= {cuota_min:.2f}"
     resumen_validos = (
         "\n".join(mercados_unicos)
         if mercados_unicos
-        else f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, Cuota >= 1.45, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia)"
+        else f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia)"
     )
 
     toks_loc = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
@@ -680,7 +697,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         motivo_bloqueo = (
             "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
             if desacuerdo_ia else
-            f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, Cuota >= 1.45, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia."
+            f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, {rango_txt}, 0% < EV <= 30%, Divergencia <= 30 pts e independencia de familia."
         )
         veredicto_txt = (
             "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n"
@@ -709,7 +726,6 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
     veredicto_txt = "No se encontró llave de IA en .env."
     ok_gem = False
     if gemini_key:
-        pass
         ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_con_consenso)
 
     if not ok_gem and groq_key:
@@ -799,7 +815,6 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
                 return file_uri
             if st_val == "FAILED":
                 return ""
-        pass
     return ""
 
 
@@ -934,4 +949,4 @@ def extraer_cuotas_imagen_local(
         for k in cuotas_limpias
     }
     resumen = f"Extraccion multimodal directa con {modelo_usado}: {len(cuotas_limpias)} mercados detectados."
-    return cuotas_limpias, movimientos, resumen
+    return cuotas_limpias, movimientos, resumenmovimientos, resumen
