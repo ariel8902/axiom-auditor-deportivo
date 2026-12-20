@@ -74,7 +74,6 @@ def _simular_nba(
     def _norm_pts_nba(val, default=114.0):
         v = float(val or default)
         if v > 160.0:
-            # Si viene acumulado de temporada (ej. 1866 pts en ~17 juegos), normalizar a promedio/partido
             pj_est = max(1.0, round(v / 114.0))
             return v / pj_est
         return v
@@ -84,17 +83,14 @@ def _simular_nba(
     pf_vis = _norm_pts_nba(datos_visita.get("indice_ataque_visita") or datos_visita.get("gf_hibrido") or datos_visita.get("gf_prom"), 112.5)
     pc_vis = _norm_pts_nba(datos_visita.get("indice_defensa_visita") or datos_visita.get("gc_hibrido") or datos_visita.get("gc_prom"), 114.0)
 
-    # Ajuste por bajas reportadas en ESPN NBA
     bajas_loc = inteligencia.get("local", {}).get("bajas", [])
     bajas_vis = inteligencia.get("visita", {}).get("bajas", [])
     penalizacion_loc = min(0.08, 0.015 * sum(1 for b in bajas_loc if "out" in b.lower()))
     penalizacion_vis = min(0.08, 0.015 * sum(1 for b in bajas_vis if "out" in b.lower()))
 
-    # Proyección de puntos esperados con ventaja local NBA (+2.4 pts)
     pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - penalizacion_loc)
     pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - penalizacion_vis)
 
-    # CALIBRACIÓN MÓDULO 1 (Perfil NBA: máx 6.5% desviación en total, máx 7.5 pts en margen)
     linea_total_ref, handicap_loc_ref = _extraer_lineas_referencia_nba(cuotas_betplay)
     total_calibrado = calibrar_proyeccion(
         proyeccion_cruda=pts_esp_loc_crudo + pts_esp_vis_crudo,
@@ -112,7 +108,6 @@ def _simular_nba(
     pts_esp_loc = (total_calibrado + margen_calibrado) / 2.0
     pts_esp_vis = (total_calibrado - margen_calibrado) / 2.0
 
-    # Simulación Normal correlacionada por ritmo (correlación 0.20 entre anotación de ambos equipos)
     sigma_equipo = 11.2
     cov = [[sigma_equipo**2, 0.20 * sigma_equipo**2], [0.20 * sigma_equipo**2, sigma_equipo**2]]
     muestras = rng.multivariate_normal([pts_esp_loc, pts_esp_vis], cov, size=n_simulaciones)
@@ -122,7 +117,6 @@ def _simular_nba(
     diff = pts_l - pts_v
     totales = pts_l + pts_v
 
-    # En NBA no hay empates; en prórroga el local conserva ~52% de resolución
     prob_loc = float(np.mean(diff > 0.5) + 0.52 * np.mean(np.abs(diff) <= 0.5))
     prob_vis = 1.0 - prob_loc
 
@@ -262,7 +256,6 @@ def _simular_futbol(
     lambda_l_crudo = max(0.25, (gf_l + gc_v) / 2.0 * 1.08 * ajuste_ataque_local * factor_ritmo)
     lambda_v_crudo = max(0.20, (gf_v + gc_l) / 2.0 * 0.94 * ajuste_ataque_visita * factor_ritmo)
 
-    # CALIBRACIÓN MÓDULO 1 (Perfil Fútbol: absoluto en goles, piso 0.15)
     lambda_l = calibrar_proyeccion(
         proyeccion_cruda=lambda_l_crudo,
         linea_mercado=None,
@@ -283,8 +276,15 @@ def _simular_futbol(
     goles_l = rng.poisson(ritmo_l)
     goles_v = rng.poisson(ritmo_v)
     totales = goles_l + goles_v
+    diff = goles_l - goles_v
+
+    # Probabilidades sin empate (DNB) excluyendo empates
+    sin_empate_total = float(np.sum(goles_l != goles_v))
+    prob_dnb_loc = float(np.sum(goles_l > goles_v)) / sin_empate_total if sin_empate_total > 0 else 0.5
+    prob_dnb_vis = float(np.sum(goles_v > goles_l)) / sin_empate_total if sin_empate_total > 0 else 0.5
 
     definiciones = [
+        # --- Mercados base existentes (intactos) ---
         ("Local (1)", np.mean(goles_l > goles_v)),
         ("Empate (X)", np.mean(goles_l == goles_v)),
         ("Visita (2)", np.mean(goles_v > goles_l)),
@@ -299,12 +299,36 @@ def _simular_futbol(
         ("Under 3.5 Goles", np.mean(totales < 3.5)),
         ("Ambos Marcan (SI)", np.mean((goles_l > 0) & (goles_v > 0))),
         ("Ambos Marcan (NO)", np.mean((goles_l == 0) | (goles_v == 0))),
+        # --- Nuevos mercados agregados (Fútbol) ---
+        ("Over 4.5 Goles", np.mean(totales > 4.5)),
+        ("Under 4.5 Goles", np.mean(totales < 4.5)),
+        ("DNB Local (Sin Empate)", prob_dnb_loc),
+        ("DNB Visita (Sin Empate)", prob_dnb_vis),
+        ("Local Hándicap +1.5", np.mean((diff + 1.5) > 0)),
+        ("Local Hándicap -1.5", np.mean((diff - 1.5) > 0)),
+        ("Visita Hándicap +1.5", np.mean((-diff + 1.5) > 0)),
+        ("Visita Hándicap -1.5", np.mean((-diff - 1.5) > 0)),
+        ("Local Over 0.5 Goles", np.mean(goles_l > 0.5)),
+        ("Local Under 0.5 Goles", np.mean(goles_l < 0.5)),
+        ("Local Over 1.5 Goles", np.mean(goles_l > 1.5)),
+        ("Local Under 1.5 Goles", np.mean(goles_l < 1.5)),
+        ("Local Over 2.5 Goles", np.mean(goles_l > 2.5)),
+        ("Local Under 2.5 Goles", np.mean(goles_l < 2.5)),
+        ("Visita Over 0.5 Goles", np.mean(goles_v > 0.5)),
+        ("Visita Under 0.5 Goles", np.mean(goles_v < 0.5)),
+        ("Visita Over 1.5 Goles", np.mean(goles_v > 1.5)),
+        ("Visita Under 1.5 Goles", np.mean(goles_v < 1.5)),
+        ("Visita Over 2.5 Goles", np.mean(goles_v > 2.5)),
+        ("Visita Under 2.5 Goles", np.mean(goles_v < 2.5)),
     ]
+
+    loc_nombre = (datos_local.get("nombre") or datos_local.get("equipo") or inteligencia.get("local", {}).get("nombre") or "").lower().strip()
+    vis_nombre = (datos_visita.get("nombre") or datos_visita.get("equipo") or inteligencia.get("visita", {}).get("nombre") or "").lower().strip()
 
     tabla = []
     for nombre, p in definiciones:
         prob_cruda_pct = min(97.0, max(3.0, float(p) * 100.0))
-        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, loc_nombre, vis_nombre)
         if cuota_bp is not None:
             prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
                 prob_modelo_cruda=prob_cruda_pct,
@@ -372,8 +396,6 @@ def ejecutar_simulacion_montecarlo(*args, **kwargs):
         inteligencia = kwargs.get("inteligencia") or kwargs.get("contexto") or {}
         cuotas_betplay = kwargs.get("cuotas_betplay") or kwargs.get("cuotas") or {}
         movimientos = kwargs.get("movimientos") or {}
-        aj_l = float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))
-        aj_v = float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))
         raw_l = float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))
         raw_v = float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))
         aj_l = (1.0 + raw_l / 100.0) if abs(raw_l) > 2.5 or raw_l == 0 else raw_l
@@ -384,7 +406,6 @@ def ejecutar_simulacion_montecarlo(*args, **kwargs):
             cuotas_betplay, movimientos, aj_l, aj_v, n_sim
         )
 
-    # Llamadas posicionales
     if len(args) >= 2 and isinstance(args[0], str):
         return simular_partido_hibrido(*args)
     if len(args) >= 4 and isinstance(args[0], dict):
@@ -395,7 +416,12 @@ def ejecutar_simulacion_montecarlo(*args, **kwargs):
     return simular_partido_hibrido("", {}, {}, {}, {}, {})
 
 
-def _buscar_cuota_flexible(nombre_mercado: str, cuotas_betplay: dict):
+def _buscar_cuota_flexible(
+    nombre_mercado: str,
+    cuotas_betplay: dict,
+    eq_local: str = "",
+    eq_visita: str = "",
+):
     import unicodedata
     if not cuotas_betplay or not nombre_mercado:
         return None
@@ -415,7 +441,16 @@ def _buscar_cuota_flexible(nombre_mercado: str, cuotas_betplay: dict):
     if nm in norm_map:
         return norm_map[nm]
 
-    # Alias comunes de Local / Visita / Empate / Totales
+    loc_tokens = [t for t in re.split(r"\W+", _norm(eq_local)) if len(t) >= 4]
+    vis_tokens = [t for t in re.split(r"\W+", _norm(eq_visita)) if len(t) >= 4]
+
+    def _menciona_local(nk: str) -> bool:
+        return "local" in nk or any(t in nk for t in loc_tokens)
+
+    def _menciona_visita(nk: str) -> bool:
+        return "visita" in nk or any(t in nk for t in vis_tokens)
+
+    # Alias comunes de Local / Visita / Empate
     if "ganador local" in nm or "local (1)" in nm or nm == "local" or nm == "1":
         for nk, v in norm_map.items():
             if any(nk == k for k in ("ganador local", "local (1)", "local", "1", "1x2 1", "gana local")):
@@ -424,23 +459,52 @@ def _buscar_cuota_flexible(nombre_mercado: str, cuotas_betplay: dict):
         for nk, v in norm_map.items():
             if any(nk == k for k in ("ganador visita", "visita (2)", "visita", "2", "1x2 2", "gana visita")):
                 return v
-    if "empate" in nm or "(x)" in nm or nm == "x":
+    if "empate" in nm and "sin empate" not in nm or "(x)" in nm or nm == "x":
         for nk, v in norm_map.items():
-            if "empate" in nk or "(x)" in nk or nk == "x":
+            if ("empate" in nk and "sin empate" not in nk) or "(x)" in nk or nk == "x":
+                return v
+
+    # Apuesta sin empate (DNB)
+    if "dnb local" in nm:
+        for nk, v in norm_map.items():
+            if ("sin empate" in nk or "dnb" in nk) and _menciona_local(nk) and not _menciona_visita(nk):
+                return v
+    if "dnb visita" in nm:
+        for nk, v in norm_map.items():
+            if ("sin empate" in nk or "dnb" in nk) and _menciona_visita(nk) and not _menciona_local(nk):
                 return v
 
     # Coincidencia por línea numérica + dirección (mas/menos o handicap +/-)
     nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nm)
     if nums:
         num = nums[-1].replace(",", ".")
+        es_equipo_local = nm.startswith("local ")
+        es_equipo_visita = nm.startswith("visita ")
+        es_handicap = "handicap" in nm
+
         for nk, v in norm_map.items():
             k_nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nk)
-            if k_nums and k_nums[-1].replace(",", ".") == num:
-                if ("mas de" in nm and "mas de" in nk) or ("menos de" in nm and "menos de" in nk):
+            if not k_nums or k_nums[-1].replace(",", ".") != num:
+                continue
+
+            if es_handicap:
+                if es_equipo_local and _menciona_local(nk) and not _menciona_visita(nk):
                     return v
-                if ("handicap" in nm or "x" in nm or "(" in nm) and ("handicap" in nk or "x" in nk or "(" in nk):
-                    if ("local" in nm and "local" in nk) or ("visita" in nm and "visita" in nk) or ("local" not in nm and "visita" not in nm):
+                if es_equipo_visita and _menciona_visita(nk) and not _menciona_local(nk):
+                    return v
+                continue
+
+            if ("mas de" in nm and "mas de" in nk) or ("menos de" in nm and "menos de" in nk):
+                if es_equipo_local:
+                    if _menciona_local(nk) and not _menciona_visita(nk):
                         return v
+                elif es_equipo_visita:
+                    if _menciona_visita(nk) and not _menciona_local(nk):
+                        return v
+                else:
+                    if not _menciona_local(nk) and not _menciona_visita(nk):
+                        return v
+
     return None
 
 
