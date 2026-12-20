@@ -1155,7 +1155,7 @@ if res_sim:
             st.caption("Modo AXIOM_Quant | Bet2Invest activo: no se duplica registro en Google Sheets.")
 
     stakes_activos = [
-        f"📍- {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
+        f"📍 - {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
         f"Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
         for r in tabla_final
         if r.get("Stake_%", 0) > 0
@@ -1163,10 +1163,11 @@ if res_sim:
     hay_aprobadas = len(stakes_activos) > 0
     icono_estado = "✅" if hay_aprobadas else "⛔"
     estado_titulo = f"APROBADO [{modo_perfil}]" if hay_aprobadas else f"NO OPERAR [{modo_perfil}]"
+    titulo_seccion = "APUESTA SUGERIDA" if hay_aprobadas else "PRONOSTICO"
     bloque_stakes = (
         "\n".join(stakes_activos)
         if hay_aprobadas
-        else "- Sin ejecucion (ningun mercado supero filtros de riesgo)."
+        else "📍 - Sin ejecucion (ningun mercado supero filtros de riesgo)."
     )
 
     veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
@@ -1177,36 +1178,25 @@ if res_sim:
     riesgo_linea = (
         m_riesgo.group(1).strip()
         if m_riesgo
-        else "Sin riesgos criticos adicionales reportados."
+        else "Sin riesgos criticos adicionales."
     )
-
-    hora_partido = (
-        intel_sim.get("hora")
-        or intel_sim.get("hora_partido")
-        or intel_sim.get("fecha_hora")
-        or ""
-    )
-    linea_comp_hora = f"Competicion: {comp_sel}" + (f" | Hora: {hora_partido}" if hora_partido else "")
 
     proy_val = meta.get("goles_esperados_totales", meta.get("total_proyectado"))
     unidad_proy = " pts" if _es_nba(comp_sel) else " goles"
     proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
 
     encabezado_limpio = sanitizar_texto_plano(
-        f"AUDITORIA DEPORTIVA (AXIOM v2.2)\n"
         f"Partido: {eq_loc} vs {eq_vis}\n"
-        f"{linea_comp_hora}\n"
-        f"Fase: {intel_sim.get('tipo_partido', 'Regular')} | Dictamen: {dictamen_ctx}\n"
+        f"Liga: {comp_sel} | Dictamen: {dictamen_ctx}\n"
         f"Proyeccion: {proy_txt}\n\n"
-        f"APUESTA APROBADA (Banca ${int(banca_cop):,} COP):".replace(",", ".")
+        f"{titulo_seccion} (Banca ${int(banca_cop):,} COP):".replace(",", ".")
     )
     pie_limpio = sanitizar_texto_plano(
-        f"RESUMEN EJECUTIVO:\n"
         f"- Confianza: {confianza_linea}\n"
-        f"- Riesgo principal: {riesgo_linea}"
+        f"- Riesgo: {riesgo_linea}"
     )
 
-    msg_tg = f"{icono_estado} {estado_titulo} | {encabezado_limpio}\n{bloque_stakes}\n\n{pie_limpio}"
+    msg_tg = f"{icono_estado} {estado_titulo}\n{encabezado_limpio}\n{bloque_stakes}\n\n{pie_limpio}"
 
     st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
     st.code(msg_tg, language="text")
