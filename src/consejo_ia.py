@@ -25,7 +25,8 @@ REGLA_AUDITORIA_DISCIPLINA = (
     "Cuota >= 1.50 en Fútbol (sin techo) o Cuota entre 1.45 y 1.64 en NBA, "
     "0% < EV <= 18% y Divergencia <= 25 pts; "
     "PROHIBIDO aprobar 'Más de / Over' (ni total partido ni total equipo) en NBA si la cuota es >= 1.65. "
-    "En modo AXIOM_Quant | Bet2Invest se permite MÁXIMO 1 PICK INDEPENDIENTE por partido "
+    "En modo AXIOM_Quant | Bet2Invest se permite MÁXIMO 2 PICKS INDEPENDIENTES por partido en NBA "
+    "(1 por familia de mercado: ej. Resultado/Hándicap + Total de puntos) y MÁXIMO 1 PICK en Fútbol, "
     "con Probabilidad >= 62.5%, Cuota >= 1.65, 3.0% <= EV <= 16.0% y Divergencia <= 20 pts. "
     "Si ninguna cumple, dicta NO OPERAR. "
     "No inventes bajas, lesiones ni noticias no verificadas."
@@ -522,12 +523,13 @@ def consultar_consejo_ia(
         ev_minimo = 3.0
         ev_maximo = 0.16
         div_maxima = 0.20
-        max_picks_deporte = 1
+        max_picks_deporte = 2 if es_nba else 1
         permitir_misma_familia = False
         regla_activa = (
             f"MODO ACTIVO: {modo_perfil}. "
             "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
-            "Aprueba MÁXIMO 1 PICK por partido "
+            f"Aprueba MÁXIMO {max_picks_deporte} PICK(S) INDEPENDIENTE(S) por partido "
+            "(1 por familia de mercado: ej. Resultado/Hándicap + Total de puntos) "
             "si cumple Probabilidad >= 62.5%, Cuota >= 1.65, 3.0% <= EV <= 16.0% y Divergencia <= 20 pts. "
             "Si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."
         )
