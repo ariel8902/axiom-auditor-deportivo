@@ -93,7 +93,7 @@ def _tiene_baja_defensiva(texto_estructurado: str) -> bool:
     keywords_baja = (
         "baja", "bajas", "lesionado", "lesionada", "lesion", "lesión",
         "descartado", "descartada", "fuera por", "ausencia", "ausente",
-        "no disponible", "out (", "injured", "sancionado", "suspendido",
+        "no disponible", "out (", "out |", "injured", "sancionado", "suspendido",
         "duda", "molestias",
     )
     keywords_defensa = (
@@ -103,6 +103,21 @@ def _tiene_baja_defensiva(texto_estructurado: str) -> bool:
         "cb", "lb", "rb", "gk",
     )
     return any(k in t for k in keywords_baja) and any(k in t for k in keywords_defensa)
+
+
+def _tiene_baja_en_fuente(texto_eq: str) -> bool:
+    """Detecta si un equipo tiene bajas confirmadas en sus fuentes estructuradas."""
+    t = _limpiar_negaciones_bajas(texto_eq)
+    if not t.strip():
+        return False
+    return any(
+        k in t
+        for k in (
+            "baja", "bajas", "lesionado", "lesionada", "lesion", "lesión",
+            "descartado", "descartada", "fuera por", "ausencia", "ausente",
+            "no disponible", "out (", "out |", "injured", "sancionado", "suspendido",
+        )
+    )
 
 
 def _evaluar_riesgo_cruzado_under(
@@ -169,6 +184,52 @@ def _evaluar_riesgo_cruzado_under(
                 )
 
     return False, ""
+
+
+def _evaluar_direccion_bajas_equipo(
+    aprobados: List[Dict[str, Any]],
+    eq_loc: str,
+    eq_vis: str,
+    b_loc: List[str],
+    b_vis: List[str],
+    ctx_usuario: str,
+) -> Tuple[str, str]:
+    """
+    Devuelve ('OK' | 'RIESGO', motivo) sin leer auditoria_txt:
+    - Over de equipo + baja propia           -> RIESGO (en contra)
+    - Over de equipo + baja rival            -> OK (a favor / no bloquear)
+    - Total partido (Over/Under) + cualquier baja -> RIESGO (efecto neto incierto)
+    """
+    fuente_loc = " | ".join(str(x) for x in (b_loc or [])) + " | " + _extraer_lineas_equipo(ctx_usuario, eq_loc)
+    fuente_vis = " | ".join(str(x) for x in (b_vis or [])) + " | " + _extraer_lineas_equipo(ctx_usuario, eq_vis)
+    baja_loc = _tiene_baja_en_fuente(fuente_loc)
+    baja_vis = _tiene_baja_en_fuente(fuente_vis)
+
+    el_low = (eq_loc or "").strip().lower()
+    ev_low = (eq_vis or "").strip().lower()
+
+    for p in aprobados or []:
+        nom_m = str(p.get("Mercado", "")).strip()
+        nom_low = nom_m.lower()
+        eq_pick = str(p.get("Equipo", "")).strip().lower()
+
+        es_over = _es_mercado_over(nom_m)
+        es_under = _es_mercado_under(nom_m)
+        es_loc = "local" in nom_low or (el_low and el_low in nom_low) or (eq_pick and eq_pick == el_low)
+        es_vis = "visita" in nom_low or (ev_low and ev_low in nom_low) or (eq_pick and eq_pick == ev_low)
+
+        if es_over and es_loc:
+            if baja_loc:
+                return "RIESGO", f"'{nom_m}' es Over de {eq_loc} y {eq_loc} reporta bajas propias."
+        elif es_over and es_vis:
+            if baja_vis:
+                return "RIESGO", f"'{nom_m}' es Over de {eq_vis} y {eq_vis} reporta bajas propias."
+        elif (es_over or es_under) and not es_loc and not es_vis:
+            if baja_loc or baja_vis:
+                quienes = ", ".join(x for x, flag in ((eq_loc, baja_loc), (eq_vis, baja_vis)) if flag)
+                return "RIESGO", f"'{nom_m}' es total de partido y hay bajas reportadas en {quienes} (efecto neto incierto)."
+
+    return "OK", ""
 
 
 def _crear_sesion_robusta() -> requests.Session:
@@ -855,22 +916,19 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         lineas_dictamen.append("DICTAMEN_CONTEXTO: DESACUERDO")
         auditoria_txt += f"\n[CANDADO PYTHON - FUSIÓN REAL]: Escalado a DESACUERDO -> {motivo_cruzado}"
 
-    txt_aud_low = _limpiar_negaciones_bajas(auditoria_txt)
-    hay_baja_real = any(k in txt_aud_low for k in ("ausencia", "baja confirmada", "bajas confirmadas", "fuera por", "descartado", "lesionado", "falta de su", "sin su ", "bajas sensibles"))
-    es_figura_clave = any(k in txt_aud_low for k in ("estrella", "franquicia", "goleador", "figura", "mvp", "referente", "clave"))
-    # Un Under de equipo ya NO se considera 'neutral'
-    hay_mercados_neutrales = any(
-        any(t in m.lower() for t in ("ambos", "12 (", "empate"))
-        for m in mercados_unicos
-    )
-    if hay_baja_real and es_figura_clave and not desacuerdo_ia:
-        if hay_mercados_neutrales or len(mercados_unicos) > 1:
-            if not any("RESPALDA CON RIESGO" in d for d in lineas_dictamen):
-                lineas_dictamen.append("DICTAMEN_CONTEXTO: RESPALDA CON RIESGO")
-                auditoria_txt += "\n[CANDADO PYTHON]: Alerta de baja clave -> Operación permitida con STAKE BAJO priorizando mercados totales/no afectados."
-        else:
-            desacuerdo_ia = True
-            auditoria_txt += "\n[CANDADO PYTHON]: Escalado a DESACUERDO porque el único mercado aprobado depende directamente del equipo con baja clave."
+    # --- SEGUNDO CANDADO: BAJAS POR EQUIPO Y DIRECCIÓN OVER/UNDER (SIN auditoria_txt) ---
+    if not desacuerdo_ia:
+        estado_dir, motivo_dir = _evaluar_direccion_bajas_equipo(
+            aprobados=res_frenos["aprobados"],
+            eq_loc=equipo_local,
+            eq_vis=equipo_visita,
+            b_loc=bajas_loc,
+            b_vis=bajas_vis,
+            ctx_usuario=contexto_usuario,
+        )
+        if estado_dir == "RIESGO" and not any("RESPALDA CON RIESGO" in d for d in lineas_dictamen):
+            lineas_dictamen.append("DICTAMEN_CONTEXTO: RESPALDA CON RIESGO")
+            auditoria_txt += f"\n[CANDADO PYTHON - DIRECCIÓN]: Escalado a RESPALDA CON RIESGO -> {motivo_dir}"
 
     con_riesgo_ia = bool(lineas_dictamen and "RESPALDA CON RIESGO" in lineas_dictamen[-1])
 
