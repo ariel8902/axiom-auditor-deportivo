@@ -37,6 +37,20 @@ ZONA_COLOMBIA = timezone(timedelta(hours=-5))
 TTL_CACHE_MINUTOS = 120  # 2 horas de vigencia por partido
 
 
+def _obtener_tavily_api_key() -> str:
+    """Busca TAVILY_API_KEY en variables de entorno o en st.secrets (Streamlit Cloud)."""
+    key = (os.getenv("TAVILY_API_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and "TAVILY_API_KEY" in st.secrets:
+            return str(st.secrets["TAVILY_API_KEY"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _clave_partido(deporte: str, local: str, visitante: str, fecha_str: str) -> str:
     raw = f"{deporte.strip().lower()}|{local.strip().lower()}|{visitante.strip().lower()}|{fecha_str.strip()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -59,6 +73,56 @@ def _guardar_cache(data: dict) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def _buscar_web_tavily(
+    competicion: str,
+    equipo_local: str,
+    equipo_visitante: str,
+    fecha_ref: str,
+    max_resultados: int = 6,
+) -> tuple[list[dict], str]:
+    """Consulta la web en vivo usando Tavily API (diseñada para agentes IA, sin bloqueos)."""
+    api_key = _obtener_tavily_api_key()
+    if not api_key:
+        raise RuntimeError("TAVILY_API_KEY no encontrada en entorno ni en st.secrets.")
+
+    import requests
+
+    query = f"{equipo_local} vs {equipo_visitante} confirmed lineups injuries team news {competicion}".strip()
+    url = "https://api.tavily.com/search"
+    payload = {
+        "api_key": api_key,
+        "query": query,
+        "search_depth": "advanced",
+        "max_results": max_resultados,
+        "include_answer": True,
+        "include_raw_content": False,
+        "days": 3,
+    }
+
+    resp = requests.post(url, json=payload, timeout=25)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Tavily HTTP {resp.status_code}: {resp.text[:250]}")
+
+    data = resp.json()
+    resultados = []
+    respuesta_directa = (data.get("answer") or "").strip()
+    if respuesta_directa:
+        resultados.append({
+            "title": "Resumen directo Tavily",
+            "body": respuesta_directa,
+            "url": "",
+        })
+
+    for item in data.get("results") or []:
+        resultados.append({
+            "title": item.get("title") or "",
+            "body": item.get("content") or "",
+            "url": item.get("url") or "",
+        })
+
+    return resultados, query
 
 
 def _construir_queries_respaldo(
@@ -95,7 +159,6 @@ def _construir_queries_respaldo(
             f"{loc} {vis} lineups injuries",
             f"{loc} {vis} team news",
         ]
-    # Premier, Champions, Europa League, etc.
     return [
         f"{loc} {vis} confirmed lineups injuries team news",
         f"{loc} {vis} injury news starting xi",
@@ -109,7 +172,7 @@ def _buscar_web_ddgs_multiquery(
     equipo_visitante: str,
     max_resultados: int = 6,
 ) -> tuple[list[dict], str]:
-    """Ejecuta búsquedas en cascada con ddgs para evitar bloqueos por 'No results found'."""
+    """Respaldo secundario en cascada con ddgs."""
     from ddgs import DDGS
 
     queries = _construir_queries_respaldo(competicion, equipo_local, equipo_visitante)
@@ -140,9 +203,10 @@ def consultar_parte_oficial_aleia(
 ) -> dict:
     """
     Paso 2 del nuevo flujo AXIOM v2.2:
-    Consulta en Aleia la existencia real del partido, la instancia/sede oficial
-    y las bajas/lesiones o sanciones por equipo.
-    Si es fútbol y ESPN no publica parte oficial, activa respaldo web multi-idioma con ddgs.
+    1) Consulta ESPN vía Aleia (sede, competición, existencia y bajas NBA).
+    2) Si es fútbol y ESPN no publica parte oficial, activa:
+       - Respaldo Principal: Tavily API + filtro multiagente de Aleia.
+       - Respaldo Secundario: ddgs multi-idioma.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -204,54 +268,99 @@ def consultar_parte_oficial_aleia(
         "sin novedades oficiales de convocados",
         "no ha publicado la lista nominal",
         "ninguno de los dos equipos",
+        "sin bajas reportadas",
     ]
     es_vacio_espn = any(f in veredicto_low for f in frases_espn_vacio)
     respaldo_web_exitoso = False
 
-    # Si es FÚTBOL y ESPN no publicó parte oficial, activamos respaldo web multi-idioma con ddgs
+    # Si es FÚTBOL y ESPN no publicó parte oficial, vamos directo a la web real
     if (not es_nba) and es_vacio_espn:
+        # 1) INTENTO PRINCIPAL: Tavily API (web real sin bloqueos)
         try:
-            resultados_web, query_usada = _buscar_web_ddgs_multiquery(
+            resultados_tav, query_tav = _buscar_web_tavily(
                 competicion=competicion,
                 equipo_local=equipo_local,
                 equipo_visitante=equipo_visitante,
+                fecha_ref=fecha_ref,
                 max_resultados=6,
             )
-
-            if resultados_web:
-                fragmentos = "\n\n".join(
-                    f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}"
-                    for r in resultados_web
+            if resultados_tav:
+                fragmentos_tav = "\n\n".join(
+                    f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}\n  URL: {r.get('url', '')}"
+                    for r in resultados_tav
                 )
-                prompt_filtro = (
+                prompt_filtro_tav = (
                     f"Actúa como filtro estricto de datos deportivos.\n"
                     f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
-                    "A partir ÚNICAMENTE de los siguientes fragmentos web, extrae:\n"
-                    f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
-                    f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
-                    "3. Alineaciones confirmadas o probables y dudas si aparecen.\n\n"
+                    "A partir ÚNICAMENTE de los siguientes resultados web en vivo, extrae:\n"
+                    f"1. Bajas confirmadas por lesión o sanción y dudas de {equipo_local}.\n"
+                    f"2. Bajas confirmadas por lesión o sanción y dudas de {equipo_visitante}.\n"
+                    "3. Alineaciones confirmadas o probables (indicando si algún titular clave va al banco).\n\n"
                     "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
                     "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
-                    f"Fragmentos:\n{fragmentos}"
+                    f"Resultados:\n{fragmentos_tav}"
                 )
-                res_filtrado = ejecutar_consejo_aleia(
-                    consulta=prompt_filtro,
+                res_filtrado_tav = ejecutar_consejo_aleia(
+                    consulta=prompt_filtro_tav,
                     forzar_web=False,
                     modo_rapido_axiom=True,
                 )
-                veredicto_web = (res_filtrado.get("veredicto") or "").strip()
+                veredicto_web = (res_filtrado_tav.get("veredicto") or "").strip()
                 if veredicto_web:
                     veredicto = (
                         f"{veredicto}\n\n"
-                        f"--- RESPALDO WEB FILTRADO POR ALEIA (ESPN vacío | query: {query_usada}) ---\n"
+                        f"--- RESPALDO WEB EN VIVO (TAVILY + FILTRO ALEIA | query: {query_tav}) ---\n"
                         f"{veredicto_web}"
                     )
                     veredicto_low = veredicto.lower()
                     respaldo_web_exitoso = True
-            else:
-                veredicto += "\n\n[Aviso: ddgs no devolvió resultados en ningún idioma. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
-        except Exception as _err_ddg:
-            veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
+        except Exception as _err_tav:
+            veredicto += f"\n\n[Aviso Tavily Search: {_err_tav}]"
+
+        # 2) RESPALDO SECUNDARIO: ddgs (solo si Tavily no devolvió datos)
+        if not respaldo_web_exitoso:
+            try:
+                resultados_web, query_usada = _buscar_web_ddgs_multiquery(
+                    competicion=competicion,
+                    equipo_local=equipo_local,
+                    equipo_visitante=equipo_visitante,
+                    max_resultados=6,
+                )
+
+                if resultados_web:
+                    fragmentos = "\n\n".join(
+                        f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}"
+                        for r in resultados_web
+                    )
+                    prompt_filtro = (
+                        f"Actúa como filtro estricto de datos deportivos.\n"
+                        f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
+                        "A partir ÚNICAMENTE de los siguientes fragmentos web, extrae:\n"
+                        f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
+                        f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
+                        "3. Alineaciones confirmadas o probables y dudas si aparecen.\n\n"
+                        "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
+                        "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
+                        f"Fragmentos:\n{fragmentos}"
+                    )
+                    res_filtrado = ejecutar_consejo_aleia(
+                        consulta=prompt_filtro,
+                        forzar_web=False,
+                        modo_rapido_axiom=True,
+                    )
+                    veredicto_web = (res_filtrado.get("veredicto") or "").strip()
+                    if veredicto_web:
+                        veredicto = (
+                            f"{veredicto}\n\n"
+                            f"--- RESPALDO WEB FILTRADO POR ALEIA (ddgs | query: {query_usada}) ---\n"
+                            f"{veredicto_web}"
+                        )
+                        veredicto_low = veredicto.lower()
+                        respaldo_web_exitoso = True
+                else:
+                    veredicto += "\n\n[Aviso: Neither Tavily nor ddgs returned results. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
+            except Exception as _err_ddg:
+                veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
 
     # Alerta crítica SOLO si el partido no existe, no está programado hoy o la localía está invertida
     marcadores_alerta = [
