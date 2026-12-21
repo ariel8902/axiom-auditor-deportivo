@@ -733,16 +733,20 @@ def _enriquecer_tabla_con_kelly(
     if es_b2i:
         cuota_minima = 1.65
         cuota_maxima = 999.0
-        prob_minima = 60.0
+        prob_minima = 62.5
         ev_minimo = 3.0
+        ev_maximo = 16.0
+        div_maxima = 20.0
     else:
         cuota_minima = 1.45 if es_nba else 1.50
         cuota_maxima = 1.64 if es_nba else 999.0
         prob_minima = 66.5 if es_nba else 65.0
         ev_minimo = 0.0
+        ev_maximo = 18.0
+        div_maxima = 25.0
 
-    max_picks_partido = 2 if es_b2i else 1
-    permitir_misma_familia = es_b2i
+    max_picks_partido = 2 if (es_b2i and es_nba) else 1
+    permitir_misma_familia = False
 
     def _clave_orden_pick(i: int) -> tuple:
         fila = tabla_completa[i]
@@ -776,13 +780,13 @@ def _enriquecer_tabla_con_kelly(
         div = abs(prob_mod - prob_imp)
 
         es_over_nba_bloqueado = (not es_b2i) and es_nba and _es_mercado_over(mercado_txt) and cuota_val >= 1.65
-        cond_ev = (ev_minimo <= ev_val <= 30.0) if es_b2i else (0.0 < ev_val <= 30.0)
+        cond_ev = (ev_minimo <= ev_val <= ev_maximo) if es_b2i else (0.0 < ev_val <= ev_maximo)
 
         apto_filtro = (
             cuota_minima <= cuota_val <= cuota_maxima
             and not es_over_nba_bloqueado
             and cond_ev
-            and div <= 30.0
+            and div <= div_maxima
             and prob_mod >= prob_minima
         )
 
@@ -809,7 +813,10 @@ def _enriquecer_tabla_con_kelly(
                 motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
             else:
                 rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
-                motivo_rechazo = f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, EV{op_ev}{ev_minimo}% y <=30%, Div<=30)"
+                motivo_rechazo = (
+                    f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, "
+                    f"EV{op_ev}{ev_minimo}% y <={ev_maximo}%, Div<={div_maxima})"
+                )
             fila_out["stake"] = {
                 "ejecutable": False,
                 "stake_pct": 0.0,
@@ -855,7 +862,10 @@ with st.sidebar:
         key="modo_perfil_axiom",
     )
     if "AXIOM_Quant" in modo_perfil:
-        st.caption("Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=60% | EV>=3.0% | Máx 2 picks/partido (No duplica en Google Sheets).")
+        st.caption(
+            "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=62.5% | 3.0%<=EV<=16.0% | Div<=20 pts | "
+            "Máx 2 picks independientes NBA (1 Fútbol) (No duplica en Google Sheets)."
+        )
     else:
         st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Stake redondeado a $500.")
 
