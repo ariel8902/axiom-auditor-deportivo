@@ -43,10 +43,138 @@ def _es_mercado_over(nombre_mercado: str) -> bool:
     return any(k in m for k in ("mas de", "over"))
 
 
+def _es_mercado_under(nombre_mercado: str) -> bool:
+    m = (nombre_mercado or "").lower().replace("á", "a")
+    return any(k in m for k in ("menos de", "under"))
+
+
+def _limpiar_negaciones_bajas(texto: str) -> str:
+    """Elimina frases que niegan bajas antes de evaluar palabras clave."""
+    t = (texto or "").lower()
+    patrones_negacion = [
+        r"\bno\s+(?:hay|existen|tiene|tienen|reporta|reportan|presenta|presentan|registra|registran)\s+(?:bajas|lesiones|ausencias|lesionados|sancionados)(?:\s+defensiv[ao]s?)?",
+        r"\bsin\s+(?:bajas|lesiones|ausencias|lesionados|sancionados)(?:\s+(?:oficiales|confirmadas|reportadas|sensibles|defensiv[ao]s?|en\s+defensa))?",
+        r"\bdefensa\s+(?:completa|titular|sana|al\s+100%|sin\s+bajas)",
+        r"\bplantilla\s+(?:completa|sana|al\s+100%)",
+        r"\bno\s+hay\s+parte\s+oficial\s+publicado",
+    ]
+    for p in patrones_negacion:
+        t = re.sub(p, " ", t)
+    return t
+
+
+def _extraer_lineas_equipo(contexto_usuario: str, nombre_equipo: str) -> str:
+    """Extrae solo las oraciones/líneas de contexto_usuario que mencionan al equipo evaluado."""
+    if not contexto_usuario or not nombre_equipo:
+        return ""
+    tokens = [
+        w.lower()
+        for w in re.sub(r"[^a-zA-Z0-9\s]", " ", nombre_equipo).split()
+        if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico", "sporting", "united"}
+    ]
+    if not tokens:
+        tokens = [nombre_equipo.strip().lower()]
+
+    fragmentos = re.split(r"[\n\r.;]+", contexto_usuario)
+    coincidencias = [
+        frag.strip()
+        for frag in fragmentos
+        if frag.strip() and any(tk in frag.lower() for tk in tokens)
+    ]
+    return " | ".join(coincidencias)
+
+
+def _tiene_baja_defensiva(texto_estructurado: str) -> bool:
+    """Evalúa únicamente texto ya filtrado por equipo y limpio de negaciones."""
+    t = _limpiar_negaciones_bajas(texto_estructurado)
+    if not t.strip():
+        return False
+
+    keywords_baja = (
+        "baja", "bajas", "lesionado", "lesionada", "lesion", "lesión",
+        "descartado", "descartada", "fuera por", "ausencia", "ausente",
+        "no disponible", "out (", "injured", "sancionado", "suspendido",
+        "duda", "molestias",
+    )
+    keywords_defensa = (
+        "defensa", "defensas", "defensor", "defensivo", "defensiva",
+        "zaga", "central", "lateral", "carrilero", "portero", "arquero",
+        "guardameta", "goalkeeper", "defender", "center back", "fullback",
+        "cb", "lb", "rb", "gk",
+    )
+    return any(k in t for k in keywords_baja) and any(k in t for k in keywords_defensa)
+
+
+def _evaluar_riesgo_cruzado_under(
+    aprobados: List[Dict[str, Any]],
+    equipo_local: str,
+    equipo_visita: str,
+    bajas_loc: List[str],
+    bajas_vis: List[str],
+    contexto_usuario: str,
+) -> Tuple[bool, str]:
+    """
+    FUSIÓN REAL POR EQUIPO (sin auditoria_txt ni nombres quemados):
+    - Visita Under -> revisa SOLO bajas_loc + líneas de contexto que mencionen al local.
+    - Local Under  -> revisa SOLO bajas_vis + líneas de contexto que mencionen a la visita.
+    - Under partido -> revisa ambos por separado.
+    """
+    picks_under = [p for p in (aprobados or []) if _es_mercado_under(str(p.get("Mercado", "")))]
+    if not picks_under:
+        return False, ""
+
+    txt_bajas_loc = " | ".join(str(x) for x in (bajas_loc or []))
+    txt_bajas_vis = " | ".join(str(x) for x in (bajas_vis or []))
+    ctx_loc = _extraer_lineas_equipo(contexto_usuario, equipo_local)
+    ctx_vis = _extraer_lineas_equipo(contexto_usuario, equipo_visita)
+
+    fuente_local = f"{txt_bajas_loc} | {ctx_loc}"
+    fuente_visita = f"{txt_bajas_vis} | {ctx_vis}"
+
+    el_low = (equipo_local or "").strip().lower()
+    ev_low = (equipo_visita or "").strip().lower()
+
+    for p in picks_under:
+        nom_m = str(p.get("Mercado", "")).strip()
+        nom_low = nom_m.lower()
+        eq_pick = str(p.get("Equipo", "")).strip().lower()
+
+        es_under_visita = "visita" in nom_low or (ev_low and ev_low in nom_low) or (eq_pick and eq_pick == ev_low)
+        es_under_local = "local" in nom_low or (el_low and el_low in nom_low) or (eq_pick and eq_pick == el_low)
+
+        if es_under_visita:
+            if _tiene_baja_defensiva(fuente_local):
+                return (
+                    True,
+                    f"Riesgo cruzado en '{nom_m}': el equipo que debe defender ({equipo_local}) reporta bajas/dudas defensivas o de portería.",
+                )
+        elif es_under_local:
+            if _tiene_baja_defensiva(fuente_visita):
+                return (
+                    True,
+                    f"Riesgo cruzado en '{nom_m}': el equipo que debe defender ({equipo_visita}) reporta bajas/dudas defensivas o de portería.",
+                )
+        else:
+            loc_afectado = _tiene_baja_defensiva(fuente_local)
+            vis_afectado = _tiene_baja_defensiva(fuente_visita)
+            if loc_afectado or vis_afectado:
+                quienes = []
+                if loc_afectado:
+                    quienes.append(equipo_local)
+                if vis_afectado:
+                    quienes.append(equipo_visita)
+                return (
+                    True,
+                    f"Riesgo cruzado en '{nom_m}' (total partido): bajas/dudas defensivas o de portería en {', '.join(quienes)}.",
+                )
+
+    return False, ""
+
+
 def _crear_sesion_robusta() -> requests.Session:
     s = requests.Session()
     reintentos = Retry(
-        total=0,
+        total=2,
         backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "POST"],
@@ -88,7 +216,7 @@ def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
         r = sesion.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {groq_key}"},
-            timeout=10,
+            timeout=15,
         )
         if r.status_code == 200:
             modelos = [m.get("id", "") for m in r.json().get("data", [])]
@@ -135,7 +263,7 @@ def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: flo
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": temp,
                 },
-                timeout=10,
+                timeout=15,
             )
             if r.status_code == 200:
                 txt = r.json()["choices"][0]["message"]["content"].strip()
@@ -165,7 +293,7 @@ def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]
                     url,
                     headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                     json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
-                    timeout=10,
+                    timeout=15,
                 )
                 if r.status_code == 200:
                     return True, r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
@@ -394,7 +522,7 @@ def mapear_picks_a_frenos(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         cuota_val = _extraer_numero_freno(p, ["Cuota_BetPlay", "Cuota", "cuota", "odd"], 0.0)
 
         prob_dec = prob_raw / 100.0 if prob_raw > 1.0 else prob_raw
-        ev_dec = ev_raw / 100.0 if abs(ev_raw) > 5.0 else ev_raw
+        ev_dec = ev_raw / 100.0
 
         equipo_txt = str(p.get("Equipo") or p.get("equipo") or "").strip()
         mercado_txt = str(p.get("Mercado") or p.get("mercado") or "").strip()
@@ -670,12 +798,13 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
         f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_activa}). "
         "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
         "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
+        "Si el mercado aprobado es 'Under / Menos de' de un equipo, DEBES revisar obligatoriamente si el EQUIPO RIVAL tiene bajas defensivas o de portería; si las tiene, dicta obligatoriamente DESACUERDO. "
         "Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', está PROHIBIDO afirmar que ambos equipos están al 100% o sin bajas; trátalo como incertidumbre de plantilla que exige verificación manual antes de apostar. "
         f"Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)'. "
         "En máximo 4 líneas directas, evalúa el contexto y al final escribe obligatoriamente en una línea aparte UNO de estos 3 dictámenes exactos:\n"
         "- 'DICTAMEN_CONTEXTO: RESPALDA' -> Si el contexto confirma o no invalida las líneas aprobadas.\n"
         "- 'DICTAMEN_CONTEXTO: RESPALDA CON RIESGO' -> Si existe riesgo moderado (baja de jugador clave que exige stake bajo o cautela en alguno de los mercados, pero hay opciones viables).\n"
-        "- 'DICTAMEN_CONTEXTO: DESACUERDO' -> SOLO si TODOS los mercados aprobados van directamente a favor de un equipo con alineación suplente masiva, localía invertida o contradicción táctica total.\n\n"
+        "- 'DICTAMEN_CONTEXTO: DESACUERDO' -> Si hay riesgo cruzado defensivo en un Under, alineación suplente masiva, localía invertida o contradicción táctica total.\n\n"
         + expediente
     )
 
@@ -712,11 +841,26 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
     ]
     desacuerdo_ia = bool(lineas_dictamen and lineas_dictamen[-1].startswith("DICTAMEN_CONTEXTO: DESACUERDO"))
 
-    txt_aud_low = re.sub(r"sin\s+bajas\s+(?:oficiales|confirmadas|reportadas)", "", auditoria_txt.lower())
+    # --- CANDADO DURO DE RIESGO CRUZADO POR EQUIPO (FUSIÓN REAL ALEIA <-> AXIOM) ---
+    riesgo_cruzado_under, motivo_cruzado = _evaluar_riesgo_cruzado_under(
+        aprobados=res_frenos["aprobados"],
+        equipo_local=equipo_local,
+        equipo_visita=equipo_visita,
+        bajas_loc=bajas_loc,
+        bajas_vis=bajas_vis,
+        contexto_usuario=contexto_usuario,
+    )
+    if riesgo_cruzado_under:
+        desacuerdo_ia = True
+        lineas_dictamen.append("DICTAMEN_CONTEXTO: DESACUERDO")
+        auditoria_txt += f"\n[CANDADO PYTHON - FUSIÓN REAL]: Escalado a DESACUERDO -> {motivo_cruzado}"
+
+    txt_aud_low = _limpiar_negaciones_bajas(auditoria_txt)
     hay_baja_real = any(k in txt_aud_low for k in ("ausencia", "baja confirmada", "bajas confirmadas", "fuera por", "descartado", "lesionado", "falta de su", "sin su ", "bajas sensibles"))
     es_figura_clave = any(k in txt_aud_low for k in ("estrella", "franquicia", "goleador", "figura", "mvp", "referente", "clave"))
+    # Un Under de equipo ya NO se considera 'neutral'
     hay_mercados_neutrales = any(
-        any(t in m.lower() for t in ("más de", "mas de", "menos de", "ambos", "12 (", "empate"))
+        any(t in m.lower() for t in ("ambos", "12 (", "empate"))
         for m in mercados_unicos
     )
     if hay_baja_real and es_figura_clave and not desacuerdo_ia:
@@ -732,12 +876,16 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
 
     if desacuerdo_ia or not mercados_unicos:
         motivo_bloqueo = (
-            "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
-            if desacuerdo_ia else
+            f"Desacuerdo interno entre Auditor Contextual (Aleia) y Modelo Cuantitativo (AXIOM): {motivo_cruzado}"
+            if riesgo_cruzado_under else
             (
-                f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, "
-                f"{rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, "
-                f"Divergencia <= {div_maxima * 100:.1f} pts{regla_fam_txt}."
+                "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
+                if desacuerdo_ia else
+                (
+                    f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, "
+                    f"{rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, "
+                    f"Divergencia <= {div_maxima * 100:.1f} pts{regla_fam_txt}."
+                )
             )
         )
         veredicto_txt = (
@@ -767,6 +915,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
     veredicto_txt = "No se encontró llave de IA en .env."
     ok_gem = False
     if gemini_key:
+        time.sleep(1.5)
         ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_con_consenso)
 
     if not ok_gem and groq_key:
@@ -846,9 +995,10 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
     if not file_uri or not file_name:
         return ""
     for _ in range(30):
+        time.sleep(1.5)
         r_st = sesion.get(
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
-            timeout=10,
+            timeout=15,
         )
         if r_st.status_code == 200:
             st_val = r_st.json().get("state", "")
