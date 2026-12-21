@@ -85,8 +85,9 @@ def _simular_nba(
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", [])
     bajas_vis = inteligencia.get("visita", {}).get("bajas", [])
-    penalizacion_loc = min(0.08, 0.015 * sum(1 for b in bajas_loc if "out" in b.lower()))
-    penalizacion_vis = min(0.08, 0.015 * sum(1 for b in bajas_vis if "out" in b.lower()))
+    # Penalización suavizada para no inflar Unders con jugadores de banca
+    penalizacion_loc = min(0.045, 0.008 * sum(1 for b in bajas_loc if "out" in str(b).lower()))
+    penalizacion_vis = min(0.045, 0.008 * sum(1 for b in bajas_vis if "out" in str(b).lower()))
 
     pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - penalizacion_loc)
     pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - penalizacion_vis)
@@ -108,8 +109,9 @@ def _simular_nba(
     pts_esp_loc = (total_calibrado + margen_calibrado) / 2.0
     pts_esp_vis = (total_calibrado - margen_calibrado) / 2.0
 
-    sigma_equipo = 11.2
-    cov = [[sigma_equipo**2, 0.20 * sigma_equipo**2], [0.20 * sigma_equipo**2, sigma_equipo**2]]
+    # Sigma real de NBA por equipo (~13.0) y correlación de ritmo (~0.22)
+    sigma_equipo = 13.0
+    cov = [[sigma_equipo**2, 0.22 * sigma_equipo**2], [0.22 * sigma_equipo**2, sigma_equipo**2]]
     muestras = rng.multivariate_normal([pts_esp_loc, pts_esp_vis], cov, size=n_simulaciones)
 
     pts_l = muestras[:, 0]
@@ -178,15 +180,16 @@ def _simular_nba(
         if es_over or es_under:
             nums = re.findall(r"\d{2,3}(?:[.,]\d+)?", nombre_m)
             if nums:
-                linea_pts = float(nums[-1])
+                linea_pts = float(nums[-1].replace(",", "."))
                 if _es_local(nl) and not _es_visita(nl):
                     serie = pts_l
                 elif _es_visita(nl) and not _es_local(nl):
                     serie = pts_v
-                elif linea_pts < 160.0:
-                    serie = pts_l if abs(linea_pts - pts_esp_loc) <= abs(linea_pts - pts_esp_vis) else pts_v
-                else:
+                elif linea_pts >= 160.0:
                     serie = totales
+                else:
+                    # No adivinar equipo si el nombre no coincide explícitamente
+                    continue
 
                 prob_ou = float(np.mean(serie > linea_pts)) if es_over else float(np.mean(serie < linea_pts))
                 mercados_prob.append((nombre_m, prob_ou))
@@ -200,7 +203,7 @@ def _simular_nba(
     tabla = []
     for nombre, prob in mercados_prob:
         prob_cruda_pct = min(97.0, max(3.0, prob * 100.0))
-        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+        cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, loc_nombre, vis_nombre)
         if cuota_bp is not None:
             prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
                 prob_modelo_cruda=prob_cruda_pct,
@@ -278,13 +281,11 @@ def _simular_futbol(
     totales = goles_l + goles_v
     diff = goles_l - goles_v
 
-    # Probabilidades sin empate (DNB) excluyendo empates
     sin_empate_total = float(np.sum(goles_l != goles_v))
     prob_dnb_loc = float(np.sum(goles_l > goles_v)) / sin_empate_total if sin_empate_total > 0 else 0.5
     prob_dnb_vis = float(np.sum(goles_v > goles_l)) / sin_empate_total if sin_empate_total > 0 else 0.5
 
     definiciones = [
-        # --- Mercados base existentes (intactos) ---
         ("Local (1)", np.mean(goles_l > goles_v)),
         ("Empate (X)", np.mean(goles_l == goles_v)),
         ("Visita (2)", np.mean(goles_v > goles_l)),
@@ -299,7 +300,6 @@ def _simular_futbol(
         ("Under 3.5 Goles", np.mean(totales < 3.5)),
         ("Ambos Marcan (SI)", np.mean((goles_l > 0) & (goles_v > 0))),
         ("Ambos Marcan (NO)", np.mean((goles_l == 0) | (goles_v == 0))),
-        # --- Nuevos mercados agregados (Fútbol) ---
         ("Over 4.5 Goles", np.mean(totales > 4.5)),
         ("Under 4.5 Goles", np.mean(totales < 4.5)),
         ("DNB Local (Sin Empate)", prob_dnb_loc),
@@ -384,7 +384,6 @@ def cargar_matriz(ruta_csv: str = "") -> pd.DataFrame:
 
 
 def ejecutar_simulacion_montecarlo(*args, **kwargs):
-    """Puente universal compatible con llamadas posicionales o por nombre desde panel_control.py"""
     if kwargs:
         competicion = kwargs.get("competicion") or kwargs.get("liga") or ""
         datos_local = kwargs.get("datos_local") or kwargs.get("local") or {}
@@ -450,7 +449,6 @@ def _buscar_cuota_flexible(
     def _menciona_visita(nk: str) -> bool:
         return "visita" in nk or any(t in nk for t in vis_tokens)
 
-    # Alias comunes de Local / Visita / Empate
     if "ganador local" in nm or "local (1)" in nm or nm == "local" or nm == "1":
         for nk, v in norm_map.items():
             if any(nk == k for k in ("ganador local", "local (1)", "local", "1", "1x2 1", "gana local")):
@@ -464,7 +462,6 @@ def _buscar_cuota_flexible(
             if ("empate" in nk and "sin empate" not in nk) or "(x)" in nk or nk == "x":
                 return v
 
-    # Apuesta sin empate (DNB)
     if "dnb local" in nm:
         for nk, v in norm_map.items():
             if ("sin empate" in nk or "dnb" in nk) and _menciona_local(nk) and not _menciona_visita(nk):
@@ -474,7 +471,6 @@ def _buscar_cuota_flexible(
             if ("sin empate" in nk or "dnb" in nk) and _menciona_visita(nk) and not _menciona_local(nk):
                 return v
 
-    # Coincidencia por línea numérica + dirección (mas/menos o handicap +/-)
     nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nm)
     if nums:
         num = nums[-1].replace(",", ".")

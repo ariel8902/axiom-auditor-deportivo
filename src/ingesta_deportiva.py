@@ -1,14 +1,17 @@
+import os
 import re
+import datetime as dt
 import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
 import pandas as pd
 from pathlib import Path
-from typing import Dict, Any, Tuple, List
+from typing import Dict, Any, List
 
 DIR_DATOS = Path(__file__).resolve().parent.parent / "datos"
 DIR_DATOS.mkdir(parents=True, exist_ok=True)
 ARCHIVO_MATRIZ = DIR_DATOS / "matriz_rendimiento.csv"
+ARCHIVO_ENV = Path(__file__).resolve().parent.parent / ".env"
 
 LIGAS_SOPORTADAS = {
     "Colombia - Liga BetPlay": ("soccer", "col.1"),
@@ -25,9 +28,22 @@ LIGAS_SOPORTADAS = {
     "Brasil - Brasileirao Serie A": ("soccer", "bra.1"),
     "México - Liga MX": ("soccer", "mex.1"),
     "EE.UU. - NBA": ("basketball", "nba"),
+    "Europa - Euroliga": ("basketball_apisports", "120"),
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+
+def _obtener_api_sports_key() -> str:
+    k = os.environ.get("API_SPORTS_KEY", "").strip()
+    if k:
+        return k
+    if ARCHIVO_ENV.exists():
+        for ln in ARCHIVO_ENV.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = ln.strip()
+            if ln.startswith("API_SPORTS_KEY="):
+                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
 
 
 def _extraer_stat(stats: List[Dict[str, Any]], nombres: List[str], default: float = 0.0) -> float:
@@ -40,9 +56,85 @@ def _extraer_stat(stats: List[Dict[str, Any]], nombres: List[str], default: floa
     return default
 
 
+def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Dict[str, Any]]:
+    api_key = _obtener_api_sports_key()
+    if not api_key:
+        return []
+
+    headers_ap = {"x-apisports-key": api_key}
+    anio_actual = dt.date.today().year
+    temporadas_prueba = [str(anio_actual), str(anio_actual - 1)]
+
+    filas = []
+    for season in temporadas_prueba:
+        try:
+            url = "https://v1.basketball.api-sports.io/standings"
+            resp = requests.get(
+                url,
+                headers=headers_ap,
+                params={"league": league_id, "season": season},
+                timeout=12,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json().get("response", [])
+            if not data:
+                continue
+            grupos = data if isinstance(data[0], list) else [data]
+            vistos = set()
+            for grupo in grupos:
+                for ent in grupo:
+                    team = ent.get("team", {})
+                    equipo_id = str(team.get("id", ""))
+                    equipo_nombre = team.get("name", "")
+                    if not equipo_nombre or equipo_id in vistos:
+                        continue
+                    vistos.add(equipo_id)
+
+                    games = ent.get("games", {})
+                    pj = max(float(games.get("played", 1) or 1), 1.0)
+                    points = ent.get("points", {})
+                    pf_total = float(points.get("for", 0) or 0)
+                    pa_total = float(points.get("against", 0) or 0)
+
+                    media_anotada = (pf_total / pj) if pf_total > 0 else 82.0
+                    media_recibida = (pa_total / pj) if pa_total > 0 else 82.0
+
+                    # Ajuste de localía estándar en baloncesto europeo
+                    atq_loc = round(media_anotada * 1.025, 2)
+                    def_loc = round(media_recibida * 0.975, 2)
+                    atq_vis = round(media_anotada * 0.975, 2)
+                    def_vis = round(media_recibida * 1.025, 2)
+
+                    filas.append({
+                        "competicion": nombre_liga,
+                        "deporte": "BALONCESTO",
+                        "slug_espn": f"apisports:{league_id}:{season}",
+                        "equipo_id": equipo_id,
+                        "equipo": equipo_nombre,
+                        "pj": int(pj),
+                        "media_anotada": round(media_anotada, 3),
+                        "media_recibida": round(media_recibida, 3),
+                        "indice_ataque_local": atq_loc,
+                        "indice_defensa_local": def_loc,
+                        "indice_ataque_visita": atq_vis,
+                        "indice_defensa_visita": def_vis,
+                    })
+            if filas:
+                break
+        except Exception:
+            continue
+
+    return filas
+
+
 def sincronizar_todas_las_ligas() -> pd.DataFrame:
     filas = []
     for nombre_liga, (deporte_api, slug) in LIGAS_SOPORTADAS.items():
+        if deporte_api == "basketball_apisports":
+            filas.extend(_sincronizar_euroliga_apisports(nombre_liga, slug))
+            continue
+
         deporte_norm = "FUTBOL" if deporte_api == "soccer" else "BALONCESTO"
         url = f"https://site.api.espn.com/apis/v2/sports/{deporte_api}/{slug}/standings"
         try:
@@ -129,6 +221,60 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
     return df
 
 
+def _consultar_forma_apisports(league_id: str, season: str, equipo_id: str) -> Dict[str, Any]:
+    res = {
+        "ultimos_5": [],
+        "gf_5": 0.0,
+        "gc_5": 0.0,
+        "pj_5": 0,
+        "bajas": [],
+        "ajuste_atq": 0.0,
+        "ajuste_def": 0.0,
+    }
+    api_key = _obtener_api_sports_key()
+    if not api_key:
+        return res
+
+    try:
+        r = requests.get(
+            "https://v1.basketball.api-sports.io/games",
+            headers={"x-apisports-key": api_key},
+            params={"league": league_id, "season": season, "team": equipo_id},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            juegos = r.json().get("response", [])
+            finalizados = []
+            for j in juegos:
+                st = (j.get("status") or {}).get("short", "")
+                if st not in ("FT", "AOT"):
+                    continue
+                teams = j.get("teams", {})
+                scores = j.get("scores", {})
+                es_home = str(teams.get("home", {}).get("id", "")) == str(equipo_id)
+                sc_h = (scores.get("home") or {}).get("total")
+                sc_a = (scores.get("away") or {}).get("total")
+                if sc_h is None or sc_a is None:
+                    continue
+                g_pro = float(sc_h if es_home else sc_a)
+                g_riv = float(sc_a if es_home else sc_h)
+                rival_nom = teams.get("away" if es_home else "home", {}).get("name", "")
+                marca = "G" if g_pro > g_riv else "P"
+                finalizados.append((j.get("timestamp", 0), marca, g_pro, g_riv, rival_nom))
+
+            finalizados.sort(key=lambda x: x[0])
+            ult5 = finalizados[-5:]
+            res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5]
+            res["pj_5"] = len(ult5)
+            if ult5:
+                res["gf_5"] = round(sum(x[2] for x in ult5) / len(ult5), 3)
+                res["gc_5"] = round(sum(x[3] for x in ult5) / len(ult5), 3)
+    except Exception:
+        pass
+
+    return res
+
+
 def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str) -> Dict[str, Any]:
     res = {
         "ultimos_5": [],
@@ -195,34 +341,35 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
         "tipo_partido": "Liga Regular / Jornada Estándar",
         "es_instancia_decisiva": False,
         "detalle_ronda": "No especificada en calendario próximo",
-        "sede": "Estadio Local",
+        "sede": "Estadio / Pabellón Local",
         "titulares_previa": [],
     }
-    try:
-        url_sb = f"https://site.api.espn.com/apis/site/v2/sports/{deporte_api}/{slug}/scoreboard"
-        rs = requests.get(url_sb, headers=HEADERS, timeout=8)
-        if rs.status_code == 200:
-            events = rs.json().get("events", [])
-            for ev in events:
-                comp = (ev.get("competitions") or [{}])[0]
-                ids = [str(c.get("id")) for c in comp.get("competitors", [])]
-                if str(id_loc) in ids and str(id_vis) in ids:
-                    season_type = ev.get("season", {}).get("slug", "")
-                    notas = " | ".join([n.get("headline", "") for n in comp.get("notes", []) if n.get("headline")])
-                    semana = ev.get("week", {}).get("text", "")
-                    sede = comp.get("venue", {}).get("fullName", "Estadio Local")
-                    texto_ronda = f"{notas} {semana} {season_type}".strip()
-                    ctx["detalle_ronda"] = texto_ronda or ev.get("name", "")
-                    ctx["sede"] = sede
-                    palabras_clave = ["final", "semifinal", "cuadrangular", "playoff", "eliminat", "knockout", "quarterfinal", "octavos", "cuartos", "vuelta", "ida"]
-                    if any(pk in texto_ronda.lower() for pk in palabras_clave):
-                        ctx["tipo_partido"] = f"INSTANCIA DECISIVA ({texto_ronda})"
-                        ctx["es_instancia_decisiva"] = True
-                    else:
-                        ctx["tipo_partido"] = f"Fase Regular ({texto_ronda or 'Jornada'})"
-                    break
-    except Exception:
-        pass
+    if deporte_api != "basketball_apisports":
+        try:
+            url_sb = f"https://site.api.espn.com/apis/site/v2/sports/{deporte_api}/{slug}/scoreboard"
+            rs = requests.get(url_sb, headers=HEADERS, timeout=8)
+            if rs.status_code == 200:
+                events = rs.json().get("events", [])
+                for ev in events:
+                    comp = (ev.get("competitions") or [{}])[0]
+                    ids = [str(c.get("id")) for c in comp.get("competitors", [])]
+                    if str(id_loc) in ids and str(id_vis) in ids:
+                        season_type = ev.get("season", {}).get("slug", "")
+                        notas = " | ".join([n.get("headline", "") for n in comp.get("notes", []) if n.get("headline")])
+                        semana = ev.get("week", {}).get("text", "")
+                        sede = comp.get("venue", {}).get("fullName", "Estadio Local")
+                        texto_ronda = f"{notas} {semana} {season_type}".strip()
+                        ctx["detalle_ronda"] = texto_ronda or ev.get("name", "")
+                        ctx["sede"] = sede
+                        palabras_clave = ["final", "semifinal", "cuadrangular", "playoff", "eliminat", "knockout", "quarterfinal", "octavos", "cuartos", "vuelta", "ida"]
+                        if any(pk in texto_ronda.lower() for pk in palabras_clave):
+                            ctx["tipo_partido"] = f"INSTANCIA DECISIVA ({texto_ronda})"
+                            ctx["es_instancia_decisiva"] = True
+                        else:
+                            ctx["tipo_partido"] = f"Fase Regular ({texto_ronda or 'Jornada'})"
+                        break
+        except Exception:
+            pass
 
     try:
         q = urllib.parse.quote(f"\"{eq_loc}\" \"{eq_vis}\" (previa OR alineacion OR bajas OR convocatoria) when:3d")
@@ -252,8 +399,15 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
     id_loc = str(fila_loc["equipo_id"])
     id_vis = str(fila_vis["equipo_id"])
 
-    info_loc = _consultar_forma_y_bajas_equipo(deporte_api, slug, id_loc)
-    info_vis = _consultar_forma_y_bajas_equipo(deporte_api, slug, id_vis)
+    if deporte_api == "basketball_apisports":
+        partes = str(fila_loc.get("slug_espn", f"apisports:{slug}:{dt.date.today().year}")).split(":")
+        season = partes[2] if len(partes) >= 3 else str(dt.date.today().year)
+        info_loc = _consultar_forma_apisports(slug, season, id_loc)
+        info_vis = _consultar_forma_apisports(slug, season, id_vis)
+    else:
+        info_loc = _consultar_forma_y_bajas_equipo(deporte_api, slug, id_loc)
+        info_vis = _consultar_forma_y_bajas_equipo(deporte_api, slug, id_vis)
+
     contexto = _detectar_contexto_partido_espn(deporte_api, slug, id_loc, id_vis, equipo_local, equipo_visita)
 
     try:

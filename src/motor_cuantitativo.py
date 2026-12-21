@@ -1,5 +1,5 @@
 # ==============================================================================
-# NUCLEO MONTECARLO v1.0 (CONGELADO)
+# MOTOR CUANTITATIVO / NUCLEO MONTECARLO v1.1 (CORREGIDO)
 # Integra Módulo 1 (Calibración por deporte) + Módulo 2 (Kelly Blindado)
 # ==============================================================================
 
@@ -21,17 +21,17 @@ def cargar_datos_maestros(ruta_csv: Path = RUTA_CSV_DEFECTO) -> pd.DataFrame:
     """Carga y limpia el archivo CSV maestro de estadísticas."""
     if not ruta_csv.exists():
         raise FileNotFoundError(f"No se encontró el archivo maestro en: {ruta_csv}")
-    
+
     df = pd.read_csv(ruta_csv)
     df.columns = [c.strip().lower() for c in df.columns]
-    
+
     # Normalizar textos clave
     df["deporte"] = df["deporte"].astype(str).str.strip().str.upper()
     df["liga"] = df["liga"].astype(str).str.strip().str.upper()
     df["local"] = df["local"].astype(str).str.strip()
     df["visitante"] = df["visitante"].astype(str).str.strip()
     df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
-    
+
     # Ordenar cronológicamente para ponderación por recencia
     df = df.sort_values(by="fecha", ascending=True).reset_index(drop=True)
     return df
@@ -80,30 +80,24 @@ def simular_futbol_montecarlo(
     """
     rng = np.random.default_rng(semilla)
 
-    # 1. Promedios base de la liga completa
     prom_liga_local = max(df_liga["goles_local"].mean(), 0.5)
     prom_liga_visita = max(df_liga["goles_visitante"].mean(), 0.5)
 
-    # 2. Filtrar historial de cada equipo en su condición (Local / Visitante)
     hist_local = df_liga[df_liga["local"].str.lower() == local.lower()].tail(15)
     hist_visita = df_liga[df_liga["visitante"].str.lower() == visitante.lower()].tail(15)
 
     if len(hist_local) < 2 or len(hist_visita) < 2:
         raise ValueError(f"Muestra insuficiente en CSV para {local} (local) o {visitante} (visita). Mínimo 2 partidos por condición.")
 
-    # 3. Calcular fuerzas relativas con ponderación por recencia
     ataque_l = _promedio_ponderado(_metrica_ofensiva(hist_local, "goles_local", "xg_o_tiros_local")) / prom_liga_local
     defensa_l = _promedio_ponderado(hist_local["goles_visitante"]) / prom_liga_visita
 
     ataque_v = _promedio_ponderado(_metrica_ofensiva(hist_visita, "goles_visitante", "xg_o_tiros_visita")) / prom_liga_visita
     defensa_v = _promedio_ponderado(hist_visita["goles_local"]) / prom_liga_local
 
-    # 4. Expectativas de gol crudas
     lambda_local_crudo = float(ataque_l * defensa_v * prom_liga_local)
     lambda_visita_crudo = float(ataque_v * defensa_l * prom_liga_visita)
 
-    # 4.1 CALIBRACIÓN MÓDULO 1 (Perfil Fútbol: absoluto en goles, piso 0.15)
-    # Nota v1.0: reparto base 55/45 de línea total (en v1.1 migrar a proporción de ataque real)
     linea_l = (linea_total * 0.55) if linea_total is not None else None
     linea_v = (linea_total * 0.45) if linea_total is not None else None
 
@@ -123,12 +117,10 @@ def simular_futbol_montecarlo(
         factor_bajas=factor_bajas_visita
     ), 3)
 
-    # 5. Ejecutar 10.000 simulaciones de Montecarlo con lambdas calibrados
     sim_goles_l = rng.poisson(lam=lambda_local, size=n_sims)
     sim_goles_v = rng.poisson(lam=lambda_visita, size=n_sims)
     total_goles = sim_goles_l + sim_goles_v
 
-    # 6. Calcular frecuencias empíricas (%) de todos los mercados principales
     probabilidades = {
         "Local (1)": round(float(np.mean(sim_goles_l > sim_goles_v) * 100), 2),
         "Empate (X)": round(float(np.mean(sim_goles_l == sim_goles_v) * 100), 2),
@@ -189,7 +181,7 @@ def simular_baloncesto_montecarlo(
     if len(hist_local) < 2 or len(hist_visita) < 2:
         raise ValueError(f"Muestra insuficiente en CSV para {local} o {visitante} en Baloncesto.")
 
-    # Multiplicación de ratios ofensivo/defensivo
+    # CORRECCIÓN: multiplicación (*) de ratios ofensivo/defensivo
     pts_crudos_local = (
         (_promedio_ponderado(hist_local["goles_local"]) / prom_liga_l)
         * (_promedio_ponderado(hist_visita["goles_local"]) / prom_liga_l)
@@ -205,7 +197,6 @@ def simular_baloncesto_montecarlo(
     total_crudo = pts_crudos_local + pts_crudos_visita
     margen_crudo_local = pts_crudos_local - pts_crudos_visita
 
-    # CALIBRACIÓN MÓDULO 1 (Perfil NBA: máx 6.5% desviación en totales, 7.5 pts en margen)
     total_calibrado = calibrar_proyeccion(
         proyeccion_cruda=total_crudo,
         linea_mercado=linea_total,
@@ -224,8 +215,9 @@ def simular_baloncesto_montecarlo(
     pts_esp_local = (total_calibrado + margen_calibrado) / 2.0
     pts_esp_visita = (total_calibrado - margen_calibrado) / 2.0
 
-    std_local = max(float(hist_local["goles_local"].std(ddof=1)), 8.5)
-    std_visita = max(float(hist_visita["goles_visitante"].std(ddof=1)), 8.5)
+    # Piso de desviación estándar realista para baloncesto (~12.5 en NBA)
+    std_local = max(float(hist_local["goles_local"].std(ddof=1)), 12.5)
+    std_visita = max(float(hist_visita["goles_visitante"].std(ddof=1)), 12.5)
 
     sim_pts_l = rng.normal(loc=pts_esp_local, scale=std_local, size=n_sims)
     sim_pts_v = rng.normal(loc=pts_esp_visita, scale=std_visita, size=n_sims)
@@ -256,10 +248,6 @@ def simular_baloncesto_montecarlo(
 
 
 def _extraer_linea_mercado(nombre_mercado: str) -> float:
-    """
-    Extrae la línea numérica únicamente en mercados con línea (Over/Under/Hándicap).
-    Devuelve 0.0 para mercados sin línea (1X2, Doble Oportunidad, ML, Ambos Marcan).
-    """
     m = str(nombre_mercado or "").lower()
     tiene_linea = any(k in m for k in ("over", "under", "más", "mas", "menos", "handicap", "hándicap", "margen"))
     if not tiene_linea:
@@ -277,41 +265,38 @@ def evaluar_valor_esperado(
     confianza: str = "media",
     dictamen_contexto: str = "RESPALDA",
     cuota_minima: float = 1.45,
-    top_n: int = 2
+    top_n: int = 1
 ) -> List[Dict[str, Any]]:
     """
     Cruza probabilidades de Montecarlo contra cuotas reales, aplica Shrinkage (Módulo 1),
-    filtra con los frenos de salida (veto inmediato si BLOQUEA/RECHAZA, EV <= 30%,
-    divergencia <= 30 pts, máx 2 picks) y calcula Stake Kelly Blindado (Módulo 2).
+    filtra con los frenos de salida alineados a consejo_ia.py y calcula Stake Kelly Blindado.
     """
-    # CORRECCIÓN 1 (CRÍTICA): Si el Auditor Contextual veta el partido, devolver [] de inmediato
     dictamen_norm = (dictamen_contexto or "RESPALDA").strip().upper()
     if "BLOQUEA" in dictamen_norm or "RECHAZA" in dictamen_norm:
         return []
 
     resultados = []
     deporte_norm = "nba" if "baloncesto" in deporte.lower() or "nba" in deporte.lower() else "futbol"
+    ev_max = 16.0 if deporte_norm == "nba" else 18.0
+    div_max = 20.0 if deporte_norm == "nba" else 25.0
 
     for mercado, prob_cruda_pct in probabilidades.items():
         cuota = cuotas_reales.get(mercado)
         if cuota is None or cuota < cuota_minima:
             continue
 
-        # 1. MÓDULO 1: Calibrar probabilidad (Shrinkage hacia 1/cuota y topes por deporte)
         prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
             prob_modelo_cruda=prob_cruda_pct,
             cuota_betplay=cuota,
             deporte=deporte_norm
         )
 
-        # 2. FRENOS DE SALIDA CONGELADOS (coherentes con consejo_ia.py)
         divergencia = abs(prob_cal_pct - prob_imp_pct)
-        if ev_pct <= 0.0 or ev_pct > 30.0:
+        if ev_pct <= 0.0 or ev_pct > ev_max:
             continue
-        if divergencia > 30.0:
+        if divergencia > div_max:
             continue
 
-        # 3. MÓDULO 2: Stake Kelly Blindado (Quarter-Kelly + Topes + Penalización por Riesgo)
         kelly_info = calcular_stake_kelly(
             prob_modelo_pct=prob_cal_pct,
             cuota_betplay=cuota,
@@ -339,14 +324,12 @@ def evaluar_valor_esperado(
             "motivo_stake": kelly_info["motivo"],
         })
 
-    # Ordenar priorizando mayor EV calibrado y probabilidad, respetando límite estricto top_n=2
     resultados.sort(key=lambda x: (x["EV_%"], x["Prob_Modelo_%"]), reverse=True)
     return resultados[:top_n]
 
 
-# Bloque de prueba rápida ejecutando directamente este archivo
 if __name__ == "__main__":
-    print("Nucleo Montecarlo v1.0 (Congelado) OK.")
+    print("Nucleo Montecarlo v1.1 (Corregido) OK.")
     datos_ejemplo = pd.DataFrame({
         "fecha": pd.date_range("2026-09-01", periods=8, freq="7D"),
         "deporte": ["FUTBOL"] * 8,
@@ -360,9 +343,7 @@ if __name__ == "__main__":
     probs, meta = simular_futbol_montecarlo(datos_ejemplo, "Millonarios", "America de Cali", linea_total=2.5)
     cuotas_mock = {"Local (1)": 1.85, "1X (Local o Empate)": 1.25, "Over 1.5 Goles": 1.48, "Over 2.5 Goles": 2.15, "Ambos Marcan (SI)": 1.95}
 
-    # Prueba normal
     top_mercados = evaluar_valor_esperado(probs, cuotas_mock, deporte="futbol", banca_cop=1_000_000, dictamen_contexto="RESPALDA")
-    # Prueba veto BLOQUEA (debe devolver [])
     veto_test = evaluar_valor_esperado(probs, cuotas_mock, deporte="futbol", banca_cop=1_000_000, dictamen_contexto="BLOQUEA")
 
     print("Metadatos:", meta)
