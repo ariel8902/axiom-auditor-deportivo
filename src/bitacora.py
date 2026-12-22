@@ -3,8 +3,10 @@ import datetime as dt
 import pathlib
 import re
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 RUTA_CSV = pathlib.Path(__file__).resolve().parent.parent / "historial_picks.csv"
+ZONA_CO = ZoneInfo("America/Bogota")
 
 COLUMNAS = [
     "Fecha",
@@ -21,6 +23,9 @@ COLUMNAS = [
     "Cuota_Cierre",
     "Resultado",
     "Ganancia_Neta",
+    "Marcador_Real",
+    "Margen_vs_Linea",
+    "Lectura_Auditoria",
 ]
 
 
@@ -59,7 +64,7 @@ def registrar_picks_aprobados(
     ver_norm = _normalizar_clave(bloque_aprobadas)
 
     partido = f"{equipo_local} vs {equipo_visita}".strip()
-    ahora = dt.datetime.now()
+    ahora = dt.datetime.now(ZONA_CO)
     fecha_hoy = ahora.strftime("%Y-%m-%d")
     hora_hoy = ahora.strftime("%H:%M")
 
@@ -136,6 +141,9 @@ def registrar_picks_aprobados(
                 "Cuota_Cierre": "",
                 "Resultado": "",
                 "Ganancia_Neta": "",
+                "Marcador_Real": "",
+                "Margen_vs_Linea": "",
+                "Lectura_Auditoria": "",
             })
             existentes.add(clave)
             nuevos += 1

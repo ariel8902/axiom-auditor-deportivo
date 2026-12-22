@@ -1,25 +1,25 @@
 # ==============================================================================
-# MÓDULO 1 (CONGELADO): CAPA DE CALIBRACIÓN POR DEPORTE PARA lector_cuotas.py
+# MÓDULO 1 (CALIBRADO v1.2): CAPA DE CALIBRACIÓN POR DEPORTE PARA lector_cuotas.py
 # Reemplaza la versión anterior de calibrar_proyeccion y calibrar_probabilidad
 # ==============================================================================
 
 PERFILES_DEPORTE = {
     "nba": {
         "modo_total": "relativo",          # Aplica % sobre líneas altas (210 - 245 pts)
-        "max_desviacion_relativa": 0.065,  # 6.5% (≈ 15 pts en línea 231.5)
-        "max_desviacion_margen": 7.5,      # Tope absoluto en hándicap NBA (pts)
-        "peso_mercado_proj": 0.35,         # Anclaje proyección hacia línea BetPlay
-        "peso_mercado_prob": 0.30,         # Shrinkage probabilidad hacia 1/cuota
+        "max_desviacion_relativa": 0.055,  # 5.5% (≈ 12.7 pts en línea 231.5)
+        "max_desviacion_margen": 7.0,      # Tope absoluto en hándicap NBA (pts)
+        "peso_mercado_proj": 0.45,         # Anclaje equilibrado hacia línea BetPlay
+        "peso_mercado_prob": 0.45,         # Shrinkage equilibrado: 55% modelo / 45% cuota
         "piso_prob": 0.05,
         "techo_prob": 0.78,
-        "max_brecha_implicita": 0.15,      # Máx. 15 pts de ventaja sobre cuota
+        "max_brecha_implicita": 0.12,      # Máx. 12 pts de ventaja sobre cuota
     },
     "futbol": {
         "modo_total": "absoluto",          # NUNCA usa % en fútbol (evita ahogar líneas de 1.5 - 3.5 goles)
         "max_desviacion_goles": 0.65,      # Máx. 0.65 goles de separación frente a línea o margen esperado
         "piso_goles": 0.15,                # Aplica SOLO a tipo_mercado == "total" (nunca a "margen")
         "peso_mercado_proj": 0.30,         # Anclaje suave de goles/margen esperados
-        "peso_mercado_prob": 0.30,         # Shrinkage probabilidad hacia 1/cuota
+        "peso_mercado_prob": 0.35,         # Shrinkage suave: 65% modelo / 35% cuota
         "piso_prob": 0.05,
         "techo_prob": 0.76,
         "max_brecha_implicita": 0.14,      # Máx. 14 pts de ventaja sobre cuota
@@ -43,7 +43,7 @@ def calibrar_proyeccion(
 ) -> float:
     """
     Acota proyecciones crudas antes de evaluar Normal (NBA) o Poisson (Fútbol).
-    - En NBA: totales por desviación relativa (6.5%) y márgenes por puntos (7.5).
+    - En NBA: totales por desviación relativa (5.5%) y márgenes por puntos (7.0).
     - En Fútbol: siempre en unidades absolutas de goles (máx. 0.65 goles), sin %.
       El piso_goles (0.15) se aplica ÚNICAMENTE cuando tipo_mercado == "total".
     """

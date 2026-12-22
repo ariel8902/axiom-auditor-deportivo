@@ -278,7 +278,7 @@ def evaluar_valor_esperado(
     resultados = []
     deporte_norm = "nba" if "baloncesto" in deporte.lower() or "nba" in deporte.lower() else "futbol"
     ev_max = 16.0 if deporte_norm == "nba" else 18.0
-    div_max = 20.0 if deporte_norm == "nba" else 25.0
+    div_max = 18.0 if deporte_norm == "nba" else 22.0
 
     for mercado, prob_cruda_pct in probabilidades.items():
         cuota = cuotas_reales.get(mercado)
