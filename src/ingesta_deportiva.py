@@ -531,10 +531,13 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
         if res:
             contexto.setdefault("titulares_previa", []).insert(0, f"[Parte Oficial Verificado] {res}")
 
+    bajas_espn_loc, bajas_espn_vis = [], []
     if "nba" in competicion.lower():
         try:
-            ri = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=10).json()
-            bl, bv = [], []
+            ri = requests.get(
+                "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
+                timeout=10,
+            ).json()
             lt = [t for t in equipo_local.lower().split() if len(t) > 3]
             vt = [t for t in equipo_visita.lower().split() if len(t) > 3]
             for tb in ri.get("injuries", []):
@@ -547,10 +550,7 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                     if st.lower() not in ("out", "doubtful", "questionable"):
                         continue
                     et = f"{ij.get('athlete', {}).get('displayName', 'Jugador')} ({st})"
-                    (bl if el else bv).append(et)
-            if bl or bv:
-                _set_bajas(bl, bv, f"{equipo_local}: {', '.join(bl) or 'Sin bajas'} | {equipo_visita}: {', '.join(bv) or 'Sin bajas'}")
-                return
+                    (bajas_espn_loc if el else bajas_espn_vis).append(et)
         except Exception:
             pass
 
@@ -562,36 +562,58 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                 if ln.strip().startswith("GEMINI_API_KEY="):
                     gk = ln.split("=", 1)[1].strip().strip('"').strip("'")
                     break
-    if not gk:
-        return
 
-    mods = [
-        m["name"].replace("models/", "")
-        for m in requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}", timeout=8).json().get("models", [])
-        if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in m.get("name", "") and "embedding" not in m.get("name", "")
-    ]
-    pr = (
-        f"Fecha {_dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). "
-        "Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves "
-        "bajas_local, bajas_visita y resumen_oficial. "
-        "Cada elemento en bajas_local y bajas_visita debe ser un string con formato exacto: "
-        "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
-        "impacto es alto/medio/bajo segun importancia en rotacion, "
-        "y perfil es ofensivo/defensivo/mixto."
-    )
-    for md in mods[:4]:
-        try:
-            rp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{md}:generateContent?key={gk}",
-                json={"contents": [{"parts": [{"text": pr}]}], "tools": [{"google_search": {}}]},
-                timeout=20,
+    if gk:
+        mods = [
+            m["name"].replace("models/", "")
+            for m in requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}", timeout=8).json().get("models", [])
+            if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in m.get("name", "") and "embedding" not in m.get("name", "")
+        ]
+        if bajas_espn_loc or bajas_espn_vis:
+            pr = (
+                f"Partido NBA: {equipo_local} vs {equipo_visita}. "
+                f"Clasifica el impacto y perfil tactico de estas bajas oficiales de ESPN:\n"
+                f"- {equipo_local}: {', '.join(bajas_espn_loc) or 'Sin bajas'}\n"
+                f"- {equipo_visita}: {', '.join(bajas_espn_vis) or 'Sin bajas'}\n\n"
+                "Responde SOLO JSON con claves bajas_local, bajas_visita y resumen_oficial. "
+                "Cada elemento en bajas_local y bajas_visita debe tener el formato exacto: "
+                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
+                "impacto es alto/medio/bajo (usa 'alto' para estrellas/titulares clave), "
+                "y perfil es ofensivo/defensivo/mixto."
             )
-            if rp.status_code == 200:
-                rw = "".join(x.get("text", "") for x in rp.json().get("candidates", [{}])[0].get("content", {}).get("parts", []))
-                m = re.search(r"\{.*\}", rw, flags=re.DOTALL)
-                if m:
-                    d = _json.loads(m.group(0))
-                    _set_bajas([str(x) for x in d.get("bajas_local", []) if x], [str(x) for x in d.get("bajas_visita", []) if x], str(d.get("resumen_oficial", "")))
-                    return
-        except Exception:
-            continue
+            payload_base = {"contents": [{"parts": [{"text": pr}]}]}
+        else:
+            pr = (
+                f"Fecha {_dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). "
+                "Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves "
+                "bajas_local, bajas_visita y resumen_oficial. "
+                "Cada elemento en bajas_local y bajas_visita debe ser un string con formato exacto: "
+                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
+                "impacto es alto/medio/bajo segun importancia en rotacion, "
+                "y perfil es ofensivo/defensivo/mixto."
+            )
+            payload_base = {"contents": [{"parts": [{"text": pr}]}], "tools": [{"google_search": {}}]}
+
+        for md in mods[:4]:
+            try:
+                rp = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{md}:generateContent?key={gk}",
+                    json=payload_base,
+                    timeout=20,
+                )
+                if rp.status_code == 200:
+                    rw = "".join(x.get("text", "") for x in rp.json().get("candidates", [{}])[0].get("content", {}).get("parts", []))
+                    m = re.search(r"\{.*\}", rw, flags=re.DOTALL)
+                    if m:
+                        d = _json.loads(m.group(0))
+                        _set_bajas([str(x) for x in d.get("bajas_local", []) if x], [str(x) for x in d.get("bajas_visita", []) if x], str(d.get("resumen_oficial", "")))
+                        return
+            except Exception:
+                continue
+
+    if bajas_espn_loc or bajas_espn_vis:
+        _set_bajas(
+            bajas_espn_loc,
+            bajas_espn_vis,
+            f"{equipo_local}: {', '.join(bajas_espn_loc) or 'Sin bajas'} | {equipo_visita}: {', '.join(bajas_espn_vis) or 'Sin bajas'}",
+        )
