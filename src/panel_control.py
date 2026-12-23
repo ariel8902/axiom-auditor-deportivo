@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import io
 import json
 import os
@@ -9,6 +9,8 @@ import pandas as pd
 import requests
 import streamlit as st
 from PIL import Image, ImageGrab
+
+ZONA_CO = timezone(timedelta(hours=-5))
 
 
 def _cargar_env_local() -> None:
@@ -199,7 +201,7 @@ def _sincronizar_picks_google_sheets(
         return 0, "NO OPERAR (0 picks aprobados; bitácora limpia)"
 
     origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-    ahora = datetime.now()
+    ahora = datetime.now(ZONA_CO)
     fecha_txt = ahora.strftime("%d/%m/%Y")
     hora_txt = ahora.strftime("%H:%M")
     partido_txt = f"{equipo_local} vs {equipo_visita}"
@@ -902,7 +904,7 @@ if "ultimo_resultado_sim" not in st.session_state:
     st.session_state["ultimo_resultado_sim"] = {}
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
-fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now()).strftime("%Y-%m-%d")
+fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now(ZONA_CO)).strftime("%Y-%m-%d")
 clave_parte_fecha = f"{clave_partido}|{fecha_partido_txt}"
 
 # ==============================================================================
