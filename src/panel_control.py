@@ -747,7 +747,8 @@ def _enriquecer_tabla_con_kelly(
         ev_maximo = 18.0
         div_maxima = 25.0
 
-    max_picks_partido = 2 if (es_b2i and es_nba) else 1
+    # Permite hasta 2 picks independientes por partido en ambos modos y deportes
+    max_picks_partido = 2
     permitir_misma_familia = False
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -854,7 +855,7 @@ with st.sidebar:
         value=100000,
         step=10000,
     )
-    st.caption("AXIOM v2.2 | Fútbol: Prob>=65%, Cuota>=1.50 | NBA: Prob>=66.5%, Cuota 1.45-1.64 (sin Over>=1.65) | Máx 1 pick único/partido.")
+    st.caption("AXIOM v2.2 | Fútbol: Prob>=65%, Cuota>=1.50 | NBA: Prob>=66.5%, Cuota 1.45-1.64 (sin Over>=1.65) | Máx 2 picks indep./partido.")
 
     st.divider()
     modo_perfil = st.radio(
@@ -866,10 +867,10 @@ with st.sidebar:
     if "AXIOM_Quant" in modo_perfil:
         st.caption(
             "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=62.5% | 3.0%<=EV<=16.0% | Div<=20 pts | "
-            "Máx 2 picks independientes NBA (1 Fútbol) (No duplica en Google Sheets)."
+            "Máx 2 picks independientes/partido (No duplica en Google Sheets)."
         )
     else:
-        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Stake redondeado a $500.")
+        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Máx 2 picks indep. | Stake redondeado a $500.")
 
     st.divider()
     st.header("Base de Datos ESPN")
