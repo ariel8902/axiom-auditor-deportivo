@@ -59,6 +59,62 @@ def _extraer_lineas_referencia_nba(cuotas_betplay: Dict[str, float]) -> Tuple[An
     return linea_total, handicap_local
 
 
+def _calcular_impacto_bajas_nba(bajas: List[Any]) -> Tuple[float, float]:
+    """
+    Calcula impacto real de las bajas NBA en dos vías:
+    - pen_ataque: descuento al ataque propio (bajas ofensivas / generales)
+    - boost_rival: aumento a los puntos del rival (bajas defensivas clave)
+    """
+    pen_ataque = 0.0
+    boost_rival = 0.0
+
+    for b in (bajas or []):
+        txt = str(b).lower()
+        # Solo contar jugadores confirmados OUT / baja / duda
+        es_duda = any(k in txt for k in ("questionable", "doubtful", "gtd", "duda", "probable"))
+        es_out = any(k in txt for k in ("out", "baja", "lesion", "injured", "fuera"))
+        if not es_out and not es_duda:
+            continue
+
+        factor_disponibilidad = 0.35 if (es_duda and not es_out) else 1.0
+
+        # Clasificar impacto por texto o metadatos dict
+        if isinstance(b, dict):
+            imp = str(b.get("impacto", "")).lower()
+            perfil = str(b.get("perfil", b.get("rol", b.get("posicion", "")))).lower()
+        else:
+            imp = txt
+            perfil = txt
+
+        if any(k in imp for k in ("alto", "alta", "estrella", "star", "clave", "all-star", "mvp")):
+            peso_base = 0.032
+        elif any(k in imp for k in ("medio", "media", "rotacion", "rotación", "titular")):
+            peso_base = 0.014
+        elif any(k in imp for k in ("bajo", "baja", "banca", "bench", "reserva", "suplente")):
+            peso_base = 0.003
+        else:
+            peso_base = 0.009
+
+        peso = peso_base * factor_disponibilidad
+
+        es_defensivo = any(k in perfil for k in ("defens", "pivot", "pívot", "center", "protector", "rim", "bloqueo"))
+        es_ofensivo = any(k in perfil for k in ("ofens", "anotad", "scorer", "playmaker", "base", "creador", "pg", "sg"))
+
+        if es_defensivo and not es_ofensivo:
+            # Baja defensiva: castiga menos el ataque propio y abre más el aro al rival
+            pen_ataque += peso * 0.35
+            boost_rival += peso * 0.65
+        elif es_ofensivo and not es_defensivo:
+            # Baja ofensiva: castiga fuerte el ataque propio
+            pen_ataque += peso
+        else:
+            # Perfil mixto / sin etiqueta clara
+            pen_ataque += peso * 0.80
+            boost_rival += peso * 0.20
+
+    return min(0.12, pen_ataque), min(0.08, boost_rival)
+
+
 def _simular_nba(
     datos_local: Dict[str, Any],
     datos_visita: Dict[str, Any],
@@ -85,12 +141,11 @@ def _simular_nba(
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", [])
     bajas_vis = inteligencia.get("visita", {}).get("bajas", [])
-    # Penalización suavizada para no inflar Unders con jugadores de banca
-    penalizacion_loc = min(0.045, 0.008 * sum(1 for b in bajas_loc if "out" in str(b).lower()))
-    penalizacion_vis = min(0.045, 0.008 * sum(1 for b in bajas_vis if "out" in str(b).lower()))
+    pen_ataque_loc, boost_rival_desde_loc = _calcular_impacto_bajas_nba(bajas_loc)
+    pen_ataque_vis, boost_rival_desde_vis = _calcular_impacto_bajas_nba(bajas_vis)
 
-    pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - penalizacion_loc)
-    pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - penalizacion_vis)
+    pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - pen_ataque_loc) * (1.0 + boost_rival_desde_vis)
+    pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - pen_ataque_vis) * (1.0 + boost_rival_desde_loc)
 
     linea_total_ref, handicap_loc_ref = _extraer_lineas_referencia_nba(cuotas_betplay)
     total_calibrado = calibrar_proyeccion(
@@ -232,6 +287,10 @@ def _simular_nba(
         "pts_esperados_visita": round(pts_esp_vis, 1),
         "total_proyectado": round(pts_esp_loc + pts_esp_vis, 1),
         "spread_proyectado_local": round(pts_esp_vis - pts_esp_loc, 1),
+        "pen_ataque_loc_%": round(pen_ataque_loc * 100, 2),
+        "pen_ataque_vis_%": round(pen_ataque_vis * 100, 2),
+        "boost_rival_por_def_loc_%": round(boost_rival_desde_loc * 100, 2),
+        "boost_rival_por_def_vis_%": round(boost_rival_desde_vis * 100, 2),
     }
     return tabla, meta
 
