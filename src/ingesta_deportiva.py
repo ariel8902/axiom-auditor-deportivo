@@ -570,7 +570,15 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
         for m in requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}", timeout=8).json().get("models", [])
         if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in m.get("name", "") and "embedding" not in m.get("name", "")
     ]
-    pr = f"Fecha {_dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves bajas_local, bajas_visita y resumen_oficial."
+    pr = (
+        f"Fecha {_dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). "
+        "Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves "
+        "bajas_local, bajas_visita y resumen_oficial. "
+        "Cada elemento en bajas_local y bajas_visita debe ser un string con formato exacto: "
+        "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
+        "impacto es alto/medio/bajo segun importancia en rotacion, "
+        "y perfil es ofensivo/defensivo/mixto."
+    )
     for md in mods[:4]:
         try:
             rp = requests.post(
