@@ -557,7 +557,7 @@ def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_loc
 
 
 def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
-    """Empareja Over<->Under, Más de<->Menos de, Ambos SI<->NO y Ganador Local<->Visita para devigging."""
+    """Empareja Over<->Under, Más de<->Menos de, spreads opuestos, Ambos SI<->NO y Ganador Local<->Visita."""
     if not cuotas_leidas:
         return None
     m = str(mercado or "").strip()
@@ -580,6 +580,18 @@ def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, 
         clave_op = re.sub(r"\bm[aá]s de\b", "Menos de", m, flags=re.IGNORECASE)
     elif "menos de" in m_low:
         clave_op = re.sub(r"\bmenos de\b", "Más de", m, flags=re.IGNORECASE)
+    else:
+        m_sp = re.match(r"^(.+?)\s+([+-])(\d+(?:\.\d+)?)$", m)
+        if m_sp:
+            eq_txt, signo, linea_txt = m_sp.group(1).strip(), m_sp.group(2), m_sp.group(3)
+            signo_op = "+" if signo == "-" else "-"
+            eq_low = eq_txt.lower()
+            loc_low = equipo_local.strip().lower()
+            vis_low = equipo_visita.strip().lower()
+            if loc_low in eq_low or eq_low in loc_low:
+                clave_op = f"{equipo_visita} {signo_op}{linea_txt}"
+            elif vis_low in eq_low or eq_low in vis_low:
+                clave_op = f"{equipo_local} {signo_op}{linea_txt}"
 
     if clave_op:
         val = _a_float_seguro(
@@ -948,6 +960,12 @@ def _enriquecer_tabla_con_kelly(
     return tabla_con_stake
 
 
+def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
+    st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
+    st.session_state.get("ultimo_resultado_sim", {}).pop(clave_partido_actual, None)
+    st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
+
+
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
 st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.4)")
 
@@ -979,7 +997,7 @@ with st.sidebar:
 
     st.divider()
     st.header("Base de Datos ESPN")
-    if st.button("Sincronizar 14 Ligas (ESPN)", use_container_width=True):
+    if st.button("Sincronizar 14 Ligas (ESPN)", width="stretch"):
         with st.spinner("Descargando estadísticas oficiales..."):
             df_sync = sincronizar_todas_las_ligas()
             st.success(f"Sincronizados {len(df_sync)} equipos.")
@@ -1037,10 +1055,12 @@ with st.expander("Ajustes Tácticos Opcionales (si deseas mover ataque/defensa a
     aj_atq_vis = a3.number_input("Ataque Visita %", value=_a_float_seguro(intel.get("ajuste_ataque_visita") if intel else None, 0.0), step=1.0)
     aj_def_vis = a4.number_input("Defensa Visita %", value=_a_float_seguro(intel.get("ajuste_defensa_visita") if intel else None, 0.0), step=1.0)
 
-if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_container_width=True):
+if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width="stretch"):
     if not cuotas_manuales:
         st.error("Primero pega al menos una cuota válida con decimales (ej. 1.85) en el cuadro de texto.")
         st.stop()
+
+    _axiom_reset_partido(clave_partido, clave_parte_fecha)
 
     with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
@@ -1098,7 +1118,6 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_c
                 "def_vis": aj_def_vis,
             },
         }
-        st.session_state["ultimo_resultado_sim"].pop(clave_partido, None)
 
 filtro_res = st.session_state["filtro_cuantitativo_map"].get(clave_partido)
 picks_candidatos_activos = []
@@ -1120,7 +1139,7 @@ if filtro_res:
         f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
         f"Filtro activo: **{modo_perfil}**"
     )
-    st.dataframe(pd.DataFrame(tabla_pre_kelly), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
 
     if picks_candidatos_activos:
         cand = picks_candidatos_activos[0]
@@ -1153,7 +1172,7 @@ elif not picks_candidatos_activos:
     st.caption("Paso 2 omitido automáticamente porque ningún mercado aprobó el filtro cuantitativo en el modo activo.")
 else:
     forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
-    if st.button("🔍 2. Consultar Parte Oficial en Aleia", type="primary", use_container_width=True):
+    if st.button("🔍 2. Consultar Parte Oficial en Aleia", type="primary", width="stretch"):
         with st.spinner("Aleia verificando calendario oficial, sede y parte médico por equipo..."):
             deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
             res_parte = consultar_parte_oficial_aleia(
@@ -1240,7 +1259,7 @@ if filtro_res and picks_candidatos_activos:
     ejecutar_auditoria = st.button(
         "⚖️ 3. Emitir Veredicto Final (Auditar con Parte Oficial)",
         type="primary",
-        use_container_width=True,
+        width="stretch",
     )
 
     if ejecutar_auditoria:
@@ -1458,7 +1477,7 @@ if res_sim:
 # ==============================================================================
 st.divider()
 with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIOM)", expanded=False):
-    if st.button("🔄 Actualizar Bitácora desde Google Drive", use_container_width=True):
+    if st.button("🔄 Actualizar Bitácora desde Google Drive", width="stretch"):
         with st.spinner("Consultando Bitacora_AXIOM en Google Sheets..."):
             df_gs, msg_gs = _leer_bitacora_google_sheets()
             if df_gs is not None and not df_gs.empty:
@@ -1498,7 +1517,7 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
             key=f"radio_res_{idx_sel}_{fila_sel.get('Fecha', '')}_{fila_sel.get('Hora', '')}",
         )
 
-        if st.button("💾 Guardar Resultado en Google Sheets", type="primary", use_container_width=True):
+        if st.button("💾 Guardar Resultado en Google Sheets", type="primary", width="stretch"):
             with st.spinner("Actualizando celda Resultado en Bitacora_AXIOM..."):
                 ok_u, msg_u = _actualizar_resultado_google_sheets(
                     fecha=fila_sel.get("Fecha", ""),
@@ -1517,10 +1536,4 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
                     st.error(f"Error al actualizar: {msg_u}")
 
         st.divider()
-        st.dataframe(df_vista, use_container_width=True, hide_index=True)
-
-
-def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
-    st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
-    st.session_state.get("ultimo_resultado_sim", {}).pop(clave_partido_actual, None)
-    st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
+        st.dataframe(df_vista, width="stretch", hide_index=True)
