@@ -63,6 +63,21 @@ from consejo_ia import (
 )
 
 
+def _a_float_seguro(valor, default=None):
+    if valor is None or isinstance(valor, bool):
+        return default
+    if isinstance(valor, (int, float)):
+        return default if valor != valor else float(valor)
+    texto = str(valor).strip().replace(",", ".")
+    if not texto or texto.lower() in {"none", "nan", "null", "n/a", "-"}:
+        return default
+    try:
+        num = float(texto)
+        return default if num != num else num
+    except (TypeError, ValueError):
+        return default
+
+
 def _es_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
     return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga"))
@@ -75,9 +90,10 @@ def _es_mercado_over(mercado: str) -> bool:
 
 def _redondear_stake_cop(monto: float, paso: int = 500, minimo: int = 1000) -> int:
     """Redondea el stake a múltiplos cerrados (ej. $500 COP) para evitar montos atípicos en BetPlay."""
-    if not monto or monto <= 0:
+    monto_num = _a_float_seguro(monto, 0.0)
+    if monto_num <= 0:
         return 0
-    redondeado = int(round(float(monto) / paso) * paso)
+    redondeado = int(round(monto_num / paso) * paso)
     return max(minimo, redondeado)
 
 
@@ -189,7 +205,7 @@ def _sincronizar_picks_google_sheets(
     if "BLOQUEA" in dict_up or "RECHAZA" in dict_up or "DESACUERDO" in dict_up or "NO OPERAR" in dict_up:
         return 0, "NO OPERAR / BLOQUEADO (bitácora limpia, sin registro)"
 
-    filas_aprobadas = [f for f in tabla_final if float(f.get("Stake_%", 0) or 0) > 0]
+    filas_aprobadas = [f for f in tabla_final if (_a_float_seguro(f.get("Stake_%"), 0.0)) > 0]
     if not filas_aprobadas:
         return 0, "NO OPERAR (0 picks aprobados; bitácora limpia)"
 
@@ -302,12 +318,9 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
                 data = data["cuotas"]
             out_j = {}
             for k, v in data.items():
-                try:
-                    val = float(str(v).replace(",", "."))
-                    if 1.01 < val <= 35.0:
-                        out_j[str(k).strip()] = val
-                except Exception:
-                    pass
+                val = _a_float_seguro(v)
+                if val is not None and 1.01 < val <= 35.0:
+                    out_j[str(k).strip()] = val
             if out_j:
                 return out_j
         except Exception:
@@ -324,12 +337,9 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
             clave = m.group(1).strip()
             if clave.isdigit():
                 continue
-            try:
-                cuota = float(m.group(2).replace(",", "."))
-                if 1.01 < cuota <= 35.0 and clave:
-                    out[clave] = cuota
-            except Exception:
-                pass
+            cuota = _a_float_seguro(m.group(2))
+            if cuota is not None and 1.01 < cuota <= 35.0 and clave:
+                out[clave] = cuota
 
     if out:
         return out
@@ -352,12 +362,9 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
             continue
         if re.match(r"^\d+[.,]\d{1,3}$", ln):
             if etiqueta_pendiente:
-                try:
-                    cuota = float(ln.replace(",", "."))
-                    if 1.01 < cuota <= 35.0:
-                        out[etiqueta_pendiente] = cuota
-                except Exception:
-                    pass
+                cuota = _a_float_seguro(ln)
+                if cuota is not None and 1.01 < cuota <= 35.0:
+                    out[etiqueta_pendiente] = cuota
                 etiqueta_pendiente = None
         else:
             if ln.lower() not in titulos_ignorar:
@@ -509,19 +516,19 @@ def _extraer_linea_limpia(mercado: str) -> float:
     if not tiene_linea:
         return 0.0
     match = re.search(r"[-+]?\d*\.?\d+", m)
-    return float(match.group()) if match else 0.0
+    return _a_float_seguro(match.group(), 0.0) if match else 0.0
 
 
 def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
     if not cuotas_leidas:
         return None
     if mercado in cuotas_leidas:
-        return float(cuotas_leidas[mercado])
+        return _a_float_seguro(cuotas_leidas[mercado])
 
     m_low = str(mercado).strip().lower()
     for k, v in cuotas_leidas.items():
         if str(k).strip().lower() == m_low:
-            return float(v)
+            return _a_float_seguro(v)
 
     loc_low = equipo_local.strip().lower()
     vis_low = equipo_visita.strip().lower()
@@ -532,21 +539,21 @@ def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_loc
         for k, v in cuotas_leidas.items():
             kl = str(k).strip().lower()
             if kl in ("ganador local (incl. prórroga)", "ganador local (incl. prorroga)", "ganador local", "local (1)", "1", loc_low, ap_loc):
-                return float(v)
+                return _a_float_seguro(v)
             if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
                 b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
             ) and ("local" in kl or loc_low in kl or (ap_loc and ap_loc in kl)):
-                return float(v)
+                return _a_float_seguro(v)
 
     if "ganador visita" in m_low:
         for k, v in cuotas_leidas.items():
             kl = str(k).strip().lower()
             if kl in ("ganador visita (incl. prórroga)", "ganador visita (incl. prorroga)", "ganador visita", "visita (2)", "2", vis_low, ap_vis):
-                return float(v)
+                return _a_float_seguro(v)
             if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
                 b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
             ) and ("visita" in kl or vis_low in kl or (ap_vis and ap_vis in kl)):
-                return float(v)
+                return _a_float_seguro(v)
 
     return None
 
@@ -577,10 +584,39 @@ def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, 
         clave_op = re.sub(r"\bmenos de\b", "Más de", m, flags=re.IGNORECASE)
 
     if clave_op:
-        val = _buscar_cuota_mercado_flexible(clave_op, cuotas_leidas, equipo_local, equipo_visita)
+        val = _a_float_seguro(
+            _buscar_cuota_mercado_flexible(clave_op, cuotas_leidas, equipo_local, equipo_visita)
+        )
         if val is not None and val > 1.0:
             return val
     return None
+
+
+def _aplicar_calibracion_segura(
+    fila_norm: dict,
+    cuota_f: float,
+    cuota_op: float | None,
+    prob_base: float,
+    deporte_norm: str,
+) -> None:
+    fila_norm.setdefault("Prob_Cruda_%", prob_base)
+    res_cal = calibrar_probabilidad(
+        prob_modelo_cruda=prob_base,
+        cuota_betplay=cuota_f,
+        deporte=deporte_norm,
+        cuota_opuesta=cuota_op,
+    )
+    if isinstance(res_cal, (tuple, list)) and len(res_cal) == 4:
+        p_cal, p_imp, c_justa, ev_d = res_cal
+        fila_norm["Cuota_BetPlay"] = round(cuota_f, 2)
+        if _a_float_seguro(c_justa) is not None:
+            fila_norm["Cuota_Justa"] = c_justa
+        if _a_float_seguro(p_cal) is not None:
+            fila_norm["Prob_Modelo_%"] = p_cal
+        if _a_float_seguro(p_imp) is not None:
+            fila_norm["Prob_Implicita_%"] = p_imp
+        if _a_float_seguro(ev_d) is not None:
+            fila_norm["EV_%"] = ev_d
 
 
 def _completar_cuotas_faltantes_en_tabla(
@@ -597,32 +633,34 @@ def _completar_cuotas_faltantes_en_tabla(
         if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
             continue
 
-        cuota_actual = fila_norm.get("Cuota_BetPlay")
-        sin_cuota = cuota_actual in ("", None, 0, 0.0) or (isinstance(cuota_actual, float) and pd.isna(cuota_actual))
+        cuota_actual = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
+        sin_cuota = cuota_actual is None or cuota_actual <= 0.0
 
-        if sin_cuota and fila_norm.get("Prob_Modelo_%") not in ("", None):
-            cuota_encontrada = _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
+        prob_raw = fila_norm.get("Prob_Cruda%", fila_norm.get("Prob_Modelo_%"))
+        prob_base = _a_float_seguro(prob_raw)
+
+        if sin_cuota and prob_base is not None:
+            cuota_encontrada = _a_float_seguro(
+                _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
+            )
             if cuota_encontrada is not None and cuota_encontrada > 1.0:
-                cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
-                prob_base = float(fila_norm.get("Prob_Cruda_%", fila_norm["Prob_Modelo_%"]))
-                fila_norm.setdefault("Prob_Cruda_%", prob_base)
-                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
-                    prob_modelo_cruda=prob_base,
-                    cuota_betplay=cuota_encontrada,
-                    deporte=deporte_norm,
-                    cuota_opuesta=cuota_op,
+                cuota_op = _a_float_seguro(
+                    _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
                 )
-                fila_norm["Cuota_BetPlay"] = round(cuota_encontrada, 2)
-                fila_norm["Cuota_Justa"] = c_justa
-                fila_norm["Prob_Modelo_%"] = p_cal
-                fila_norm["Prob_Implicita_%"] = p_imp
-                fila_norm["EV_%"] = ev_d
+                _aplicar_calibracion_segura(
+                    fila_norm=fila_norm,
+                    cuota_f=cuota_encontrada,
+                    cuota_op=cuota_op,
+                    prob_base=prob_base,
+                    deporte_norm=deporte_norm,
+                )
 
-        cuota_val = fila_norm.get("Cuota_BetPlay", "")
-        if fila_norm.get("Prob_Implicita_%") in ("", None, 0, 0.0):
+        cuota_val = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
+        prob_imp_actual = _a_float_seguro(fila_norm.get("Prob_Implicita_%"))
+        if prob_imp_actual is None or prob_imp_actual <= 0.0:
             fila_norm["Prob_Implicita_%"] = (
-                round(100.0 / float(cuota_val), 2)
-                if cuota_val not in ("", None, 0, 0.0) and not (isinstance(cuota_val, float) and pd.isna(cuota_val))
+                round(100.0 / cuota_val, 2)
+                if cuota_val is not None and cuota_val > 0.0
                 else 0.0
             )
         equipo_ref = (
@@ -634,7 +672,7 @@ def _completar_cuotas_faltantes_en_tabla(
         fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
         tabla_out.append(fila_norm)
 
-    tabla_out.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
+    tabla_out.sort(key=lambda x: _a_float_seguro(x.get("EV_%"), -999.0), reverse=True)
     return tabla_out
 
 
@@ -686,27 +724,26 @@ def _construir_tabla_calibrada(
                 continue
 
             fila_norm = dict(f)
-            cuota_val = fila_norm.get("Cuota_BetPlay")
-            if cuota_val in ("", None, 0, 0.0):
-                cuota_val = _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
-
-            # Recalibración explícita con perfil de deporte correcto y devigging real
-            if cuota_val not in ("", None, 0, 0.0) and float(cuota_val) > 1.0:
-                cuota_f = float(cuota_val)
-                cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
-                prob_base = float(fila_norm.get("Prob_Cruda_%", fila_norm["Prob_Modelo_%"]))
-                fila_norm.setdefault("Prob_Cruda_%", prob_base)
-                p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
-                    prob_modelo_cruda=prob_base,
-                    cuota_betplay=cuota_f,
-                    deporte=deporte_norm,
-                    cuota_opuesta=cuota_op,
+            cuota_f = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
+            if cuota_f is None or cuota_f <= 0.0:
+                cuota_f = _a_float_seguro(
+                    _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
                 )
-                fila_norm["Cuota_BetPlay"] = round(cuota_f, 2)
-                fila_norm["Cuota_Justa"] = c_justa
-                fila_norm["Prob_Modelo_%"] = p_cal
-                fila_norm["Prob_Implicita_%"] = p_imp
-                fila_norm["EV_%"] = ev_d
+
+            if cuota_f is not None and cuota_f > 1.0:
+                cuota_op = _a_float_seguro(
+                    _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
+                )
+                prob_raw = fila_norm.get("Prob_Cruda%", fila_norm.get("Prob_Modelo_%"))
+                prob_base = _a_float_seguro(prob_raw)
+                if prob_base is not None:
+                    _aplicar_calibracion_segura(
+                        fila_norm=fila_norm,
+                        cuota_f=cuota_f,
+                        cuota_op=cuota_op,
+                        prob_base=prob_base,
+                        deporte_norm=deporte_norm,
+                    )
 
             tabla_lista.append(fila_norm)
 
@@ -716,6 +753,10 @@ def _construir_tabla_calibrada(
 
     tabla = []
     for mercado, cuota in cuotas_leidas.items():
+        cuota_f = _a_float_seguro(cuota)
+        if cuota_f is None or cuota_f <= 1.0:
+            continue
+
         prob_cruda = probs_base.get(mercado)
         if prob_cruda is None:
             for k_p, v_p in probs_base.items():
@@ -723,16 +764,19 @@ def _construir_tabla_calibrada(
                     prob_cruda = v_p
                     break
 
-        if prob_cruda is None:
+        prob_num = _a_float_seguro(prob_cruda)
+        if prob_num is None:
             continue
 
         if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
             continue
 
-        cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
+        cuota_op = _a_float_seguro(
+            _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
+        )
         prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
-            prob_modelo_cruda=prob_cruda,
-            cuota_betplay=cuota,
+            prob_modelo_cruda=prob_num,
+            cuota_betplay=cuota_f,
             deporte=deporte_norm,
             cuota_opuesta=cuota_op,
         )
@@ -747,15 +791,15 @@ def _construir_tabla_calibrada(
             "Equipo": equipo_ref,
             "Mercado": mercado,
             "Linea": _extraer_linea_limpia(mercado),
-            "Cuota_BetPlay": round(float(cuota), 2),
+            "Cuota_BetPlay": round(cuota_f, 2),
             "Cuota_Justa": cuota_justa,
-            "Prob_Cruda_%": round(float(prob_cruda) * 100.0 if float(prob_cruda) <= 1.0 else float(prob_cruda), 2),
+            "Prob_Cruda_%": round(prob_num * 100.0 if prob_num <= 1.0 else prob_num, 2),
             "Prob_Modelo_%": prob_cal_pct,
             "Prob_Implicita_%": prob_imp_pct,
             "EV_%": ev_pct,
         })
 
-    tabla.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
+    tabla.sort(key=lambda x: _a_float_seguro(x.get("EV_%"), -999.0), reverse=True)
     return tabla
 
 
@@ -763,7 +807,6 @@ def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -
     aud_up = (texto_auditoria or "").upper()
     ver_up = (texto_veredicto or "").upper()
 
-    # 1. Buscar primero el formato explícito del Consejo: DICTAMEN_CONTEXTO: ...
     m_dict = re.search(
         r"\*{0,2}DICTAMEN_CONTEXTO\s*:\*{0,2}\s*\*{0,2}(DESACUERDO|BLOQUEA|RECHAZA|RESPALDA\s+CON\s+RIESGO|RESPALDA)\*{0,2}",
         aud_up,
@@ -786,11 +829,9 @@ def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -
     else:
         dictamen = "RESPALDA"
 
-    # 2. Fail-closed: si el veredicto del Juez contiene "NO OPERAR" (en negrita o suelto), bloquea
     if re.search(r"\bNO\s+OPERAR\b", ver_up):
         dictamen = "BLOQUEA"
 
-    # 3. Confianza tolerando asteriscos de markdown (*Confianza:* Alta / **Confianza:** Alta)
     m_conf = re.search(
         r"\*{0,2}CONFIANZA\s*:\*{0,2}\s*\*{0,2}(MEDIA[-\s]ALTA|ALTA|MEDIA|BAJA)\*{0,2}",
         ver_up,
@@ -825,17 +866,16 @@ def _enriquecer_tabla_con_kelly(
         ev_maximo = 18.0
         div_maxima = 25.0
 
-    # Alineado con consejo_ia.py v2.4: 2 solo en AXIOM_Quant NBA, 1 en el resto
     max_picks_partido = 2 if (es_b2i and es_nba) else 1
     permitir_misma_familia = False
 
     def _clave_orden_pick(i: int) -> tuple:
         fila = tabla_completa[i]
-        prob = round(float(fila.get("Prob_Modelo_%", 0.0) or 0.0), 4)
-        ev = round(float(fila.get("EV_%", -999.0) or -999.0), 4)
+        prob = round(_a_float_seguro(fila.get("Prob_Modelo_%"), 0.0), 4)
+        ev = round(_a_float_seguro(fila.get("EV_%"), -999.0), 4)
         estabilidad = _prioridad_estabilidad_mercado(fila.get("Mercado", ""))
-        cuota_bp = float(fila.get("Cuota_BetPlay", 0.0) or 0.0)
-        cuota_jt = float(fila.get("Cuota_Justa", cuota_bp) or cuota_bp)
+        cuota_bp = _a_float_seguro(fila.get("Cuota_BetPlay"), 0.0)
+        cuota_jt = _a_float_seguro(fila.get("Cuota_Justa"), cuota_bp)
         holgura_cuota = round(cuota_bp - cuota_jt, 4)
         return (prob, ev, estabilidad, holgura_cuota)
 
@@ -852,10 +892,11 @@ def _enriquecer_tabla_con_kelly(
     for idx in indices_ordenados:
         fila_out = tabla_con_stake[idx]
         mercado_txt = str(fila_out.get("Mercado", ""))
-        cuota_val = float(fila_out["Cuota_BetPlay"]) if fila_out.get("Cuota_BetPlay") not in ("", None) else 0.0
-        ev_val = float(fila_out["EV_%"]) if fila_out.get("EV_%") not in ("", None) else -1.0
-        prob_mod = float(fila_out.get("Prob_Modelo_%", 0.0))
-        prob_imp = float(fila_out.get("Prob_Implicita_%", round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0))
+        cuota_val = _a_float_seguro(fila_out.get("Cuota_BetPlay"), 0.0)
+        ev_val = _a_float_seguro(fila_out.get("EV_%"), -1.0)
+        prob_mod = _a_float_seguro(fila_out.get("Prob_Modelo_%"), 0.0)
+        prob_imp_raw = _a_float_seguro(fila_out.get("Prob_Implicita_%"))
+        prob_imp = prob_imp_raw if prob_imp_raw is not None else (round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0)
         familia_mkt = _familia_mercado_independiente(mercado_txt)
 
         div = abs(prob_mod - prob_imp)
@@ -1005,10 +1046,10 @@ cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 intel = st.session_state["intel"].get(clave_partido)
 with st.expander("Ajustes Tácticos Opcionales (si deseas mover ataque/defensa antes de simular)", expanded=False):
     a1, a2, a3, a4 = st.columns(4)
-    aj_atq_loc = a1.number_input("Ataque Local %", value=float(intel["ajuste_ataque_local"]) if intel else 0.0, step=1.0)
-    aj_def_loc = a2.number_input("Defensa Local %", value=float(intel["ajuste_defensa_local"]) if intel else 0.0, step=1.0)
-    aj_atq_vis = a3.number_input("Ataque Visita %", value=float(intel["ajuste_ataque_visita"]) if intel else 0.0, step=1.0)
-    aj_def_vis = a4.number_input("Defensa Visita %", value=float(intel["ajuste_defensa_visita"]) if intel else 0.0, step=1.0)
+    aj_atq_loc = a1.number_input("Ataque Local %", value=_a_float_seguro(intel.get("ajuste_ataque_local") if intel else None, 0.0), step=1.0)
+    aj_def_loc = a2.number_input("Defensa Local %", value=_a_float_seguro(intel.get("ajuste_defensa_local") if intel else None, 0.0), step=1.0)
+    aj_atq_vis = a3.number_input("Ataque Visita %", value=_a_float_seguro(intel.get("ajuste_ataque_visita") if intel else None, 0.0), step=1.0)
+    aj_def_vis = a4.number_input("Defensa Visita %", value=_a_float_seguro(intel.get("ajuste_defensa_visita") if intel else None, 0.0), step=1.0)
 
 if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_container_width=True):
     if not cuotas_manuales:
@@ -1021,10 +1062,10 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_c
             st.session_state["intel"][clave_partido] = intel
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
-            aj_atq_loc = float(intel.get("ajuste_ataque_local", 0.0))
-            aj_def_loc = float(intel.get("ajuste_defensa_local", 0.0))
-            aj_atq_vis = float(intel.get("ajuste_ataque_visita", 0.0))
-            aj_def_vis = float(intel.get("ajuste_defensa_visita", 0.0))
+            aj_atq_loc = _a_float_seguro(intel.get("ajuste_ataque_local"), 0.0)
+            aj_def_loc = _a_float_seguro(intel.get("ajuste_defensa_local"), 0.0)
+            aj_atq_vis = _a_float_seguro(intel.get("ajuste_ataque_visita"), 0.0)
+            aj_def_vis = _a_float_seguro(intel.get("ajuste_defensa_visita"), 0.0)
 
         cuotas_leidas = _normalizar_nombres_cuotas(
             dict(cuotas_manuales),
@@ -1086,7 +1127,7 @@ if filtro_res:
         competicion=comp_sel,
         modo_perfil=modo_perfil,
     )
-    picks_candidatos_activos = [r for r in tabla_pre_kelly if float(r.get("Stake_%", 0) or 0) > 0]
+    picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
     st.success(
         f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
@@ -1224,7 +1265,6 @@ if filtro_res and picks_candidatos_activos:
         tabla_para_auditar = filtro_res["tabla_completa"]
         meta_para_auditar = filtro_res["meta"]
 
-        # Re-simular preservando los ajustes manuales del Paso 1 si Aleia reportó bajas nuevas
         if resim_atq_loc != 0.0 or resim_atq_vis != 0.0:
             with st.spinner("Re-simulando Monte Carlo con el ajuste de bajas de Aleia..."):
                 row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
@@ -1239,10 +1279,10 @@ if filtro_res and picks_candidatos_activos:
                     datos_visita=row_vis,
                     inteligencia=intel_base,
                     cuotas_betplay=filtro_res["cuotas_leidas"],
-                    ajuste_ataque_local=float(aj_base.get("atq_loc", intel_base.get("ajuste_ataque_local", 0.0))) + resim_atq_loc,
-                    ajuste_defensa_local=float(aj_base.get("def_loc", intel_base.get("ajuste_defensa_local", 0.0))),
-                    ajuste_ataque_visita=float(aj_base.get("atq_vis", intel_base.get("ajuste_ataque_visita", 0.0))) + resim_atq_vis,
-                    ajuste_defensa_visita=float(aj_base.get("def_vis", intel_base.get("ajuste_defensa_visita", 0.0))),
+                    ajuste_ataque_local=_a_float_seguro(aj_base.get("atq_loc"), _a_float_seguro(intel_base.get("ajuste_ataque_local"), 0.0)) + resim_atq_loc,
+                    ajuste_defensa_local=_a_float_seguro(aj_base.get("def_loc"), _a_float_seguro(intel_base.get("ajuste_defensa_local"), 0.0)),
+                    ajuste_ataque_visita=_a_float_seguro(aj_base.get("atq_vis"), _a_float_seguro(intel_base.get("ajuste_ataque_visita"), 0.0)) + resim_atq_vis,
+                    ajuste_defensa_visita=_a_float_seguro(aj_base.get("def_vis"), _a_float_seguro(intel_base.get("ajuste_defensa_visita"), 0.0)),
                 )
                 tabla_para_auditar = _construir_tabla_calibrada(
                     cuotas_leidas=filtro_res["cuotas_leidas"],
@@ -1356,7 +1396,7 @@ if res_sim:
         )
 
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
-        "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
+        "under" in str(r.get("Mercado", "")).lower() and _a_float_seguro(r.get("Stake_%"), 0.0) > 0 for r in tabla_final
     ):
         st.warning("Aviso AXIOM v2.4 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
 
@@ -1376,7 +1416,7 @@ if res_sim:
         f"📍 - {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
         f"Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
         for r in tabla_final
-        if r.get("Stake_%", 0) > 0
+        if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
     ]
     hay_aprobadas = len(stakes_activos) > 0
     icono_estado = "✅" if hay_aprobadas else "⛔"
