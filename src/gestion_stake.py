@@ -5,6 +5,7 @@
 # ==============================================================================
 
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -23,6 +24,16 @@ REGLAS_STAKE = {
 }
 
 
+def _num_valido(valor, default: float = 0.0) -> float:
+    if valor is None or isinstance(valor, bool):
+        return default
+    try:
+        num = float(str(valor).replace(",", "."))
+        return default if not math.isfinite(num) else num
+    except (TypeError, ValueError):
+        return default
+
+
 def calcular_stake_kelly(
     prob_modelo_pct: float,
     cuota_betplay: float,
@@ -35,14 +46,16 @@ def calcular_stake_kelly(
     Calcula el stake sugerido bajo Quarter-Kelly blindado con topes duros
     por confianza, dictamen contextual y exposición máxima de banca.
     """
-    p = float(prob_modelo_pct) / 100.0 if float(prob_modelo_pct) > 1.0 else float(prob_modelo_pct)
-    cuota = float(cuota_betplay)
-    banca = float(banca_cop)
+    prob_raw = _num_valido(prob_modelo_pct, 0.0)
+    p = prob_raw / 100.0 if prob_raw > 1.0 else prob_raw
+    cuota = _num_valido(cuota_betplay, 0.0)
+    banca = _num_valido(banca_cop, 0.0)
+    frac_kelly = _num_valido(fraccion_kelly, REGLAS_STAKE["fraccion_kelly"])
 
-    if cuota <= 1.0 or banca <= 0.0:
+    if cuota <= 1.0 or banca <= 0.0 or not (0.0 < p < 1.0):
         return {
             "ejecutable": False,
-            "motivo": "Cuota o banca inválida",
+            "motivo": "Cuota, probabilidad o banca inválida",
             "kelly_puro_pct": 0.0,
             "stake_pct": 0.0,
             "stake_cop": 0,
@@ -77,7 +90,7 @@ def calcular_stake_kelly(
         }
 
     # 1. Aplicar Quarter-Kelly
-    stake_frac = kelly_puro * float(fraccion_kelly)
+    stake_frac = kelly_puro * frac_kelly
 
     # 2. Determinar multiplicador de riesgo contextual
     hay_riesgo = "RIESGO" in dictamen_norm
@@ -104,8 +117,7 @@ def calcular_stake_kelly(
 
     # Redondeo limpio a múltiplos de $1.000 COP para BetPlay
     monto_bruto = banca * (stake_pct / 100.0)
-    stake_cop = int(round(monto_bruto / 1000.0) * 1000)
-    stake_cop = max(1000, stake_cop)
+    stake_cop = max(1000, int(round(monto_bruto / 1000.0) * 1000))
 
     # 1 Unidad estándar = 1% de la banca
     unidades = round(stake_pct, 2)
@@ -129,23 +141,30 @@ def aplicar_control_exposicion_diaria(
     Si la suma de stakes de los picks aprobados en el día supera el tope diario
     (default 4.0% de banca), escala proporcionalmente cada stake para respetar el límite.
     """
-    ejecutables = [p for p in picks_con_stake if p.get("stake", {}).get("ejecutable")]
+    banca = _num_valido(banca_cop, 0.0)
+    tope_pct = _num_valido(tope_diario_pct, REGLAS_STAKE["tope_diario_pct"])
+
+    ejecutables = [
+        p for p in picks_con_stake
+        if isinstance(p.get("stake"), dict) and p["stake"].get("ejecutable")
+    ]
     if not ejecutables:
         return picks_con_stake
 
-    suma_pct = sum(p["stake"]["stake_pct"] for p in ejecutables)
-    if suma_pct <= tope_diario_pct:
+    suma_pct = sum(_num_valido(p["stake"].get("stake_pct"), 0.0) for p in ejecutables)
+    if suma_pct <= tope_pct or suma_pct <= 0.0:
         return picks_con_stake
 
-    factor_escala = tope_diario_pct / suma_pct
+    factor_escala = tope_pct / suma_pct
     for p in ejecutables:
-        nuevo_pct = round(p["stake"]["stake_pct"] * factor_escala, 2)
-        monto_bruto = float(banca_cop) * (nuevo_pct / 100.0)
-        nuevo_cop = max(1000, int(round(monto_bruto / 1000.0) * 1000))
+        st_actual = _num_valido(p["stake"].get("stake_pct"), 0.0)
+        nuevo_pct = round(st_actual * factor_escala, 2)
+        monto_bruto = banca * (nuevo_pct / 100.0)
+        nuevo_cop = max(1000, int(round(monto_bruto / 1000.0) * 1000)) if banca > 0 else 0
         p["stake"]["stake_pct"] = nuevo_pct
         p["stake"]["unidades"] = nuevo_pct
         p["stake"]["stake_cop"] = nuevo_cop
-        p["stake"]["motivo"] = f"Ajustado por tope diario ({tope_diario_pct}%)"
+        p["stake"]["motivo"] = f"Ajustado por tope diario ({tope_pct}%)"
 
     return picks_con_stake
 
@@ -172,10 +191,11 @@ def formatear_reporte_telegram(
     Genera el bloque final de texto plano listo para Telegram integrando
     las métricas calibradas y el stake blindado por pick.
     """
+    banca = _num_valido(banca_cop, 0.0)
     lineas = [
         f"INFORME CUANTITATIVO + AUDITORIA IA ({fecha_str})",
         f"Evento: {partido} ({competicion})",
-        f"Banca Base: ${int(banca_cop):,} COP".replace(",", "."),
+        f"Banca Base: ${int(banca):,} COP".replace(",", "."),
         "",
     ]
 
@@ -185,8 +205,10 @@ def formatear_reporte_telegram(
 
     for idx, item in enumerate(picks_aprobados, start=1):
         st = item.get("stake", {})
+        stake_cop = int(_num_valido(st.get("stake_cop"), 0))
+        unidades = _num_valido(st.get("unidades"), 0.0)
         stake_txt = (
-            f"{st.get('unidades', 0):.2f} u (${st.get('stake_cop', 0):,} COP)".replace(",", ".")
+            f"{unidades:.2f} u (${stake_cop:,} COP)".replace(",", ".")
             if st.get("ejecutable")
             else f"NO EJECUTAR ({st.get('motivo', 'Sin stake')})"
         )

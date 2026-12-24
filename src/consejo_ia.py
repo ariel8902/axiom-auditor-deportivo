@@ -153,14 +153,12 @@ def _extraer_lineas_equipo(contexto_usuario: str, nombre_equipo: str, rival: str
 
 
 def _tokens_identidad_baja(texto: str) -> Set[str]:
-    """Extrae tokens distintivos (nombre/apellido) para deduplicar por solape."""
     t = re.sub(r"\([^)]*\)", " ", (texto or "").lower())
     t = re.sub(r"[^a-z0-9\s]", " ", t)
     return {w for w in t.split() if len(w) >= 3 and w not in _STOPWORDS_DEDUP}
 
 
 def _clasificar_baja_linea(linea: Any) -> Dict[str, Any] | None:
-    """Clasifica una baja (str o dict) leyendo directamente campos de dict si existen."""
     if isinstance(linea, dict):
         if linea.get("baja") is False or linea.get("disponible") is True:
             return None
@@ -231,7 +229,6 @@ def _clasificar_baja_linea(linea: Any) -> Dict[str, Any] | None:
 
 
 def _resumir_bajas_equipo(bajas_lista: List[Any], lineas_ctx: List[str]) -> Dict[str, Any]:
-    """Resume severidad deduplicando por solape de tokens de jugador."""
     items: List[Dict[str, Any]] = []
     for fuente in list(bajas_lista or []) + list(lineas_ctx or []):
         c = _clasificar_baja_linea(fuente)
@@ -331,31 +328,16 @@ def _evaluar_riesgo_cruzado_under(
                 es_under_visita = "visita" in nom_low
                 es_under_local = "local" in nom_low
 
-        if es_under_visita:
-            if _tiene_baja_defensiva(fuente_local):
-                return (
-                    True,
-                    f"Riesgo cruzado en '{nom_m}': el equipo que debe defender ({equipo_local}) reporta bajas/dudas defensivas o de portería.",
-                )
-        elif es_under_local:
-            if _tiene_baja_defensiva(fuente_visita):
-                return (
-                    True,
-                    f"Riesgo cruzado en '{nom_m}': el equipo que debe defender ({equipo_visita}) reporta bajas/dudas defensivas o de portería.",
-                )
-        else:
-            loc_afectado = _tiene_baja_defensiva(fuente_local)
-            vis_afectado = _tiene_baja_defensiva(fuente_visita)
-            if loc_afectado or vis_afectado:
-                quienes = []
-                if loc_afectado:
-                    quienes.append(equipo_local)
-                if vis_afectado:
-                    quienes.append(equipo_visita)
-                return (
-                    True,
-                    f"Riesgo cruzado en '{nom_m}' (total partido): bajas/dudas defensivas o de portería en {', '.join(quienes)}.",
-                )
+        if es_under_visita and _tiene_baja_defensiva(fuente_local):
+            return True, f"Riesgo cruzado en '{nom_m}': {equipo_local} reporta bajas/dudas defensivas o de portería."
+        if es_under_local and _tiene_baja_defensiva(fuente_visita):
+            return True, f"Riesgo cruzado en '{nom_m}': {equipo_visita} reporta bajas/dudas defensivas o de portería."
+        if not es_under_visita and not es_under_local:
+            loc_af = _tiene_baja_defensiva(fuente_local)
+            vis_af = _tiene_baja_defensiva(fuente_visita)
+            if loc_af or vis_af:
+                quienes = [eq for eq, flag in ((equipo_local, loc_af), (equipo_visita, vis_af)) if flag]
+                return True, f"Riesgo cruzado en '{nom_m}' (total partido): bajas/dudas defensivas en {', '.join(quienes)}."
 
     return False, ""
 
@@ -398,10 +380,7 @@ def _evaluar_direccion_bajas_equipo(
                     detalles.append(f"{eq_loc} (altas={res_loc['altas_out']}, out={res_loc['medias_out']})")
                 if res_vis["nivel"] == "alto":
                     detalles.append(f"{eq_vis} (altas={res_vis['altas_out']}, out={res_vis['medias_out']})")
-                return (
-                    "RIESGO",
-                    f"'{nom_m}' es total de partido y hay bajas relevantes en {', '.join(detalles)} (efecto neto incierto).",
-                )
+                return "RIESGO", f"'{nom_m}' es total de partido y hay bajas relevantes en {', '.join(detalles)}."
             continue
 
         if es_over and es_loc and res_loc["es_relevante"]:
@@ -426,10 +405,20 @@ def _extraer_dictamen_auditor(auditoria_txt: str) -> str:
     return re.sub(r"\s+", " ", matches[-1]).strip()
 
 
+def _extraer_nums_texto(patron: str, texto: str) -> List[float]:
+    vals: List[float] = []
+    for m in re.findall(patron, texto, flags=re.IGNORECASE):
+        try:
+            vals.append(float(str(m).replace(",", ".")))
+        except (TypeError, ValueError):
+            continue
+    return vals
+
+
 def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]], con_riesgo: bool = False) -> str:
     """
-    Fail-closed real: verifica que Mercado, Cuota, Cuota_Justa (si existe), Probabilidad y EV
-    aparezcan exactos y que no haya picks extra numerados/añadidos.
+    Fail-closed con tolerancia numérica (±0.25 pts en Prob/EV): evita falsos reemplazos
+    por redondeo del LLM sin permitir inventar picks extra ni alterar cuotas.
     """
     if not aprobados:
         return veredicto_txt
@@ -445,14 +434,34 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
     vt_low = vt_str.lower()
     ok = True
 
-    for ap in aprobados:
+    probs_txt = _extraer_nums_texto(r"probabilidad\s*[:\s*]+([+-]?\d+(?:[.,]\d+)?)\s*%", vt_low)
+    evs_txt = _extraer_nums_texto(r"\bev\s*[:\s*]+([+-]?\d+(?:[.,]\d+)?)\s*%", vt_low)
+
+    for idx, ap in enumerate(aprobados):
         nom = str(ap["Mercado"]).lower()
-        cuota_s = f"{float(ap['Cuota_BetPlay']):.2f}"
-        prob_s = f"{float(ap['Prob_Modelo_%']):.1f}"
-        ev_s = f"{float(ap['EV_%']):.2f}"
-        if not (nom in vt_low and cuota_s in vt_low and prob_s in vt_low and ev_s in vt_low):
+        cuota_val = float(ap["Cuota_BetPlay"])
+        cuota_s = f"{cuota_val:.2f}"
+        prob_val = float(ap["Prob_Modelo_%"])
+        ev_val = float(ap["EV_%"])
+
+        if nom not in vt_low or cuota_s not in vt_low:
             ok = False
             break
+
+        if idx < len(probs_txt) and abs(probs_txt[idx] - prob_val) > 0.25:
+            ok = False
+            break
+        if idx >= len(probs_txt) and f"{prob_val:.1f}" not in vt_low:
+            ok = False
+            break
+
+        if idx < len(evs_txt) and abs(evs_txt[idx] - ev_val) > 0.25:
+            ok = False
+            break
+        if idx >= len(evs_txt) and f"{ev_val:.2f}" not in vt_low and f"{ev_val:.1f}" not in vt_low:
+            ok = False
+            break
+
         cj = ap.get("Cuota_Justa")
         if cj is not None and str(cj).strip() != "":
             try:
@@ -463,7 +472,6 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
             except (TypeError, ValueError):
                 pass
 
-    # Detectar picks extra numerados o viñetas con '|' (ficha de pick) fuera del conteo aprobado
     if ok:
         en_bloque = False
         lineas_pick = []
@@ -492,7 +500,7 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
         "✅ OPCIONES DE APUESTA APROBADAS (Ficha Exacta Python)\n"
         f"{ficha_exacta}\n\n"
         "⚠️ NOTA DE INTEGRIDAD\n"
-        f"- El texto del Juez no coincidió exactamente con las cifras o picks aprobados y fue reemplazado por la ficha oficial. ({nota_riesgo})"
+        f"- El texto del Juez no coincidió con las cifras o picks aprobados y fue reemplazado por la ficha oficial. ({nota_riesgo})"
     )
 
 
@@ -590,7 +598,7 @@ def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]
     if not api_key:
         return False, "Sin clave Gemini"
     ultimo_err = "Sin respuesta"
-    for modelo in ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]:
+    for modelo in ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-lite-latest"]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         for intento in range(2):
             try:
@@ -598,12 +606,12 @@ def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]
                     url,
                     headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                     json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
-                    timeout=15,
+                    timeout=18,
                 )
                 if r.status_code == 200:
                     return True, r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                 if r.status_code == 429 and intento == 0:
-                    time.sleep(4)
+                    time.sleep(3)
                     continue
                 ultimo_err = f"HTTP {r.status_code} ({modelo}): {r.text[:140]}"
                 break
@@ -919,6 +927,9 @@ def consultar_consejo_ia(
     candidatos_brutos: List[Dict[str, Any]] = []
     mercados_descartados: List[str] = []
 
+    ev_max_pct = ev_maximo * 100.0
+    div_max_pct = div_maxima * 100.0
+
     for m in tabla_mercados:
         c_bp, prob_m, ev_m = m.get("Cuota_BetPlay"), m.get("Prob_Modelo_%"), m.get("EV_%")
         nom_m = str(m.get("Mercado", ""))
@@ -926,8 +937,9 @@ def consultar_consejo_ia(
             linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
             es_over_nba_alto = (not es_b2i) and es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
             cuota_ok = (cuota_min <= c_bp <= cuota_max) and not es_over_nba_alto
-            ev_ok = (ev_m >= ev_minimo) if es_b2i else (ev_m > 0.0)
-            if cuota_ok and prob_m >= prob_minima and ev_ok:
+            ev_ok = (ev_minimo <= ev_m <= ev_max_pct) if es_b2i else (0.0 < ev_m <= ev_max_pct)
+            div_ok = c_bp <= 1.0 or abs((prob_m / 100.0) - (1.0 / c_bp)) * 100.0 <= div_max_pct
+            if cuota_ok and prob_m >= prob_minima and ev_ok and div_ok:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
                 candidatos_brutos.append({
                     **m, "Equipo": eq_pick, "Mercado": nom_m,
@@ -956,13 +968,12 @@ def consultar_consejo_ia(
 
     rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if (es_nba and not es_b2i) else f"Cuota >= {cuota_min:.2f}"
     op_ev = ">=" if es_b2i else ">"
-    resumen_validos = "\n".join(mercados_unicos) if mercados_unicos else f"NINGUNO (Prob >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, Div <= {div_maxima * 100:.1f} pts)"
+    resumen_validos = "\n".join(mercados_unicos) if mercados_unicos else f"NINGUNO (Prob >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_max_pct:.1f}%, Div <= {div_max_pct:.1f} pts)"
 
-    # Cortocircuito si no hay mercados aprobados: no llamar al Auditor ni reportar falso desacuerdo
     if not mercados_unicos:
         motivo_sin_picks = (
             f"Ningún mercado superó los filtros duros ({prob_minima}%, {rango_txt}, "
-            f"{ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, Div <= {div_maxima * 100:.1f} pts)."
+            f"{ev_minimo}% {op_ev} EV <= {ev_max_pct:.1f}%, Div <= {div_max_pct:.1f} pts)."
         )
         auditoria_sin_picks = f"[SIN CANDIDATOS APROBADOS]: {motivo_sin_picks}"
         veredicto_sin_picks = (
@@ -1060,7 +1071,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     veredicto_txt = "No se encontró llave de IA en .env."
     ok_gem = False
     if gemini_key:
-        time.sleep(1.5)
+        time.sleep(1.0)
         ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_final)
     if not ok_gem and groq_key:
         ok_jg, veredicto_groq = _llamar_groq(sesion, groq_key, prompt_juez_final, temp=0.1)
@@ -1200,7 +1211,7 @@ def extraer_cuotas_imagen_local(ruta_imagen: str, equipo_local: str = "", equipo
         partes_contenido.append({"inline_data": {"mime_type": mime, "data": b64}})
 
     parsed, modelo_usado, ultimo_error = None, "", ""
-    for mod in ["gemini-flash-latest", "gemini-3.1-flash-lite"]:
+    for mod in ["gemini-2.5-flash", "gemini-flash-latest"]:
         try:
             resp = sesion.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent",

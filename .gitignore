@@ -17,4 +17,7 @@ historial_picks.csv
 venv/
 .venv/
 .DS_Store
-Thumbs.db
+Thumbs.db_respaldo_*/ 
+backup_src_*/ 
+__pycache__/ 
+*.pyc

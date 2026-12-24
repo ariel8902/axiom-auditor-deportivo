@@ -1,14 +1,18 @@
+import datetime as dt
+import json
 import os
 import re
 import time
 import unicodedata
-import datetime as dt
 import urllib.parse
 import xml.etree.ElementTree as ET
-import requests
-import pandas as pd
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Any, Dict, List
+
+import pandas as pd
+import requests
 
 DIR_DATOS = Path(__file__).resolve().parent.parent / "datos"
 DIR_DATOS.mkdir(parents=True, exist_ok=True)
@@ -44,28 +48,24 @@ def _es_baloncesto(texto: str) -> bool:
     return any(k in t for k in ("nba", "baloncesto", "basketball", "euroliga", "wnba", "acb"))
 
 
-def _obtener_api_sports_key() -> str:
-    k = os.environ.get("API_SPORTS_KEY", "").strip()
-    if k:
-        return k
+def _leer_env_key(nombre: str) -> str:
+    val = os.environ.get(nombre, "").strip()
+    if val:
+        return val
     if ARCHIVO_ENV.exists():
         for ln in ARCHIVO_ENV.read_text(encoding="utf-8", errors="ignore").splitlines():
             ln = ln.strip()
-            if ln.startswith("API_SPORTS_KEY="):
+            if ln.startswith(f"{nombre}="):
                 return ln.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
+
+
+def _obtener_api_sports_key() -> str:
+    return _leer_env_key("API_SPORTS_KEY")
 
 
 def _obtener_gemini_key() -> str:
-    gk = os.environ.get("GEMINI_API_KEY", "").strip()
-    if gk:
-        return gk
-    if ARCHIVO_ENV.exists():
-        for ln in ARCHIVO_ENV.read_text(encoding="utf-8", errors="ignore").splitlines():
-            ln = ln.strip()
-            if ln.startswith("GEMINI_API_KEY="):
-                return ln.split("=", 1)[1].strip().strip('"').strip("'")
-    return ""
+    return _leer_env_key("GEMINI_API_KEY")
 
 
 def _obtener_modelos_gemini(gk: str) -> List[str]:
@@ -74,7 +74,8 @@ def _obtener_modelos_gemini(gk: str) -> List[str]:
         return _CACHE_MODELOS_GEMINI["modelos"]
     try:
         resp = requests.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": gk},
             timeout=8,
         )
         if resp.status_code == 200:
@@ -116,9 +117,8 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
     filas = []
     for season in temporadas_prueba:
         try:
-            url = "https://v1.basketball.api-sports.io/standings"
             resp = requests.get(
-                url,
+                "https://v1.basketball.api-sports.io/standings",
                 headers=headers_ap,
                 params={"league": league_id, "season": season},
                 timeout=12,
@@ -149,11 +149,6 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
                     media_recibida = (pa_total / pj) if pa_total > 0 else 82.0
 
                     # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
-                    atq_loc = round(media_anotada, 2)
-                    def_loc = round(media_recibida, 2)
-                    atq_vis = round(media_anotada, 2)
-                    def_vis = round(media_recibida, 2)
-
                     filas.append({
                         "competicion": nombre_liga,
                         "deporte": "BALONCESTO",
@@ -163,10 +158,10 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
                         "pj": int(pj),
                         "media_anotada": round(media_anotada, 3),
                         "media_recibida": round(media_recibida, 3),
-                        "indice_ataque_local": atq_loc,
-                        "indice_defensa_local": def_loc,
-                        "indice_ataque_visita": atq_vis,
-                        "indice_defensa_visita": def_vis,
+                        "indice_ataque_local": round(media_anotada, 2),
+                        "indice_defensa_local": round(media_recibida, 2),
+                        "indice_ataque_visita": round(media_anotada, 2),
+                        "indice_defensa_visita": round(media_recibida, 2),
                     })
             if filas:
                 break
@@ -237,19 +232,8 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
                     media_anotada = gf / pj if gf > 0 else 1.35
                     media_recibida = gc / pj if gc > 0 else 1.35
 
-                # Medias NEUTRAS: la localía (+1.2/-1.2 en NBA, *1.08/*0.94 en Fútbol)
-                # la aplica exclusivamente nucleo_montecarlo.py para evitar localía doble/triple.
-                if deporte_norm == "FUTBOL":
-                    atq_loc = round(media_anotada, 3)
-                    def_loc = round(media_recibida, 3)
-                    atq_vis = round(media_anotada, 3)
-                    def_vis = round(media_recibida, 3)
-                else:
-                    atq_loc = round(media_anotada, 2)
-                    def_loc = round(media_recibida, 2)
-                    atq_vis = round(media_anotada, 2)
-                    def_vis = round(media_recibida, 2)
-
+                # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
+                decimales = 3 if deporte_norm == "FUTBOL" else 2
                 filas.append({
                     "competicion": nombre_liga,
                     "deporte": deporte_norm,
@@ -259,10 +243,10 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
                     "pj": int(pj),
                     "media_anotada": round(media_anotada, 3),
                     "media_recibida": round(media_recibida, 3),
-                    "indice_ataque_local": atq_loc,
-                    "indice_defensa_local": def_loc,
-                    "indice_ataque_visita": atq_vis,
-                    "indice_defensa_visita": def_vis,
+                    "indice_ataque_local": round(media_anotada, decimales),
+                    "indice_defensa_local": round(media_recibida, decimales),
+                    "indice_ataque_visita": round(media_anotada, decimales),
+                    "indice_defensa_visita": round(media_recibida, decimales),
                 })
 
     df = pd.DataFrame(filas)
@@ -345,8 +329,7 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
             finalizados = []
             for ev in eventos:
                 comp = (ev.get("competitions") or [{}])[0]
-                estado = comp.get("status", {}).get("type", {}).get("completed", False)
-                if not estado:
+                if not comp.get("status", {}).get("type", {}).get("completed", False):
                     continue
                 competitors = comp.get("competitors", [])
                 propio = next((c for c in competitors if str(c.get("id")) == str(equipo_id)), None)
@@ -377,8 +360,6 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                     continue
                 pos = inj.get("athlete", {}).get("position", {}).get("abbreviation", "")
                 res["bajas"].append(f"{nombre} ({pos} - {estado})")
-                # En baloncesto (NBA), nucleo_montecarlo.py calcula el impacto de bajas
-                # desde la lista `bajas` (_calcular_impacto_bajas_nba). No descontar dos veces.
                 if not es_basket:
                     peso = 3.0 if str(estado).lower() == "out" else 1.2
                     res["ajuste_atq"] -= peso
@@ -391,7 +372,9 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
     return res
 
 
-def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id_vis: str, eq_loc: str, eq_vis: str) -> Dict[str, Any]:
+def _detectar_contexto_partido_espn(
+    deporte_api: str, slug: str, id_loc: str, id_vis: str, eq_loc: str, eq_vis: str
+) -> Dict[str, Any]:
     ctx = {
         "tipo_partido": "Liga Regular / Jornada Estándar",
         "es_instancia_decisiva": False,
@@ -404,8 +387,7 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
             url_sb = f"https://site.api.espn.com/apis/v2/sports/{deporte_api}/{slug}/scoreboard"
             rs = requests.get(url_sb, headers=HEADERS, timeout=8)
             if rs.status_code == 200:
-                events = rs.json().get("events", [])
-                for ev in events:
+                for ev in rs.json().get("events", []):
                     comp = (ev.get("competitions") or [{}])[0]
                     ids = [str(c.get("id")) for c in comp.get("competitors", [])]
                     if str(id_loc) in ids and str(id_vis) in ids:
@@ -416,10 +398,10 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
                         texto_ronda = f"{notas} {semana} {season_type}".strip()
                         ctx["detalle_ronda"] = texto_ronda or ev.get("name", "")
                         ctx["sede"] = sede
-                        palabras_clave = [
+                        palabras_clave = (
                             "final", "semifinal", "cuadrangular", "playoff", "eliminat",
                             "knockout", "quarterfinal", "octavos", "cuartos", "vuelta", "ida",
-                        ]
+                        )
                         if any(pk in texto_ronda.lower() for pk in palabras_clave):
                             ctx["tipo_partido"] = f"INSTANCIA DECISIVA ({texto_ronda})"
                             ctx["es_instancia_decisiva"] = True
@@ -435,9 +417,8 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
         rn = requests.get(url_rss, headers=HEADERS, timeout=8)
         if rn.status_code == 200:
             root = ET.fromstring(rn.text)
-            items = root.findall(".//item")[:4]
-            for it in items:
-                title = it.findtext("title", "").strip()
+            for it in root.findall(".//item")[:4]:
+                title = (it.findtext("title") or "").strip()
                 if title:
                     ctx["titulares_previa"].append(title)
     except Exception:
@@ -446,32 +427,36 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
     return ctx
 
 
-def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, equipo_visita: str) -> Dict[str, Any]:
+def obtener_inteligencia_completa_partido(
+    competicion: str, equipo_local: str, equipo_visita: str
+) -> Dict[str, Any]:
+    vacio = {
+        "tipo_partido": "Liga Regular / Jornada Estándar",
+        "es_instancia_decisiva": False,
+        "detalle_ronda": "No especificada",
+        "sede": "Estadio / Pabellón Local",
+        "titulares_previa": [],
+        "local": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+        "visita": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+        "ajuste_ataque_local": 0.0,
+        "ajuste_defensa_local": 0.0,
+        "ajuste_ataque_visita": 0.0,
+        "ajuste_defensa_visita": 0.0,
+    }
+    if not ARCHIVO_MATRIZ.exists():
+        return vacio
+
     deporte_api, slug = LIGAS_SOPORTADAS.get(competicion, ("soccer", "col.1"))
     df = pd.read_csv(ARCHIVO_MATRIZ, sep=";", encoding="utf-8-sig")
     df_liga = df[df["competicion"] == competicion]
 
     df_loc = df_liga[df_liga["equipo"] == equipo_local]
     df_vis = df_liga[df_liga["equipo"] == equipo_visita]
-
     if df_loc.empty or df_vis.empty:
-        return {
-            "tipo_partido": "Liga Regular / Jornada Estándar",
-            "es_instancia_decisiva": False,
-            "detalle_ronda": "No especificada",
-            "sede": "Estadio / Pabellón Local",
-            "titulares_previa": [],
-            "local": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
-            "visita": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
-            "ajuste_ataque_local": 0.0,
-            "ajuste_defensa_local": 0.0,
-            "ajuste_ataque_visita": 0.0,
-            "ajuste_defensa_visita": 0.0,
-        }
+        return vacio
 
     fila_loc = df_loc.iloc[0]
     fila_vis = df_vis.iloc[0]
-
     id_loc = str(fila_loc["equipo_id"])
     id_vis = str(fila_vis["equipo_id"])
 
@@ -489,8 +474,7 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
     try:
         noticias_of = obtener_noticias_previas(equipo_local, equipo_visita, competicion)
         if noticias_of:
-            combinadas = list(dict.fromkeys(noticias_of + contexto.get("titulares_previa", [])))
-            contexto["titulares_previa"] = combinadas[:6]
+            contexto["titulares_previa"] = list(dict.fromkeys(noticias_of + contexto.get("titulares_previa", [])))[:6]
     except Exception:
         pass
 
@@ -499,7 +483,6 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
     except Exception:
         pass
 
-    # Ponderación 70% últimos 5 partidos + 30% temporada para calibrar ataque/defensa real
     aj_atq_loc = info_loc["ajuste_atq"]
     aj_def_loc = info_loc["ajuste_def"]
     aj_atq_vis = info_vis["ajuste_atq"]
@@ -537,9 +520,6 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
 
 
 def obtener_noticias_previas(equipo_local: str, equipo_visita: str, competicion: str = "") -> list:
-    from datetime import datetime, timezone, timedelta
-    from email.utils import parsedate_to_datetime
-
     medios_oficiales = (
         "(site:espn.com.co OR site:espn.com OR site:winsports.co OR "
         "site:colombia.as.com OR site:as.com OR site:antena2.com OR "
@@ -550,6 +530,10 @@ def obtener_noticias_previas(equipo_local: str, equipo_visita: str, competicion:
 
     titulares_limpios = []
     ahora = datetime.now(timezone.utc)
+    tok_l = _norm_txt(equipo_local).split()
+    tok_v = _norm_txt(equipo_visita).split()
+    clave_l = tok_l[-1] if tok_l else ""
+    clave_v = tok_v[-1] if tok_v else ""
 
     try:
         r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
@@ -571,19 +555,15 @@ def obtener_noticias_previas(equipo_local: str, equipo_visita: str, competicion:
                 except Exception:
                     pass
 
-            t_low = titulo.lower()
-            if equipo_local.lower().split()[0] not in t_low and equipo_visita.lower().split()[0] not in t_low:
-                continue
-
-            desc_limpia = re.sub(r"<[^>]+>", " ", desc_raw)
-            desc_limpia = re.sub(r"\s+", " ", desc_limpia).strip()
-            extracto = f" — {desc_limpia[:160]}..." if len(desc_limpia) > 30 else ""
-
-            entrada = f"[{fuente or 'Prensa Oficial'}] {titulo}{extracto}"
-            if entrada not in titulares_limpios:
-                titulares_limpios.append(entrada)
-            if len(titulares_limpios) >= 5:
-                break
+            t_norm = _norm_txt(titulo)
+            if (clave_l and clave_l in t_norm) or (clave_v and clave_v in t_norm):
+                desc_limpia = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", desc_raw)).strip()
+                extracto = f" — {desc_limpia[:160]}..." if len(desc_limpia) > 30 else ""
+                entrada = f"[{fuente or 'Prensa Oficial'}] {titulo}{extracto}"
+                if entrada not in titulares_limpios:
+                    titulares_limpios.append(entrada)
+                if len(titulares_limpios) >= 5:
+                    break
     except Exception:
         pass
 
@@ -602,45 +582,52 @@ def _tokens_nombre_jugador(item_o_nombre: str) -> List[str]:
 
 
 def _cubre_bajas_espn(lista_espn: List[str], lista_ia: List[str]) -> bool:
-    """
-    Valida cobertura estricta y sin extras no reportados en NBA:
-    - Cada jugador de ESPN debe coincidir en al menos 2 tokens (o apellido+nombre completo si solo hay 1).
-    - No permite que Gemini agregue jugadores fuera del parte de ESPN.
-    """
     if not lista_espn:
         return True
     if not lista_ia:
         return False
 
-    tokens_espn_por_jugador = [_tokens_nombre_jugador(x) for x in lista_espn]
-    tokens_ia_por_jugador = [_tokens_nombre_jugador(x) for x in lista_ia]
+    tokens_espn = [_tokens_nombre_jugador(x) for x in lista_espn]
+    tokens_ia = [_tokens_nombre_jugador(x) for x in lista_ia]
 
-    for tks_esp in tokens_espn_por_jugador:
+    for tks_esp in tokens_espn:
         if not tks_esp:
             continue
         req = 1 if len(tks_esp) == 1 else 2
-        encontrado = False
-        for tks_ia in tokens_ia_por_jugador:
-            if len(set(tks_esp) & set(tks_ia)) >= req:
-                encontrado = True
-                break
-        if not encontrado:
+        if not any(len(set(tks_esp) & set(tks_ia)) >= req for tks_ia in tokens_ia if tks_ia):
             return False
 
-    # Rechazar si Gemini agrega bajas no presentes en ESPN
-    for tks_ia in tokens_ia_por_jugador:
+    for tks_ia in tokens_ia:
         if not tks_ia:
             continue
         req = 1 if len(tks_ia) == 1 else 2
-        if not any(len(set(tks_ia) & set(tks_esp)) >= req for tks_esp in tokens_espn_por_jugador if tks_esp):
+        if not any(len(set(tks_ia) & set(tks_esp)) >= req for tks_esp in tokens_espn if tks_esp):
             return False
 
     return True
 
 
-def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, info_loc, info_vis, contexto):
-    import datetime as _dt, json as _json
+def _extraer_json_objeto(texto: str) -> Dict[str, Any] | None:
+    limpio = re.sub(r"```(?:json)?|```", "", texto or "", flags=re.IGNORECASE).strip()
+    inicio = limpio.find("{")
+    if inicio == -1:
+        return None
+    profundidad = 0
+    for idx in range(inicio, len(limpio)):
+        ch = limpio[idx]
+        if ch == "{":
+            profundidad += 1
+        elif ch == "}":
+            profundidad -= 1
+            if profundidad == 0:
+                try:
+                    return json.loads(limpio[inicio : idx + 1])
+                except Exception:
+                    return None
+    return None
 
+
+def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, info_loc, info_vis, contexto):
     es_basket = _es_baloncesto(competicion)
     ya_tenia_loc = bool(info_loc.get("bajas"))
     ya_tenia_vis = bool(info_vis.get("bajas"))
@@ -656,7 +643,6 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
     ):
         if bl and (reemplazar_loc or not info_loc.get("bajas")):
             info_loc["bajas"] = bl
-            # En baloncesto (NBA), nucleo_montecarlo.py descuenta las bajas internamente.
             if not es_basket and aplicar_pen_futbol_loc:
                 pen_l = min(14.0, len(bl) * 2.5)
                 info_loc["ajuste_atq"] = max(-18.0, round(info_loc.get("ajuste_atq", 0.0) - pen_l, 1))
@@ -677,11 +663,12 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                 "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
                 timeout=10,
             ).json()
-            lt = [t for t in equipo_local.lower().split() if len(t) > 3]
-            vt = [t for t in equipo_visita.lower().split() if len(t) > 3]
+            lt = [t for t in _norm_txt(equipo_local).split() if len(t) > 3]
+            vt = [t for t in _norm_txt(equipo_visita).split() if len(t) > 3]
             for tb in ri.get("injuries", []):
-                tn = str(tb.get("displayName", "")).lower()
-                el, ev = any(x in tn for x in lt), any(x in tn for x in vt)
+                tn = _norm_txt(tb.get("displayName", ""))
+                el = any(re.search(rf"\b{re.escape(x)}\b", tn) for x in lt)
+                ev = any(re.search(rf"\b{re.escape(x)}\b", tn) for x in vt)
                 if not (el or ev):
                     continue
                 for ij in tb.get("injuries", []):
@@ -711,7 +698,7 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
             payload_base = {"contents": [{"parts": [{"text": pr}]}]}
         else:
             pr = (
-                f"Fecha {_dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). "
+                f"Fecha {dt.date.today()}. {equipo_local} vs {equipo_visita} ({competicion}). "
                 "Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves "
                 "bajas_local, bajas_visita y resumen_oficial. "
                 "Cada elemento en bajas_local y bajas_visita debe ser un string con formato exacto: "
@@ -724,7 +711,8 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
         for md in mods[:4]:
             try:
                 rp = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{md}:generateContent?key={gk}",
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{md}:generateContent",
+                    params={"key": gk},
                     json=payload_base,
                     timeout=20,
                 )
@@ -733,9 +721,8 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                         x.get("text", "")
                         for x in rp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
                     )
-                    m = re.search(r"\{.*\}", rw, flags=re.DOTALL)
-                    if m:
-                        d = _json.loads(m.group(0))
+                    d = _extraer_json_objeto(rw)
+                    if d:
                         bl_ia = [str(x) for x in d.get("bajas_local", []) if x]
                         bv_ia = [str(x) for x in d.get("bajas_visita", []) if x]
 
@@ -745,7 +732,6 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                         bl_ok = bl_ia if cubre_loc else bajas_espn_loc
                         bv_ok = bv_ia if cubre_vis else bajas_espn_vis
 
-                        # Penalización por equipo en fútbol: solo si el equipo no tenía bajas ya descontadas
                         pen_loc = (not es_basket) and (not ya_tenia_loc) and bool(bl_ok)
                         pen_vis = (not es_basket) and (not ya_tenia_vis) and bool(bv_ok)
 

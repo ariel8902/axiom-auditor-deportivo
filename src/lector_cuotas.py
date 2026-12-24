@@ -2,6 +2,7 @@
 # MÓDULO 1 (DEFINITIVO v1.7): UN SOLO ANCLAJE + DEVIGGING + FAIL-FAST LIMPIO
 # Reemplaza lector_cuotas.py
 # ==============================================================================
+import math
 import re
 import warnings
 
@@ -33,10 +34,22 @@ _PAT_BALONCESTO = re.compile(
     re.IGNORECASE,
 )
 _PAT_FUTBOL = re.compile(
-    r"\b(futbol|f[uú]tbol|soccer|champions|europa\s+league|liga\s+betplay|"
-    r"laliga|la\s+liga|premier\s+league|serie\s+a|bundesliga|ligue\s+1|brasileirao)\b",
+    r"\b(futbol|f[uú]tbol|soccer|champions|europa\s+league|conference\s+league|liga\s+betplay|"
+    r"laliga|la\s+liga|premier\s+league|serie\s+a|bundesliga|ligue\s+1|brasileirao|mls)\b",
     re.IGNORECASE,
 )
+
+
+def _float_finito(valor, nombre: str) -> float:
+    if isinstance(valor, bool):
+        raise ValueError(f"{nombre} no puede ser booleano: {valor}")
+    try:
+        num = float(valor)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{nombre} inválida: {valor}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{nombre} no es finito: {valor}")
+    return num
 
 
 def obtener_perfil_deporte(deporte: str) -> dict:
@@ -69,7 +82,7 @@ def calibrar_proyeccion(
 
     perfil = obtener_perfil_deporte(deporte)
     tipo = (tipo_mercado or "total").strip().lower()
-    proj = float(proyeccion_cruda)
+    proj = _float_finito(proyeccion_cruda, "proyeccion_cruda")
 
     if perfil["modo_total"] == "absoluto" and tipo == "total":
         proj = max(perfil["piso_goles"], proj)
@@ -77,7 +90,7 @@ def calibrar_proyeccion(
     if linea_mercado is None:
         return round(proj, 4)
 
-    linea = float(linea_mercado)
+    linea = _float_finito(linea_mercado, "linea_mercado")
 
     if perfil["modo_total"] == "absoluto":
         tope_goles = perfil["max_desviacion_goles"]
@@ -121,30 +134,26 @@ def calibrar_probabilidad(
     """
     perfil = obtener_perfil_deporte(deporte)
 
-    p_raw = float(prob_modelo_cruda)
+    p_raw = _float_finito(prob_modelo_cruda, "prob_modelo_cruda")
     if p_raw <= 0.0 or p_raw >= 100.0:
         raise ValueError(f"prob_modelo_cruda fuera de rango (0, 100): {p_raw}")
 
-    if en_porcentaje or p_raw > 1.0:
-        p_mod = p_raw / 100.0
-    else:
-        p_mod = p_raw
-
+    p_mod = (p_raw / 100.0) if (en_porcentaje or p_raw > 1.0) else p_raw
     if p_mod <= 0.0 or p_mod >= 1.0:
         raise ValueError(f"prob_modelo_cruda decimal inválida: {p_mod}")
 
-    cuota = float(cuota_betplay)
+    cuota = _float_finito(cuota_betplay, "cuota_betplay")
     if cuota <= 1.0:
         raise ValueError(f"Cuota_BetPlay inválida: {cuota}")
 
     p_imp_bruta = 1.0 / cuota
     if cuota_opuesta is not None:
-        c_op = float(cuota_opuesta)
+        c_op = _float_finito(cuota_opuesta, "cuota_opuesta")
         if c_op <= 1.0:
             raise ValueError(f"cuota_opuesta inválida: {c_op}")
         p_op_bruta = 1.0 / c_op
         suma_vig = p_imp_bruta + p_op_bruta
-        p_imp = p_imp_bruta / suma_vig if suma_vig > 0 else p_imp_bruta
+        p_imp = (p_imp_bruta / suma_vig) if suma_vig > 0.0 else p_imp_bruta
     else:
         p_imp = p_imp_bruta
 
@@ -152,7 +161,7 @@ def calibrar_probabilidad(
     max_brecha = perfil["max_brecha_implicita"]
     brecha = p_mod - p_imp
     if abs(brecha) > max_brecha:
-        p_mod = p_imp + (max_brecha if brecha > 0 else -max_brecha)
+        p_mod = p_imp + (max_brecha if brecha > 0.0 else -max_brecha)
 
     # 2. Shrinkage único hacia el mercado
     w = perfil["peso_mercado_prob"]

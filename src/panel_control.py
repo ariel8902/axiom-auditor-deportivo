@@ -41,11 +41,6 @@ from gestion_stake import (
 )
 from puente_aleia import consultar_parte_oficial_aleia
 
-try:
-    from lector_cuotas import construir_tabla_desde_cuotas as _construir_tabla_externa
-except ImportError:
-    _construir_tabla_externa = None
-
 from ingesta_deportiva import (
     LIGAS_SOPORTADAS,
     sincronizar_todas_las_ligas,
@@ -446,6 +441,9 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
             k_low.startswith("empate (x)") or k_sin_prefijo in ("x", "empate", "draw")
         )
 
+        if loc_low and vis_low and loc_low in k_low and vis_low in k_low:
+            continue
+
         if es_ml_local:
             clave_dest = "Ganador Local (Incl. Prórroga)" if es_nba else "Local (1)"
             cuotas_norm.setdefault(clave_dest, v)
@@ -636,7 +634,7 @@ def _completar_cuotas_faltantes_en_tabla(
         cuota_actual = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
         sin_cuota = cuota_actual is None or cuota_actual <= 0.0
 
-        prob_raw = fila_norm.get("Prob_Cruda%", fila_norm.get("Prob_Modelo_%"))
+        prob_raw = fila_norm.get("Prob_Cruda_%", fila_norm.get("Prob_Modelo_%"))
         prob_base = _a_float_seguro(prob_raw)
 
         if sin_cuota and prob_base is not None:
@@ -688,20 +686,6 @@ def _construir_tabla_calibrada(
     dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
     deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket", "euroliga")) else "futbol"
 
-    if _construir_tabla_externa is not None:
-        tabla_ext = _construir_tabla_externa(
-            cuotas_leidas,
-            probs_base=probs_base,
-            meta=meta,
-            movimientos=movimientos,
-            equipo_local=equipo_local,
-            equipo_visita=equipo_visita,
-        )
-        if tabla_ext:
-            return _completar_cuotas_faltantes_en_tabla(
-                tabla_ext, cuotas_leidas, deporte_norm, equipo_local, equipo_visita
-            )
-
     if isinstance(probs_base, list):
         try:
             filas_sync = evaluar_todos_los_mercados(
@@ -709,6 +693,8 @@ def _construir_tabla_calibrada(
                 cuotas_betplay=cuotas_leidas,
                 movimientos=movimientos,
                 deporte=deporte_norm,
+                eq_local=equipo_local,
+                eq_visita=equipo_visita,
             )
         except TypeError:
             filas_sync = evaluar_todos_los_mercados(
@@ -734,7 +720,7 @@ def _construir_tabla_calibrada(
                 cuota_op = _a_float_seguro(
                     _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
                 )
-                prob_raw = fila_norm.get("Prob_Cruda%", fila_norm.get("Prob_Modelo_%"))
+                prob_raw = fila_norm.get("Prob_Cruda_%", fila_norm.get("Prob_Modelo_%"))
                 prob_base = _a_float_seguro(prob_raw)
                 if prob_base is not None:
                     _aplicar_calibracion_segura(
@@ -1420,7 +1406,8 @@ if res_sim:
     ]
     hay_aprobadas = len(stakes_activos) > 0
     icono_estado = "✅" if hay_aprobadas else "⛔"
-    estado_titulo = f"APROBADO [{modo_perfil}]" if hay_aprobadas else f"NO OPERAR [{modo_perfil}]"
+    etiqueta_modo = f"{modo_auditado} [VISTA PREVIA -> {modo_perfil}]" if es_vista_previa else modo_perfil
+    estado_titulo = f"APROBADO [{etiqueta_modo}]" if hay_aprobadas else f"NO OPERAR [{etiqueta_modo}]"
     titulo_seccion = "APUESTA SUGERIDA" if hay_aprobadas else "PRONOSTICO"
     bloque_stakes = (
         "\n".join(stakes_activos)
@@ -1531,3 +1518,9 @@ with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIO
 
         st.divider()
         st.dataframe(df_vista, use_container_width=True, hide_index=True)
+
+
+def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
+    st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
+    st.session_state.get("ultimo_resultado_sim", {}).pop(clave_partido_actual, None)
+    st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
