@@ -1,14 +1,11 @@
 from datetime import datetime, timezone, timedelta
-import io
 import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import pandas as pd
 import requests
 import streamlit as st
-from PIL import Image, ImageGrab
 
 ZONA_CO = timezone(timedelta(hours=-5))
 
@@ -45,11 +42,6 @@ from gestion_stake import (
 from puente_aleia import consultar_parte_oficial_aleia
 
 try:
-    from lector_cuotas import parsear_cuotas_texto as _parsear_externo
-except ImportError:
-    _parsear_externo = None
-
-try:
     from lector_cuotas import construir_tabla_desde_cuotas as _construir_tabla_externa
 except ImportError:
     _construir_tabla_externa = None
@@ -73,7 +65,7 @@ from consejo_ia import (
 
 def _es_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
-    return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga"))
 
 
 def _es_mercado_over(mercado: str) -> bool:
@@ -187,13 +179,14 @@ def _sincronizar_picks_google_sheets(
     tabla_final: list[dict],
     dictamen: str = "",
     confianza: str = "",
+    modo_perfil: str = "Bitácora (BetPlay)",
 ) -> tuple[int, str]:
     webhook_url = "".join(_obtener_webhook_sheets().split())
     if not webhook_url:
         return 0, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
 
     dict_up = (dictamen or "").upper()
-    if "BLOQUEA" in dict_up or "RECHAZA" in dict_up or "NO OPERAR" in dict_up:
+    if "BLOQUEA" in dict_up or "RECHAZA" in dict_up or "DESACUERDO" in dict_up or "NO OPERAR" in dict_up:
         return 0, "NO OPERAR / BLOQUEADO (bitácora limpia, sin registro)"
 
     filas_aprobadas = [f for f in tabla_final if float(f.get("Stake_%", 0) or 0) > 0]
@@ -209,8 +202,14 @@ def _sincronizar_picks_google_sheets(
     ultimo_estado = ""
 
     stake_label = "Bajo / Minimo" if ("RIESGO" in dict_up or confianza.lower() == "baja") else "Estandar"
+    enviados_sesion = st.session_state.setdefault("picks_enviados_gs", set())
 
     for fila in filas_aprobadas:
+        llave_pick = f"{fecha_txt}|{partido_txt}|{fila.get('Mercado', '')}|{modo_perfil}"
+        if llave_pick in enviados_sesion:
+            ultimo_estado = "Ya registrado en esta sesión (omitido)"
+            continue
+
         fila_gs = [
             fecha_txt,
             hora_txt,
@@ -227,10 +226,12 @@ def _sincronizar_picks_google_sheets(
             "",
             "",
             origen_puerta,
+            str(fila.get("Prob_Cruda_%", "")).replace(".", ","),
         ]
         ok_envio, estado = _enviar_fila_apps_script(webhook_url, fila_gs)
         if ok_envio:
             enviados += 1
+            enviados_sesion.add(llave_pick)
         ultimo_estado = estado
 
     return enviados, ultimo_estado
@@ -550,6 +551,38 @@ def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_loc
     return None
 
 
+def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
+    """Empareja Over<->Under, Más de<->Menos de, Ambos SI<->NO y Ganador Local<->Visita para devigging."""
+    if not cuotas_leidas:
+        return None
+    m = str(mercado or "").strip()
+    m_low = m.lower()
+    clave_op = None
+
+    if "ganador local" in m_low:
+        clave_op = "Ganador Visita (Incl. Prórroga)"
+    elif "ganador visita" in m_low:
+        clave_op = "Ganador Local (Incl. Prórroga)"
+    elif m_low == "ambos marcan (si)":
+        clave_op = "Ambos Marcan (NO)"
+    elif m_low == "ambos marcan (no)":
+        clave_op = "Ambos Marcan (SI)"
+    elif "over" in m_low:
+        clave_op = re.sub(r"\bover\b", "Under", m, flags=re.IGNORECASE)
+    elif "under" in m_low:
+        clave_op = re.sub(r"\bunder\b", "Over", m, flags=re.IGNORECASE)
+    elif "más de" in m_low or "mas de" in m_low:
+        clave_op = re.sub(r"\bm[aá]s de\b", "Menos de", m, flags=re.IGNORECASE)
+    elif "menos de" in m_low:
+        clave_op = re.sub(r"\bmenos de\b", "Más de", m, flags=re.IGNORECASE)
+
+    if clave_op:
+        val = _buscar_cuota_mercado_flexible(clave_op, cuotas_leidas, equipo_local, equipo_visita)
+        if val is not None and val > 1.0:
+            return val
+    return None
+
+
 def _completar_cuotas_faltantes_en_tabla(
     tabla: list[dict],
     cuotas_leidas: dict,
@@ -570,10 +603,14 @@ def _completar_cuotas_faltantes_en_tabla(
         if sin_cuota and fila_norm.get("Prob_Modelo_%") not in ("", None):
             cuota_encontrada = _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
             if cuota_encontrada is not None and cuota_encontrada > 1.0:
+                cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
+                prob_base = float(fila_norm.get("Prob_Cruda_%", fila_norm["Prob_Modelo_%"]))
+                fila_norm.setdefault("Prob_Cruda_%", prob_base)
                 p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
-                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
+                    prob_modelo_cruda=prob_base,
                     cuota_betplay=cuota_encontrada,
                     deporte=deporte_norm,
+                    cuota_opuesta=cuota_op,
                 )
                 fila_norm["Cuota_BetPlay"] = round(cuota_encontrada, 2)
                 fila_norm["Cuota_Justa"] = c_justa
@@ -582,11 +619,12 @@ def _completar_cuotas_faltantes_en_tabla(
                 fila_norm["EV_%"] = ev_d
 
         cuota_val = fila_norm.get("Cuota_BetPlay", "")
-        prob_imp = (
-            round(100.0 / float(cuota_val), 2)
-            if cuota_val not in ("", None, 0, 0.0) and not (isinstance(cuota_val, float) and pd.isna(cuota_val))
-            else 0.0
-        )
+        if fila_norm.get("Prob_Implicita_%") in ("", None, 0, 0.0):
+            fila_norm["Prob_Implicita_%"] = (
+                round(100.0 / float(cuota_val), 2)
+                if cuota_val not in ("", None, 0, 0.0) and not (isinstance(cuota_val, float) and pd.isna(cuota_val))
+                else 0.0
+            )
         equipo_ref = (
             equipo_local
             if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
@@ -594,7 +632,6 @@ def _completar_cuotas_faltantes_en_tabla(
         )
         fila_norm.setdefault("Equipo", equipo_ref)
         fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
-        fila_norm["Prob_Implicita_%"] = prob_imp
         tabla_out.append(fila_norm)
 
     tabla_out.sort(key=lambda x: float(x["EV_%"]) if x.get("EV_%") not in ("", None) else -999.0, reverse=True)
@@ -611,7 +648,7 @@ def _construir_tabla_calibrada(
     competicion: str,
 ) -> list[dict]:
     dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
-    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket")) else "futbol"
+    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket", "euroliga")) else "futbol"
 
     if _construir_tabla_externa is not None:
         tabla_ext = _construir_tabla_externa(
@@ -628,7 +665,20 @@ def _construir_tabla_calibrada(
             )
 
     if isinstance(probs_base, list):
-        filas_sync = evaluar_todos_los_mercados(probs_base, cuotas_betplay=cuotas_leidas, movimientos=movimientos)
+        try:
+            filas_sync = evaluar_todos_los_mercados(
+                probs_base,
+                cuotas_betplay=cuotas_leidas,
+                movimientos=movimientos,
+                deporte=deporte_norm,
+            )
+        except TypeError:
+            filas_sync = evaluar_todos_los_mercados(
+                probs_base,
+                cuotas_betplay=cuotas_leidas,
+                movimientos=movimientos,
+            )
+
         tabla_lista = []
         for f in filas_sync:
             mercado = str(f.get("Mercado", ""))
@@ -636,15 +686,23 @@ def _construir_tabla_calibrada(
                 continue
 
             fila_norm = dict(f)
+            cuota_val = fila_norm.get("Cuota_BetPlay")
+            if cuota_val in ("", None, 0, 0.0):
+                cuota_val = _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
 
-            if mercado in ("1X (Local o Empate)", "X2 (Visita o Empate)") and mercado in cuotas_leidas:
-                cuota_doble = float(cuotas_leidas[mercado])
+            # Recalibración explícita con perfil de deporte correcto y devigging real
+            if cuota_val not in ("", None, 0, 0.0) and float(cuota_val) > 1.0:
+                cuota_f = float(cuota_val)
+                cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
+                prob_base = float(fila_norm.get("Prob_Cruda_%", fila_norm["Prob_Modelo_%"]))
+                fila_norm.setdefault("Prob_Cruda_%", prob_base)
                 p_cal, p_imp, c_justa, ev_d = calibrar_probabilidad(
-                    prob_modelo_cruda=float(fila_norm["Prob_Modelo_%"]),
-                    cuota_betplay=cuota_doble,
+                    prob_modelo_cruda=prob_base,
+                    cuota_betplay=cuota_f,
                     deporte=deporte_norm,
+                    cuota_opuesta=cuota_op,
                 )
-                fila_norm["Cuota_BetPlay"] = round(cuota_doble, 2)
+                fila_norm["Cuota_BetPlay"] = round(cuota_f, 2)
                 fila_norm["Cuota_Justa"] = c_justa
                 fila_norm["Prob_Modelo_%"] = p_cal
                 fila_norm["Prob_Implicita_%"] = p_imp
@@ -671,10 +729,12 @@ def _construir_tabla_calibrada(
         if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
             continue
 
+        cuota_op = _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
         prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
             prob_modelo_cruda=prob_cruda,
             cuota_betplay=cuota,
             deporte=deporte_norm,
+            cuota_opuesta=cuota_op,
         )
 
         equipo_ref = (
@@ -689,6 +749,7 @@ def _construir_tabla_calibrada(
             "Linea": _extraer_linea_limpia(mercado),
             "Cuota_BetPlay": round(float(cuota), 2),
             "Cuota_Justa": cuota_justa,
+            "Prob_Cruda_%": round(float(prob_cruda) * 100.0 if float(prob_cruda) <= 1.0 else float(prob_cruda), 2),
             "Prob_Modelo_%": prob_cal_pct,
             "Prob_Implicita_%": prob_imp_pct,
             "EV_%": ev_pct,
@@ -702,22 +763,39 @@ def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -
     aud_up = (texto_auditoria or "").upper()
     ver_up = (texto_veredicto or "").upper()
 
-    if "BLOQUEA" in aud_up or "RECHAZA" in aud_up or "NO OPERAR" in ver_up:
+    # 1. Buscar primero el formato explícito del Consejo: DICTAMEN_CONTEXTO: ...
+    m_dict = re.search(
+        r"\*{0,2}DICTAMEN_CONTEXTO\s*:\*{0,2}\s*\*{0,2}(DESACUERDO|BLOQUEA|RECHAZA|RESPALDA\s+CON\s+RIESGO|RESPALDA)\*{0,2}",
+        aud_up,
+    )
+    if m_dict:
+        valor_d = re.sub(r"\s+", " ", m_dict.group(1)).strip()
+        if valor_d in ("DESACUERDO", "BLOQUEA", "RECHAZA"):
+            dictamen = "BLOQUEA"
+        elif valor_d == "RESPALDA CON RIESGO":
+            dictamen = "RESPALDA CON RIESGO"
+        else:
+            dictamen = "RESPALDA"
+    elif (
+        re.search(r"^\s*\*{0,2}(?:DESACUERDO|BLOQUEA|RECHAZA)\*{0,2}\b", aud_up, flags=re.MULTILINE)
+        or re.search(r"(?:DICTAMEN|VEREDICTO)\s*[:\-]\s*\*{0,2}(?:DESACUERDO|BLOQUEA|RECHAZA|NO\s+OPERAR)\*{0,2}", aud_up)
+    ):
         dictamen = "BLOQUEA"
-    elif "CON RIESGO" in aud_up or "RIESGO" in aud_up:
+    elif re.search(r"\bRESPALDA\s+CON\s+RIESGO\b", aud_up):
         dictamen = "RESPALDA CON RIESGO"
     else:
         dictamen = "RESPALDA"
 
-    if "MEDIA-ALTA" in ver_up or "MEDIA ALTA" in ver_up:
-        confianza = "media-alta"
-    elif "ALTA" in ver_up:
-        confianza = "alta"
-    elif "BAJA" in ver_up:
-        confianza = "baja"
-    else:
-        confianza = "media"
+    # 2. Fail-closed: si el veredicto del Juez contiene "NO OPERAR" (en negrita o suelto), bloquea
+    if re.search(r"\bNO\s+OPERAR\b", ver_up):
+        dictamen = "BLOQUEA"
 
+    # 3. Confianza tolerando asteriscos de markdown (*Confianza:* Alta / **Confianza:** Alta)
+    m_conf = re.search(
+        r"\*{0,2}CONFIANZA\s*:\*{0,2}\s*\*{0,2}(MEDIA[-\s]ALTA|ALTA|MEDIA|BAJA)\*{0,2}",
+        ver_up,
+    )
+    confianza = m_conf.group(1).lower().replace(" ", "-") if m_conf else "media"
     return dictamen, confianza
 
 
@@ -747,8 +825,8 @@ def _enriquecer_tabla_con_kelly(
         ev_maximo = 18.0
         div_maxima = 25.0
 
-    # Permite hasta 2 picks independientes por partido en ambos modos y deportes
-    max_picks_partido = 2
+    # Alineado con consejo_ia.py v2.4: 2 solo en AXIOM_Quant NBA, 1 en el resto
+    max_picks_partido = 2 if (es_b2i and es_nba) else 1
     permitir_misma_familia = False
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -844,7 +922,7 @@ def _enriquecer_tabla_con_kelly(
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.2)")
+st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.4)")
 
 with st.sidebar:
     st.header("Gestión de Banca (Kelly Blindado)")
@@ -855,7 +933,7 @@ with st.sidebar:
         value=100000,
         step=10000,
     )
-    st.caption("AXIOM v2.2 | Fútbol: Prob>=65%, Cuota>=1.50 | NBA: Prob>=66.5%, Cuota 1.45-1.64 (sin Over>=1.65) | Máx 2 picks indep./partido.")
+    st.caption("AXIOM v2.4 | Bitácora: máx 1 pick/partido (Fútbol >=65%, Cuota>=1.50 | NBA >=66.5%, Cuota 1.45-1.64 sin Over>=1.65).")
 
     st.divider()
     modo_perfil = st.radio(
@@ -867,10 +945,10 @@ with st.sidebar:
     if "AXIOM_Quant" in modo_perfil:
         st.caption(
             "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=62.5% | 3.0%<=EV<=16.0% | Div<=20 pts | "
-            "Máx 2 picks independientes/partido (No duplica en Google Sheets)."
+            "Máx 2 picks indep. en NBA / 1 en Fútbol (No duplica en Google Sheets)."
         )
     else:
-        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Máx 2 picks indep. | Stake redondeado a $500.")
+        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Máx 1 pick/partido | Stake redondeado a $500.")
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -903,6 +981,8 @@ if "filtro_cuantitativo_map" not in st.session_state:
     st.session_state["filtro_cuantitativo_map"] = {}
 if "ultimo_resultado_sim" not in st.session_state:
     st.session_state["ultimo_resultado_sim"] = {}
+if "picks_enviados_gs" not in st.session_state:
+    st.session_state["picks_enviados_gs"] = set()
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
 fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now(ZONA_CO)).strftime("%Y-%m-%d")
@@ -984,8 +1064,13 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", use_c
             "tabla_completa": tabla_completa,
             "meta": meta,
             "intel": intel,
+            "aj_base": {
+                "atq_loc": aj_atq_loc,
+                "def_loc": aj_def_loc,
+                "atq_vis": aj_atq_vis,
+                "def_vis": aj_def_vis,
+            },
         }
-        # Reiniciar veredicto previo al recalcular cuotas
         st.session_state["ultimo_resultado_sim"].pop(clave_partido, None)
 
 filtro_res = st.session_state["filtro_cuantitativo_map"].get(clave_partido)
@@ -1032,6 +1117,8 @@ st.subheader("2️⃣ Parte Oficial en Aleia (Solo para partidos con valor)")
 parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
 parte_editado = ""
 contexto_manual = ""
+resim_atq_loc = 0.0
+resim_atq_vis = 0.0
 
 if not filtro_res:
     st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático antes de consultar a Aleia.")
@@ -1095,6 +1182,22 @@ else:
             st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
             st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or txt_sin_bajas}")
 
+    c_rj1, c_rj2 = st.columns(2)
+    with c_rj1:
+        resim_atq_loc = st.number_input(
+            f"Ajuste extra ataque {eq_loc} % por bajas nuevas de Aleia (0 = sin cambios)",
+            value=0.0,
+            step=1.0,
+            key=f"resim_loc_{clave_parte_fecha}",
+        )
+    with c_rj2:
+        resim_atq_vis = st.number_input(
+            f"Ajuste extra ataque {eq_vis} % por bajas nuevas de Aleia (0 = sin cambios)",
+            value=0.0,
+            step=1.0,
+            key=f"resim_vis_{clave_parte_fecha}",
+        )
+
     contexto_manual = st.text_input(
         "Dato Táctico Adicional del Operador (opcional, ej: 'Visita con rotación' o 'Final de vuelta')",
         value="",
@@ -1118,37 +1221,114 @@ if filtro_res and picks_candidatos_activos:
             st.error("Primero consulta a Aleia o pega el parte oficial/bajas en el cuadro del **Paso 2** antes de auditar.")
             st.stop()
 
+        tabla_para_auditar = filtro_res["tabla_completa"]
+        meta_para_auditar = filtro_res["meta"]
+
+        # Re-simular preservando los ajustes manuales del Paso 1 si Aleia reportó bajas nuevas
+        if resim_atq_loc != 0.0 or resim_atq_vis != 0.0:
+            with st.spinner("Re-simulando Monte Carlo con el ajuste de bajas de Aleia..."):
+                row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
+                row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
+                row_loc["nombre"] = eq_loc
+                row_vis["nombre"] = eq_vis
+                intel_base = filtro_res["intel"]
+                aj_base = filtro_res.get("aj_base", {})
+                probs_re, meta_re = ejecutar_simulacion_montecarlo(
+                    competicion=comp_sel,
+                    datos_local=row_loc,
+                    datos_visita=row_vis,
+                    inteligencia=intel_base,
+                    cuotas_betplay=filtro_res["cuotas_leidas"],
+                    ajuste_ataque_local=float(aj_base.get("atq_loc", intel_base.get("ajuste_ataque_local", 0.0))) + resim_atq_loc,
+                    ajuste_defensa_local=float(aj_base.get("def_loc", intel_base.get("ajuste_defensa_local", 0.0))),
+                    ajuste_ataque_visita=float(aj_base.get("atq_vis", intel_base.get("ajuste_ataque_visita", 0.0))) + resim_atq_vis,
+                    ajuste_defensa_visita=float(aj_base.get("def_vis", intel_base.get("ajuste_defensa_visita", 0.0))),
+                )
+                tabla_para_auditar = _construir_tabla_calibrada(
+                    cuotas_leidas=filtro_res["cuotas_leidas"],
+                    probs_base=probs_re,
+                    meta=meta_re,
+                    movimientos={},
+                    equipo_local=eq_loc,
+                    equipo_visita=eq_vis,
+                    competicion=comp_sel,
+                )
+                meta_para_auditar = meta_re
+                tabla_pre_kelly = _enriquecer_tabla_con_kelly(
+                    tabla_completa=tabla_para_auditar,
+                    banca_cop=banca_cop,
+                    dictamen="RESPALDA",
+                    confianza="alta",
+                    competicion=comp_sel,
+                    modo_perfil=modo_perfil,
+                )
+
         contexto_consolidado = (
             f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
             f"{parte_editado.strip()}\n\n"
             f"NOTA TÁCTICA ADICIONAL DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
         ).strip()
 
-        with st.spinner("Auditando candidatos aprobados con contexto real y emitiendo veredicto..."):
+        with st.spinner("Auditando tabla completa con contexto real y emitiendo veredicto..."):
             auditoria, veredicto = consultar_consejo_ia(
                 comp_sel,
                 eq_loc,
                 eq_vis,
-                filtro_res["meta"],
+                meta_para_auditar,
                 filtro_res["intel"],
-                picks_candidatos_activos,
+                tabla_pre_kelly,
                 contexto_consolidado,
                 regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
                 modo_perfil=modo_perfil,
             )
             dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
+            tabla_final_aud = _enriquecer_tabla_con_kelly(
+                tabla_completa=tabla_para_auditar,
+                banca_cop=banca_cop,
+                dictamen=dictamen_ctx,
+                confianza=confianza_ctx,
+                competicion=comp_sel,
+                modo_perfil=modo_perfil,
+            )
+
+            es_modo_bitacora = "AXIOM_Quant" not in str(modo_perfil)
+            msg_sync = ""
+            if es_modo_bitacora:
+                try:
+                    from bitacora import registrar_picks_aprobados
+                    n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto)
+                    if n_reg > 0:
+                        msg_sync += f"Bitácora local: {n_reg} pick(s) guardado(s). "
+                except Exception as _e_bit:
+                    msg_sync += f"Bitácora local aviso: {_e_bit}. "
+
+                n_gs, estado_gs = _sincronizar_picks_google_sheets(
+                    comp_sel,
+                    eq_loc,
+                    eq_vis,
+                    tabla_final_aud,
+                    dictamen_ctx,
+                    confianza_ctx,
+                    modo_perfil=modo_perfil,
+                )
+                puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+                if n_gs > 0:
+                    msg_sync += f"Google Sheets [{puerta_txt}]: {n_gs} pick(s) enviado(s) ({estado_gs})."
+                else:
+                    msg_sync += f"Google Sheets [{puerta_txt}]: {estado_gs}."
+
             st.session_state["ultimo_resultado_sim"][clave_partido] = {
                 "cuotas_leidas": filtro_res["cuotas_leidas"],
-                "tabla_completa": filtro_res["tabla_completa"],
-                "meta": filtro_res["meta"],
+                "tabla_completa": tabla_para_auditar,
+                "meta": meta_para_auditar,
                 "intel": filtro_res["intel"],
                 "auditoria": auditoria,
                 "veredicto": veredicto,
                 "dictamen_ctx": dictamen_ctx,
                 "confianza_ctx": confianza_ctx,
                 "modo_auditado": modo_perfil,
-                "ya_sincronizado_bitacora": False,
+                "msg_sync": msg_sync,
             }
 
 res_sim = st.session_state["ultimo_resultado_sim"].get(clave_partido)
@@ -1178,7 +1358,7 @@ if res_sim:
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
         "under" in str(r.get("Mercado", "")).lower() and float(r.get("Stake_%", 0) or 0) > 0 for r in tabla_final
     ):
-        st.warning("Aviso AXIOM v2.2 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+        st.warning("Aviso AXIOM v2.4 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
 
     c_aud, c_ver = st.columns(2)
     with c_aud:
@@ -1187,31 +1367,9 @@ if res_sim:
     with c_ver:
         st.subheader("Veredicto Final (Juez Cuantitativo)")
         st.success(veredicto)
-
-        es_modo_bitacora = "AXIOM_Quant" not in str(modo_perfil)
-        if es_modo_bitacora and not es_vista_previa and not res_sim.get("ya_sincronizado_bitacora"):
-            try:
-                from bitacora import registrar_picks_aprobados
-                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final, auditoria, veredicto)
-                if n_reg > 0:
-                    st.caption(f"Bitácora local: {n_reg} pick(s) guardado(s) en historial_picks.csv")
-            except Exception as _e_bit:
-                st.caption(f"Bitácora local aviso: {_e_bit}")
-
-            n_gs, estado_gs = _sincronizar_picks_google_sheets(
-                comp_sel, eq_loc, eq_vis, tabla_final, dictamen_ctx, confianza_ctx
-            )
-            puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-            if n_gs > 0:
-                st.caption(f"Google Sheets: {n_gs} pick(s) enviado(s) a Bitacora_AXIOM [{puerta_txt}] ({estado_gs}).")
-            elif "NO OPERAR" in estado_gs or "BLOQUEADO" in estado_gs:
-                st.caption(f"Google Sheets [{puerta_txt}]: sin registro ({estado_gs}).")
-            else:
-                st.error(f"Google Sheets [{puerta_txt}] falló: {estado_gs}")
-            res_sim["ya_sincronizado_bitacora"] = True
-        elif es_vista_previa:
-            st.caption("Sincronización a Google Sheets bloqueada: cambia al modo auditado o re-ejecuta Paso 3.")
-        elif not es_modo_bitacora:
+        if res_sim.get("msg_sync"):
+            st.caption(res_sim["msg_sync"])
+        elif "AXIOM_Quant" in str(modo_perfil):
             st.caption("Modo AXIOM_Quant | Bet2Invest activo: no se duplica registro en Google Sheets.")
 
     stakes_activos = [
@@ -1231,8 +1389,8 @@ if res_sim:
     )
 
     veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
-    m_conf = re.search(r"Confianza:\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
-    m_riesgo = re.search(r"Riesgo principal:\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
+    m_conf = re.search(r"\*{0,2}Confianza:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
+    m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
 
     confianza_linea = m_conf.group(1).strip() if m_conf else confianza_ctx.capitalize()
     riesgo_linea = (

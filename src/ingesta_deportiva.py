@@ -1,5 +1,7 @@
 import os
 import re
+import time
+import unicodedata
 import datetime as dt
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -33,6 +35,14 @@ LIGAS_SOPORTADAS = {
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
+# Caché en memoria de modelos Gemini (evita consultar /v1beta/models en cada partido)
+_CACHE_MODELOS_GEMINI: Dict[str, Any] = {"ts": 0.0, "modelos": []}
+
+
+def _es_baloncesto(texto: str) -> bool:
+    t = str(texto or "").lower()
+    return any(k in t for k in ("nba", "baloncesto", "basketball", "euroliga", "wnba", "acb"))
+
 
 def _obtener_api_sports_key() -> str:
     k = os.environ.get("API_SPORTS_KEY", "").strip()
@@ -44,6 +54,44 @@ def _obtener_api_sports_key() -> str:
             if ln.startswith("API_SPORTS_KEY="):
                 return ln.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
+
+
+def _obtener_gemini_key() -> str:
+    gk = os.environ.get("GEMINI_API_KEY", "").strip()
+    if gk:
+        return gk
+    if ARCHIVO_ENV.exists():
+        for ln in ARCHIVO_ENV.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = ln.strip()
+            if ln.startswith("GEMINI_API_KEY="):
+                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _obtener_modelos_gemini(gk: str) -> List[str]:
+    ahora = time.time()
+    if _CACHE_MODELOS_GEMINI["modelos"] and (ahora - _CACHE_MODELOS_GEMINI["ts"]) < 21600:
+        return _CACHE_MODELOS_GEMINI["modelos"]
+    try:
+        resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}",
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            mods = [
+                m["name"].replace("models/", "")
+                for m in resp.json().get("models", [])
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+                and "gemini" in m.get("name", "")
+                and "embedding" not in m.get("name", "")
+            ]
+            if mods:
+                _CACHE_MODELOS_GEMINI["ts"] = ahora
+                _CACHE_MODELOS_GEMINI["modelos"] = mods
+                return mods
+    except Exception:
+        pass
+    return _CACHE_MODELOS_GEMINI["modelos"] or ["gemini-2.0-flash", "gemini-1.5-flash"]
 
 
 def _extraer_stat(stats: List[Dict[str, Any]], nombres: List[str], default: float = 0.0) -> float:
@@ -100,11 +148,11 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
                     media_anotada = (pf_total / pj) if pf_total > 0 else 82.0
                     media_recibida = (pa_total / pj) if pa_total > 0 else 82.0
 
-                    # Ajuste de localía estándar en baloncesto europeo
-                    atq_loc = round(media_anotada * 1.025, 2)
-                    def_loc = round(media_recibida * 0.975, 2)
-                    atq_vis = round(media_anotada * 0.975, 2)
-                    def_vis = round(media_recibida * 1.025, 2)
+                    # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
+                    atq_loc = round(media_anotada, 2)
+                    def_loc = round(media_recibida, 2)
+                    atq_vis = round(media_anotada, 2)
+                    def_vis = round(media_recibida, 2)
 
                     filas.append({
                         "competicion": nombre_liga,
@@ -189,16 +237,18 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
                     media_anotada = gf / pj if gf > 0 else 1.35
                     media_recibida = gc / pj if gc > 0 else 1.35
 
+                # Medias NEUTRAS: la localía (+1.2/-1.2 en NBA, *1.08/*0.94 en Fútbol)
+                # la aplica exclusivamente nucleo_montecarlo.py para evitar localía doble/triple.
                 if deporte_norm == "FUTBOL":
-                    atq_loc = round(media_anotada * 1.12, 3)
-                    def_loc = round(media_recibida * 0.90, 3)
-                    atq_vis = round(media_anotada * 0.88, 3)
-                    def_vis = round(media_recibida * 1.10, 3)
+                    atq_loc = round(media_anotada, 3)
+                    def_loc = round(media_recibida, 3)
+                    atq_vis = round(media_anotada, 3)
+                    def_vis = round(media_recibida, 3)
                 else:
-                    atq_loc = round(media_anotada * 1.02, 2)
-                    def_loc = round(media_recibida * 0.98, 2)
-                    atq_vis = round(media_anotada * 0.98, 2)
-                    def_vis = round(media_recibida * 1.02, 2)
+                    atq_loc = round(media_anotada, 2)
+                    def_loc = round(media_recibida, 2)
+                    atq_vis = round(media_anotada, 2)
+                    def_vis = round(media_recibida, 2)
 
                 filas.append({
                     "competicion": nombre_liga,
@@ -285,6 +335,8 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
         "ajuste_atq": 0.0,
         "ajuste_def": 0.0,
     }
+    es_basket = (deporte_api == "basketball") or _es_baloncesto(slug)
+
     try:
         url_sched = f"https://site.api.espn.com/apis/site/v2/sports/{deporte_api}/{slug}/teams/{equipo_id}/schedule"
         r = requests.get(url_sched, headers=HEADERS, timeout=8)
@@ -325,9 +377,12 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                     continue
                 pos = inj.get("athlete", {}).get("position", {}).get("abbreviation", "")
                 res["bajas"].append(f"{nombre} ({pos} - {estado})")
-                peso = 3.0 if str(estado).lower() == "out" else 1.2
-                res["ajuste_atq"] -= peso
-                res["ajuste_def"] += peso * 0.8
+                # En baloncesto (NBA), nucleo_montecarlo.py calcula el impacto de bajas
+                # desde la lista `bajas` (_calcular_impacto_bajas_nba). No descontar dos veces.
+                if not es_basket:
+                    peso = 3.0 if str(estado).lower() == "out" else 1.2
+                    res["ajuste_atq"] -= peso
+                    res["ajuste_def"] += peso * 0.8
     except Exception:
         pass
 
@@ -346,7 +401,7 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
     }
     if deporte_api != "basketball_apisports":
         try:
-            url_sb = f"https://site.api.espn.com/apis/site/v2/sports/{deporte_api}/{slug}/scoreboard"
+            url_sb = f"https://site.api.espn.com/apis/v2/sports/{deporte_api}/{slug}/scoreboard"
             rs = requests.get(url_sb, headers=HEADERS, timeout=8)
             if rs.status_code == 200:
                 events = rs.json().get("events", [])
@@ -361,7 +416,10 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
                         texto_ronda = f"{notas} {semana} {season_type}".strip()
                         ctx["detalle_ronda"] = texto_ronda or ev.get("name", "")
                         ctx["sede"] = sede
-                        palabras_clave = ["final", "semifinal", "cuadrangular", "playoff", "eliminat", "knockout", "quarterfinal", "octavos", "cuartos", "vuelta", "ida"]
+                        palabras_clave = [
+                            "final", "semifinal", "cuadrangular", "playoff", "eliminat",
+                            "knockout", "quarterfinal", "octavos", "cuartos", "vuelta", "ida",
+                        ]
                         if any(pk in texto_ronda.lower() for pk in palabras_clave):
                             ctx["tipo_partido"] = f"INSTANCIA DECISIVA ({texto_ronda})"
                             ctx["es_instancia_decisiva"] = True
@@ -372,7 +430,7 @@ def _detectar_contexto_partido_espn(deporte_api: str, slug: str, id_loc: str, id
             pass
 
     try:
-        q = urllib.parse.quote(f"\"{eq_loc}\" \"{eq_vis}\" (previa OR alineacion OR bajas OR convocatoria) when:3d")
+        q = urllib.parse.quote(f'"{eq_loc}" "{eq_vis}" (previa OR alineacion OR bajas OR convocatoria) when:3d')
         url_rss = f"https://news.google.com/rss/search?q={q}&hl=es-419&gl=CO&ceid=CO:es-419"
         rn = requests.get(url_rss, headers=HEADERS, timeout=8)
         if rn.status_code == 200:
@@ -393,8 +451,26 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
     df = pd.read_csv(ARCHIVO_MATRIZ, sep=";", encoding="utf-8-sig")
     df_liga = df[df["competicion"] == competicion]
 
-    fila_loc = df_liga[df_liga["equipo"] == equipo_local].iloc[0]
-    fila_vis = df_liga[df_liga["equipo"] == equipo_visita].iloc[0]
+    df_loc = df_liga[df_liga["equipo"] == equipo_local]
+    df_vis = df_liga[df_liga["equipo"] == equipo_visita]
+
+    if df_loc.empty or df_vis.empty:
+        return {
+            "tipo_partido": "Liga Regular / Jornada Estándar",
+            "es_instancia_decisiva": False,
+            "detalle_ronda": "No especificada",
+            "sede": "Estadio / Pabellón Local",
+            "titulares_previa": [],
+            "local": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+            "visita": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+            "ajuste_ataque_local": 0.0,
+            "ajuste_defensa_local": 0.0,
+            "ajuste_ataque_visita": 0.0,
+            "ajuste_defensa_visita": 0.0,
+        }
+
+    fila_loc = df_loc.iloc[0]
+    fila_vis = df_vis.iloc[0]
 
     id_loc = str(fila_loc["equipo_id"])
     id_vis = str(fila_vis["equipo_id"])
@@ -429,13 +505,13 @@ def obtener_inteligencia_completa_partido(competicion: str, equipo_local: str, e
     aj_atq_vis = info_vis["ajuste_atq"]
     aj_def_vis = info_vis["ajuste_def"]
 
-    if info_loc["pj_5"] >= 3 and fila_loc["media_anotada"] > 0:
+    if info_loc["pj_5"] >= 3 and float(fila_loc["media_anotada"]) > 0:
         ratio_atq_l = (info_loc["gf_5"] / float(fila_loc["media_anotada"])) - 1.0
         ratio_def_l = (info_loc["gc_5"] / max(float(fila_loc["media_recibida"]), 0.4)) - 1.0
         aj_atq_loc += max(-15.0, min(15.0, ratio_atq_l * 70.0))
         aj_def_loc += max(-15.0, min(15.0, ratio_def_l * 70.0))
 
-    if info_vis["pj_5"] >= 3 and fila_vis["media_anotada"] > 0:
+    if info_vis["pj_5"] >= 3 and float(fila_vis["media_anotada"]) > 0:
         ratio_atq_v = (info_vis["gf_5"] / float(fila_vis["media_anotada"])) - 1.0
         ratio_def_v = (info_vis["gc_5"] / max(float(fila_vis["media_recibida"]), 0.4)) - 1.0
         aj_atq_vis += max(-15.0, min(15.0, ratio_atq_v * 70.0))
@@ -514,20 +590,83 @@ def obtener_noticias_previas(equipo_local: str, equipo_visita: str, competicion:
     return titulares_limpios
 
 
-def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, info_loc, info_vis, contexto):
-    import datetime as _dt, json as _json, os as _os, pathlib as _pl
+def _norm_txt(s: str) -> str:
+    s = unicodedata.normalize("NFKD", str(s or "").lower())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\s]", " ", s)
 
-    def _set_bajas(bl, bv, res=""):
-        if bl and not info_loc.get("bajas"):
+
+def _tokens_nombre_jugador(item_o_nombre: str) -> List[str]:
+    nombre_raw = str(item_o_nombre or "").split("(")[0].split(" - ")[0].strip()
+    return [t for t in _norm_txt(nombre_raw).split() if len(t) >= 2]
+
+
+def _cubre_bajas_espn(lista_espn: List[str], lista_ia: List[str]) -> bool:
+    """
+    Valida cobertura estricta y sin extras no reportados en NBA:
+    - Cada jugador de ESPN debe coincidir en al menos 2 tokens (o apellido+nombre completo si solo hay 1).
+    - No permite que Gemini agregue jugadores fuera del parte de ESPN.
+    """
+    if not lista_espn:
+        return True
+    if not lista_ia:
+        return False
+
+    tokens_espn_por_jugador = [_tokens_nombre_jugador(x) for x in lista_espn]
+    tokens_ia_por_jugador = [_tokens_nombre_jugador(x) for x in lista_ia]
+
+    for tks_esp in tokens_espn_por_jugador:
+        if not tks_esp:
+            continue
+        req = 1 if len(tks_esp) == 1 else 2
+        encontrado = False
+        for tks_ia in tokens_ia_por_jugador:
+            if len(set(tks_esp) & set(tks_ia)) >= req:
+                encontrado = True
+                break
+        if not encontrado:
+            return False
+
+    # Rechazar si Gemini agrega bajas no presentes en ESPN
+    for tks_ia in tokens_ia_por_jugador:
+        if not tks_ia:
+            continue
+        req = 1 if len(tks_ia) == 1 else 2
+        if not any(len(set(tks_ia) & set(tks_esp)) >= req for tks_esp in tokens_espn_por_jugador if tks_esp):
+            return False
+
+    return True
+
+
+def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, info_loc, info_vis, contexto):
+    import datetime as _dt, json as _json
+
+    es_basket = _es_baloncesto(competicion)
+    ya_tenia_loc = bool(info_loc.get("bajas"))
+    ya_tenia_vis = bool(info_vis.get("bajas"))
+
+    def _set_bajas(
+        bl,
+        bv,
+        res="",
+        reemplazar_loc: bool = False,
+        reemplazar_vis: bool = False,
+        aplicar_pen_futbol_loc: bool = False,
+        aplicar_pen_futbol_vis: bool = False,
+    ):
+        if bl and (reemplazar_loc or not info_loc.get("bajas")):
             info_loc["bajas"] = bl
-            pen_l = min(14.0, len(bl) * 2.5)
-            info_loc["ajuste_atq"] = max(-18.0, round(info_loc.get("ajuste_atq", 0.0) - pen_l, 1))
-            info_loc["ajuste_def"] = min(18.0, round(info_loc.get("ajuste_def", 0.0) + pen_l * 0.8, 1))
-        if bv and not info_vis.get("bajas"):
+            # En baloncesto (NBA), nucleo_montecarlo.py descuenta las bajas internamente.
+            if not es_basket and aplicar_pen_futbol_loc:
+                pen_l = min(14.0, len(bl) * 2.5)
+                info_loc["ajuste_atq"] = max(-18.0, round(info_loc.get("ajuste_atq", 0.0) - pen_l, 1))
+                info_loc["ajuste_def"] = min(18.0, round(info_loc.get("ajuste_def", 0.0) + pen_l * 0.8, 1))
+        if bv and (reemplazar_vis or not info_vis.get("bajas")):
             info_vis["bajas"] = bv
-            pen_v = min(14.0, len(bv) * 2.5)
-            info_vis["ajuste_atq"] = max(-18.0, round(info_vis.get("ajuste_atq", 0.0) - pen_v, 1))
-            info_vis["ajuste_def"] = min(18.0, round(info_vis.get("ajuste_def", 0.0) + pen_v * 0.8, 1))
+            if not es_basket and aplicar_pen_futbol_vis:
+                pen_v = min(14.0, len(bv) * 2.5)
+                info_vis["ajuste_atq"] = max(-18.0, round(info_vis.get("ajuste_atq", 0.0) - pen_v, 1))
+                info_vis["ajuste_def"] = min(18.0, round(info_vis.get("ajuste_def", 0.0) + pen_v * 0.8, 1))
         if res:
             contexto.setdefault("titulares_previa", []).insert(0, f"[Parte Oficial Verificado] {res}")
 
@@ -554,21 +693,9 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
         except Exception:
             pass
 
-    gk = _os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gk:
-        ep = _pl.Path(__file__).resolve().parent.parent / ".env"
-        if ep.exists():
-            for ln in ep.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if ln.strip().startswith("GEMINI_API_KEY="):
-                    gk = ln.split("=", 1)[1].strip().strip('"').strip("'")
-                    break
-
+    gk = _obtener_gemini_key()
     if gk:
-        mods = [
-            m["name"].replace("models/", "")
-            for m in requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={gk}", timeout=8).json().get("models", [])
-            if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in m.get("name", "") and "embedding" not in m.get("name", "")
-        ]
+        mods = _obtener_modelos_gemini(gk)
         if bajas_espn_loc or bajas_espn_vis:
             pr = (
                 f"Partido NBA: {equipo_local} vs {equipo_visita}. "
@@ -577,7 +704,7 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                 f"- {equipo_visita}: {', '.join(bajas_espn_vis) or 'Sin bajas'}\n\n"
                 "Responde SOLO JSON con claves bajas_local, bajas_visita y resumen_oficial. "
                 "Cada elemento en bajas_local y bajas_visita debe tener el formato exacto: "
-                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
+                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT, DOUBTFUL o QUESTIONABLE, "
                 "impacto es alto/medio/bajo (usa 'alto' para estrellas/titulares clave), "
                 "y perfil es ofensivo/defensivo/mixto."
             )
@@ -588,7 +715,7 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                 "Busca injury report o bajas oficiales hoy y responde SOLO JSON con claves "
                 "bajas_local, bajas_visita y resumen_oficial. "
                 "Cada elemento en bajas_local y bajas_visita debe ser un string con formato exacto: "
-                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT o DOUBTFUL, "
+                "'Nombre - ESTADO (impacto, perfil)' donde ESTADO es OUT, DOUBTFUL o QUESTIONABLE, "
                 "impacto es alto/medio/bajo segun importancia en rotacion, "
                 "y perfil es ofensivo/defensivo/mixto."
             )
@@ -602,11 +729,35 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
                     timeout=20,
                 )
                 if rp.status_code == 200:
-                    rw = "".join(x.get("text", "") for x in rp.json().get("candidates", [{}])[0].get("content", {}).get("parts", []))
+                    rw = "".join(
+                        x.get("text", "")
+                        for x in rp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    )
                     m = re.search(r"\{.*\}", rw, flags=re.DOTALL)
                     if m:
                         d = _json.loads(m.group(0))
-                        _set_bajas([str(x) for x in d.get("bajas_local", []) if x], [str(x) for x in d.get("bajas_visita", []) if x], str(d.get("resumen_oficial", "")))
+                        bl_ia = [str(x) for x in d.get("bajas_local", []) if x]
+                        bv_ia = [str(x) for x in d.get("bajas_visita", []) if x]
+
+                        cubre_loc = (not es_basket) or _cubre_bajas_espn(bajas_espn_loc, bl_ia)
+                        cubre_vis = (not es_basket) or _cubre_bajas_espn(bajas_espn_vis, bv_ia)
+
+                        bl_ok = bl_ia if cubre_loc else bajas_espn_loc
+                        bv_ok = bv_ia if cubre_vis else bajas_espn_vis
+
+                        # Penalización por equipo en fútbol: solo si el equipo no tenía bajas ya descontadas
+                        pen_loc = (not es_basket) and (not ya_tenia_loc) and bool(bl_ok)
+                        pen_vis = (not es_basket) and (not ya_tenia_vis) and bool(bv_ok)
+
+                        _set_bajas(
+                            bl_ok,
+                            bv_ok,
+                            str(d.get("resumen_oficial", "")),
+                            reemplazar_loc=es_basket and cubre_loc,
+                            reemplazar_vis=es_basket and cubre_vis,
+                            aplicar_pen_futbol_loc=pen_loc,
+                            aplicar_pen_futbol_vis=pen_vis,
+                        )
                         return
             except Exception:
                 continue
@@ -616,4 +767,8 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
             bajas_espn_loc,
             bajas_espn_vis,
             f"{equipo_local}: {', '.join(bajas_espn_loc) or 'Sin bajas'} | {equipo_visita}: {', '.join(bajas_espn_vis) or 'Sin bajas'}",
+            reemplazar_loc=es_basket,
+            reemplazar_vis=es_basket,
+            aplicar_pen_futbol_loc=False,
+            aplicar_pen_futbol_vis=False,
         )

@@ -18,6 +18,25 @@ def normal_cdf(x: float, mu: float, sigma: float) -> float:
     return 0.5 * (1.0 + math.erf((x - mu) / (sigma * math.sqrt(2.0))))
 
 
+def _tokens_unicos_equipos(loc_nombre: str, vis_nombre: str) -> Tuple[List[str], List[str]]:
+    """
+    Extrae tokens distintivos para cada equipo, eliminando palabras compartidas
+    (ej. 'los', 'angeles' en LA Lakers vs LA Clippers).
+    """
+    loc_raw = {t for t in re.split(r"\W+", (loc_nombre or "").lower()) if len(t) >= 3}
+    vis_raw = {t for t in re.split(r"\W+", (vis_nombre or "").lower()) if len(t) >= 3}
+    stopwords = {"los", "las", "the", "new", "san", "club", "real", "city", "united", "estado", "de"}
+    compartidos = (loc_raw & vis_raw) | stopwords
+    loc_uniq = sorted(loc_raw - compartidos)
+    vis_uniq = sorted(vis_raw - compartidos)
+    return loc_uniq, vis_uniq
+
+
+def _contiene_token(texto: str, tokens: List[str]) -> bool:
+    """Coincidencia por palabra completa (evita falsos positivos por substring)."""
+    return any(re.search(rf"\b{re.escape(t)}\b", texto) for t in tokens)
+
+
 def simular_partido_hibrido(
     competicion: str,
     datos_local: Dict[str, Any],
@@ -27,92 +46,163 @@ def simular_partido_hibrido(
     movimientos: Dict[str, str],
     ajuste_ataque_local: float = 1.0,
     ajuste_ataque_visita: float = 1.0,
-    n_simulaciones: int = 15000
+    n_simulaciones: int = 15000,
+    ajuste_defensa_local: float = 1.0,
+    ajuste_defensa_visita: float = 1.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Contrato: ajuste_ataque_* y ajuste_defensa_* son MULTIPLICADORES (1.0 = sin cambio).
+    - ajuste_defensa_local > 1.0 significa que el local concede más goles/puntos.
+    - ajuste_defensa_visita > 1.0 significa que la visita concede más goles/puntos.
+    """
     if es_baloncesto(competicion):
         return _simular_nba(
-            datos_local, datos_visita, inteligencia,
-            cuotas_betplay, movimientos,
-            ajuste_ataque_local, ajuste_ataque_visita, n_simulaciones
+            datos_local,
+            datos_visita,
+            inteligencia,
+            cuotas_betplay,
+            movimientos,
+            ajuste_ataque_local,
+            ajuste_ataque_visita,
+            n_simulaciones,
+            ajuste_defensa_local,
+            ajuste_defensa_visita,
         )
     return _simular_futbol(
-        datos_local, datos_visita, inteligencia,
-        cuotas_betplay, movimientos,
-        ajuste_ataque_local, ajuste_ataque_visita, n_simulaciones
+        datos_local,
+        datos_visita,
+        inteligencia,
+        cuotas_betplay,
+        movimientos,
+        ajuste_ataque_local,
+        ajuste_ataque_visita,
+        n_simulaciones,
+        ajuste_defensa_local,
+        ajuste_defensa_visita,
     )
 
 
-def _extraer_lineas_referencia_nba(cuotas_betplay: Dict[str, float]) -> Tuple[Any, Any]:
-    """Detecta línea de total y hándicap local desde las cuotas pegadas para calibrar."""
-    linea_total = None
+def _extraer_lineas_referencia_nba(
+    cuotas_betplay: Dict[str, float],
+    loc_tokens: List[str] | None = None,
+    vis_tokens: List[str] | None = None,
+) -> Tuple[Any, Any]:
+    """
+    Detecta línea de total (mediana de líneas >150) y hándicap local desde las cuotas
+    usando tokens únicos del equipo local. Acepta líneas con o sin signo +/-.
+    """
+    lineas_total: List[float] = []
     handicap_local = None
+    loc_tokens = loc_tokens or []
+    vis_tokens = vis_tokens or []
+
     for k in (cuotas_betplay or {}).keys():
         kl = str(k).lower()
-        m = re.search(r"([+-]?\d+(?:[.,]\d+)?)", kl)
-        if not m:
-            continue
-        val = float(m.group(1).replace(",", "."))
-        if any(w in kl for w in ("más de", "mas de", "menos de", "over", "under")) and val > 150:
-            linea_total = val
-        elif ("handicap" in kl or "hándicap" in kl) and "local" in kl and abs(val) < 40:
-            handicap_local = val
+        es_tot = any(w in kl for w in ("más de", "mas de", "menos de", "over", "under"))
+        es_hcp = ("handicap" in kl or "hándicap" in kl or "spread" in kl)
+
+        if es_tot:
+            nums = re.findall(r"\d{3}(?:[.,]\d+)?", kl)
+            if nums:
+                val = float(nums[-1].replace(",", "."))
+                if 150.0 < val < 280.0:
+                    lineas_total.append(val)
+        elif es_hcp and handicap_local is None:
+            es_loc = "local" in kl or _contiene_token(kl, loc_tokens)
+            es_vis = "visita" in kl or _contiene_token(kl, vis_tokens)
+            if es_loc and not es_vis:
+                nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", kl)
+                if nums:
+                    val = float(nums[-1].replace(",", "."))
+                    if abs(val) < 40.0:
+                        handicap_local = val
+
+    linea_total = float(np.median(lineas_total)) if lineas_total else None
     return linea_total, handicap_local
 
 
-def _calcular_impacto_bajas_nba(bajas: List[Any]) -> Tuple[float, float]:
+def _calcular_impacto_bajas_nba(bajas: List[Any]) -> Tuple[float, float, float]:
     """
-    Calcula impacto real de las bajas NBA en dos vías:
-    - pen_ataque: descuento al ataque propio (bajas ofensivas / generales)
-    - boost_rival: aumento a los puntos del rival (bajas defensivas clave)
+    Calcula impacto de bajas NBA en tres vías:
+    - pen_ataque: descuento al ataque propio
+    - boost_rival: aumento a los puntos del rival (bajas defensivas)
+    - incertidumbre_extra: ensanchamiento de sigma por ausencia o duda clave
     """
     pen_ataque = 0.0
     boost_rival = 0.0
+    incertidumbre_extra = 0.0
+
+    frases_negativas = (
+        "sin bajas", "sin lesion", "sin lesión", "no hay bajas",
+        "ninguna baja", "no injuries", "healthy", "completo", "none",
+    )
 
     for b in (bajas or []):
-        txt = str(b).lower()
-        # Solo contar jugadores confirmados OUT / baja / duda
-        es_duda = any(k in txt for k in ("questionable", "doubtful", "gtd", "duda", "probable"))
-        es_out = any(k in txt for k in ("out", "baja", "lesion", "injured", "fuera"))
-        if not es_out and not es_duda:
-            continue
-
-        factor_disponibilidad = 0.35 if (es_duda and not es_out) else 1.0
-
-        # Clasificar impacto por texto o metadatos dict
         if isinstance(b, dict):
+            if b.get("baja") is False or b.get("disponible") is True:
+                continue
+            estado_raw = str(b.get("estado", b.get("status", ""))).strip().lower()
             imp = str(b.get("impacto", "")).lower()
             perfil = str(b.get("perfil", b.get("rol", b.get("posicion", "")))).lower()
+            nombre_raw = str(b.get("jugador", b.get("nombre", ""))).lower()
+            if any(fn in f"{nombre_raw} {estado_raw}" for fn in frases_negativas):
+                continue
+
+            # Si viene en la lista de bajas y no trae estado explícito, se asume OUT
+            if not estado_raw:
+                factor_disponibilidad = 1.0
+            elif re.search(r"\b(out|fuera|baja|lesion|lesión|lesionado|lesionada|injured)\b", estado_raw):
+                factor_disponibilidad = 1.0
+            elif re.search(r"\b(questionable|doubtful|gtd|duda)\b", estado_raw):
+                factor_disponibilidad = 0.35
+            elif re.search(r"\b(probable)\b", estado_raw):
+                factor_disponibilidad = 0.10
+            else:
+                continue
         else:
+            txt = str(b).strip().lower()
+            if not txt or any(fn in txt for fn in frases_negativas):
+                continue
             imp = txt
             perfil = txt
+            if re.search(r"\b(out|fuera|baja|lesion|lesión|lesionado|lesionada|injured)\b", txt):
+                factor_disponibilidad = 1.0
+            elif re.search(r"\b(questionable|doubtful|gtd|duda)\b", txt):
+                factor_disponibilidad = 0.35
+            elif re.search(r"\b(probable)\b", txt):
+                factor_disponibilidad = 0.10
+            else:
+                continue
 
         if any(k in imp for k in ("alto", "alta", "estrella", "star", "clave", "all-star", "mvp")):
             peso_base = 0.032
+            inc_base = 0.10
         elif any(k in imp for k in ("medio", "media", "rotacion", "rotación", "titular")):
             peso_base = 0.014
-        elif any(k in imp for k in ("bajo", "baja", "banca", "bench", "reserva", "suplente")):
+            inc_base = 0.04
+        elif any(k in imp for k in ("bajo", "banca", "bench", "reserva", "suplente")):
             peso_base = 0.003
+            inc_base = 0.00
         else:
             peso_base = 0.009
+            inc_base = 0.02
 
         peso = peso_base * factor_disponibilidad
+        incertidumbre_extra += inc_base * factor_disponibilidad
 
         es_defensivo = any(k in perfil for k in ("defens", "pivot", "pívot", "center", "protector", "rim", "bloqueo"))
         es_ofensivo = any(k in perfil for k in ("ofens", "anotad", "scorer", "playmaker", "base", "creador", "pg", "sg"))
 
         if es_defensivo and not es_ofensivo:
-            # Baja defensiva: castiga menos el ataque propio y abre más el aro al rival
             pen_ataque += peso * 0.35
             boost_rival += peso * 0.65
         elif es_ofensivo and not es_defensivo:
-            # Baja ofensiva: castiga fuerte el ataque propio
             pen_ataque += peso
         else:
-            # Perfil mixto / sin etiqueta clara
             pen_ataque += peso * 0.80
             boost_rival += peso * 0.20
 
-    return min(0.12, pen_ataque), min(0.08, boost_rival)
+    return min(0.08, pen_ataque), min(0.05, boost_rival), min(0.25, incertidumbre_extra)
 
 
 def _simular_nba(
@@ -123,31 +213,58 @@ def _simular_nba(
     movimientos: Dict[str, str],
     ajuste_ataque_local: float,
     ajuste_ataque_visita: float,
-    n_simulaciones: int
+    n_simulaciones: int,
+    ajuste_defensa_local: float = 1.0,
+    ajuste_defensa_visita: float = 1.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     rng = np.random.default_rng(42)
+    avisos_datos: List[str] = []
 
-    def _norm_pts_nba(val, default=114.0):
+    def _norm_pts_nba(val, etiqueta: str, default=114.0) -> float:
         v = float(val or default)
         if v > 160.0:
             pj_est = max(1.0, round(v / 114.0))
-            return v / pj_est
+            v_norm = v / pj_est
+            avisos_datos.append(f"{etiqueta}={v:.1f} normalizado a {v_norm:.1f} (pj_est={int(pj_est)})")
+            return v_norm
         return v
 
-    pf_loc = _norm_pts_nba(datos_local.get("indice_ataque_local") or datos_local.get("gf_hibrido") or datos_local.get("gf_prom"), 114.0)
-    pc_loc = _norm_pts_nba(datos_local.get("indice_defensa_local") or datos_local.get("gc_hibrido") or datos_local.get("gc_prom"), 113.0)
-    pf_vis = _norm_pts_nba(datos_visita.get("indice_ataque_visita") or datos_visita.get("gf_hibrido") or datos_visita.get("gf_prom"), 112.5)
-    pc_vis = _norm_pts_nba(datos_visita.get("indice_defensa_visita") or datos_visita.get("gc_hibrido") or datos_visita.get("gc_prom"), 114.0)
+    pf_loc = _norm_pts_nba(datos_local.get("indice_ataque_local") or datos_local.get("gf_hibrido") or datos_local.get("gf_prom"), "pf_loc", 114.0)
+    pc_loc = _norm_pts_nba(datos_local.get("indice_defensa_local") or datos_local.get("gc_hibrido") or datos_local.get("gc_prom"), "pc_loc", 113.0)
+    pf_vis = _norm_pts_nba(datos_visita.get("indice_ataque_visita") or datos_visita.get("gf_hibrido") or datos_visita.get("gf_prom"), "pf_vis", 112.5)
+    pc_vis = _norm_pts_nba(datos_visita.get("indice_defensa_visita") or datos_visita.get("gc_hibrido") or datos_visita.get("gc_prom"), "pc_vis", 114.0)
+
+    loc_nombre = (datos_local.get("nombre") or datos_local.get("equipo") or inteligencia.get("local", {}).get("nombre") or "").lower().strip()
+    vis_nombre = (datos_visita.get("nombre") or datos_visita.get("equipo") or inteligencia.get("visita", {}).get("nombre") or "").lower().strip()
+    loc_tokens, vis_tokens = _tokens_unicos_equipos(loc_nombre, vis_nombre)
+
+    def _es_local(s: str) -> bool:
+        return "local" in s or _contiene_token(s, loc_tokens)
+
+    def _es_visita(s: str) -> bool:
+        return "visita" in s or _contiene_token(s, vis_tokens)
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", [])
     bajas_vis = inteligencia.get("visita", {}).get("bajas", [])
-    pen_ataque_loc, boost_rival_desde_loc = _calcular_impacto_bajas_nba(bajas_loc)
-    pen_ataque_vis, boost_rival_desde_vis = _calcular_impacto_bajas_nba(bajas_vis)
+    pen_ataque_loc, boost_rival_desde_loc, inc_loc = _calcular_impacto_bajas_nba(bajas_loc)
+    pen_ataque_vis, boost_rival_desde_vis, inc_vis = _calcular_impacto_bajas_nba(bajas_vis)
 
-    pts_esp_loc_crudo = ((pf_loc + pc_vis) / 2.0 + 1.2) * ajuste_ataque_local * (1.0 - pen_ataque_loc) * (1.0 + boost_rival_desde_vis)
-    pts_esp_vis_crudo = ((pf_vis + pc_loc) / 2.0 - 1.2) * ajuste_ataque_visita * (1.0 - pen_ataque_vis) * (1.0 + boost_rival_desde_loc)
+    pts_esp_loc_crudo = (
+        ((pf_loc + pc_vis) / 2.0 + 1.2)
+        * ajuste_ataque_local
+        * ajuste_defensa_visita
+        * (1.0 - pen_ataque_loc)
+        * (1.0 + boost_rival_desde_vis)
+    )
+    pts_esp_vis_crudo = (
+        ((pf_vis + pc_loc) / 2.0 - 1.2)
+        * ajuste_ataque_visita
+        * ajuste_defensa_local
+        * (1.0 - pen_ataque_vis)
+        * (1.0 + boost_rival_desde_loc)
+    )
 
-    linea_total_ref, handicap_loc_ref = _extraer_lineas_referencia_nba(cuotas_betplay)
+    linea_total_ref, handicap_loc_ref = _extraer_lineas_referencia_nba(cuotas_betplay, loc_tokens, vis_tokens)
     total_calibrado = calibrar_proyeccion(
         proyeccion_cruda=pts_esp_loc_crudo + pts_esp_vis_crudo,
         linea_mercado=linea_total_ref,
@@ -164,9 +281,13 @@ def _simular_nba(
     pts_esp_loc = (total_calibrado + margen_calibrado) / 2.0
     pts_esp_vis = (total_calibrado - margen_calibrado) / 2.0
 
-    # Sigma real de NBA por equipo (~13.0) y correlación de ritmo (~0.22)
-    sigma_equipo = 13.0
-    cov = [[sigma_equipo**2, 0.22 * sigma_equipo**2], [0.22 * sigma_equipo**2, sigma_equipo**2]]
+    # Sigma real de NBA por equipo (~13.0) ensanchada por bajas/dudas + correlación de ritmo (~0.22)
+    sigma_loc = 13.0 * (1.0 + inc_loc)
+    sigma_vis = 13.0 * (1.0 + inc_vis)
+    cov = [
+        [sigma_loc**2, 0.22 * sigma_loc * sigma_vis],
+        [0.22 * sigma_loc * sigma_vis, sigma_vis**2],
+    ]
     muestras = rng.multivariate_normal([pts_esp_loc, pts_esp_vis], cov, size=n_simulaciones)
 
     pts_l = muestras[:, 0]
@@ -182,36 +303,29 @@ def _simular_nba(
         ("Ganador Visita (Incl. Prórroga)", prob_vis),
     ]
 
-    loc_nombre = (datos_local.get("nombre") or datos_local.get("equipo") or inteligencia.get("local", {}).get("nombre") or "").lower().strip()
-    vis_nombre = (datos_visita.get("nombre") or datos_visita.get("equipo") or inteligencia.get("visita", {}).get("nombre") or "").lower().strip()
-    loc_tokens = [t for t in re.split(r"\W+", loc_nombre) if len(t) >= 4]
-    vis_tokens = [t for t in re.split(r"\W+", vis_nombre) if len(t) >= 4]
-
-    def _es_local(s: str) -> bool:
-        return "local" in s or any(t in s for t in loc_tokens)
-
-    def _es_visita(s: str) -> bool:
-        return "visita" in s or any(t in s for t in vis_tokens)
-
     for nombre_m in (cuotas_betplay or {}).keys():
         if nombre_m in ("Ganador Local (Incl. Prórroga)", "Ganador Visita (Incl. Prórroga)"):
             continue
         nl = nombre_m.lower()
 
-        if "handicap" in nl or "hándicap" in nl or re.search(r"\([+-]?\d+(?:[.,]\d+)?\)", nl):
-            m_h = re.search(r"([+-]?\d+(?:[.,]\d+)?)", nl)
-            if m_h:
-                linea = float(m_h.group(1).replace(",", "."))
-                if _es_visita(nl) and not _es_local(nl):
+        if "handicap" in nl or "hándicap" in nl or "spread" in nl:
+            nums_h = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nl)
+            if nums_h:
+                linea = float(nums_h[-1].replace(",", "."))
+                es_l = _es_local(nl)
+                es_v = _es_visita(nl)
+                if es_v and not es_l:
                     mercados_prob.append((nombre_m, float(np.mean((-diff + linea) > 0))))
-                else:
+                elif es_l and not es_v:
                     mercados_prob.append((nombre_m, float(np.mean((diff + linea) > 0))))
                 continue
 
         if "margen" in nl or re.search(r"\d+\s*-\s*\d+", nl) or "26 o más" in nl or "26 o mas" in nl or "26+" in nl:
-            if _es_local(nl) and not _es_visita(nl):
+            es_l = _es_local(nl)
+            es_v = _es_visita(nl)
+            if es_l and not es_v:
                 cond_equipo = diff > 0
-            elif _es_visita(nl) and not _es_local(nl):
+            elif es_v and not es_l:
                 cond_equipo = diff < 0
             else:
                 cond_equipo = np.ones_like(diff, dtype=bool)
@@ -236,14 +350,15 @@ def _simular_nba(
             nums = re.findall(r"\d{2,3}(?:[.,]\d+)?", nombre_m)
             if nums:
                 linea_pts = float(nums[-1].replace(",", "."))
-                if _es_local(nl) and not _es_visita(nl):
+                es_l = _es_local(nl)
+                es_v = _es_visita(nl)
+                if es_l and not es_v:
                     serie = pts_l
-                elif _es_visita(nl) and not _es_local(nl):
+                elif es_v and not es_l:
                     serie = pts_v
                 elif linea_pts >= 160.0:
                     serie = totales
                 else:
-                    # No adivinar equipo si el nombre no coincide explícitamente
                     continue
 
                 prob_ou = float(np.mean(serie > linea_pts)) if es_over else float(np.mean(serie < linea_pts))
@@ -257,7 +372,7 @@ def _simular_nba(
 
     tabla = []
     for nombre, prob in mercados_prob:
-        prob_cruda_pct = min(97.0, max(3.0, prob * 100.0))
+        prob_cruda_pct = round(min(97.0, max(3.0, prob * 100.0)), 2)
         cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, loc_nombre, vis_nombre)
         if cuota_bp is not None:
             prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
@@ -274,6 +389,7 @@ def _simular_nba(
 
         tabla.append({
             "Mercado": nombre,
+            "Prob_Cruda_%": prob_cruda_pct,
             "Prob_Modelo_%": prob_final_pct,
             "Cuota_Justa": cuota_justa,
             "Cuota_BetPlay": cuota_bp if cuota_bp else "",
@@ -282,7 +398,7 @@ def _simular_nba(
         })
 
     meta = {
-        "motor": "NBA_Normal_Bivariada_Pace",
+        "motor": "NBA_Normal_Bivariada_Pace_v2.2",
         "pts_esperados_local": round(pts_esp_loc, 1),
         "pts_esperados_visita": round(pts_esp_vis, 1),
         "total_proyectado": round(pts_esp_loc + pts_esp_vis, 1),
@@ -291,6 +407,13 @@ def _simular_nba(
         "pen_ataque_vis_%": round(pen_ataque_vis * 100, 2),
         "boost_rival_por_def_loc_%": round(boost_rival_desde_loc * 100, 2),
         "boost_rival_por_def_vis_%": round(boost_rival_desde_vis * 100, 2),
+        "ajuste_defensa_loc_mult": round(ajuste_defensa_local, 4),
+        "ajuste_defensa_vis_mult": round(ajuste_defensa_visita, 4),
+        "sigma_loc": round(sigma_loc, 2),
+        "sigma_vis": round(sigma_vis, 2),
+        "inc_loc_%": round(inc_loc * 100, 1),
+        "inc_vis_%": round(inc_vis * 100, 1),
+        "avisos_datos": avisos_datos,
     }
     return tabla, meta
 
@@ -303,7 +426,9 @@ def _simular_futbol(
     movimientos: Dict[str, str],
     ajuste_ataque_local: float,
     ajuste_ataque_visita: float,
-    n_simulaciones: int
+    n_simulaciones: int,
+    ajuste_defensa_local: float = 1.0,
+    ajuste_defensa_visita: float = 1.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     rng = np.random.default_rng(42)
 
@@ -315,8 +440,14 @@ def _simular_futbol(
     tipo = (inteligencia.get("tipo_partido") or "").lower()
     factor_ritmo = 0.90 if any(k in tipo for k in ("cuadrangular", "final", "semifinal", "playoff", "eliminatoria")) else 1.0
 
-    lambda_l_crudo = max(0.25, (gf_l + gc_v) / 2.0 * 1.08 * ajuste_ataque_local * factor_ritmo)
-    lambda_v_crudo = max(0.20, (gf_v + gc_l) / 2.0 * 0.94 * ajuste_ataque_visita * factor_ritmo)
+    lambda_l_crudo = max(
+        0.25,
+        (gf_l + gc_v) / 2.0 * 1.08 * ajuste_ataque_local * ajuste_defensa_visita * factor_ritmo,
+    )
+    lambda_v_crudo = max(
+        0.20,
+        (gf_v + gc_l) / 2.0 * 0.94 * ajuste_ataque_visita * ajuste_defensa_local * factor_ritmo,
+    )
 
     lambda_l = calibrar_proyeccion(
         proyeccion_cruda=lambda_l_crudo,
@@ -386,7 +517,7 @@ def _simular_futbol(
 
     tabla = []
     for nombre, p in definiciones:
-        prob_cruda_pct = min(97.0, max(3.0, float(p) * 100.0))
+        prob_cruda_pct = round(min(97.0, max(3.0, float(p) * 100.0)), 2)
         cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, loc_nombre, vis_nombre)
         if cuota_bp is not None:
             prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
@@ -403,6 +534,7 @@ def _simular_futbol(
 
         tabla.append({
             "Mercado": nombre,
+            "Prob_Cruda_%": prob_cruda_pct,
             "Prob_Modelo_%": prob_final_pct,
             "Cuota_Justa": cuota_justa,
             "Cuota_BetPlay": cuota_bp if cuota_bp else "",
@@ -411,10 +543,12 @@ def _simular_futbol(
         })
 
     meta = {
-        "motor": "Fútbol_Gamma_Poisson_70_30",
+        "motor": "Fútbol_Gamma_Poisson_70_30_v2.2",
         "goles_esperados_local": round(lambda_l, 2),
         "goles_esperados_visita": round(lambda_v, 2),
         "goles_esperados_totales": round(lambda_l + lambda_v, 2),
+        "ajuste_defensa_loc_mult": round(ajuste_defensa_local, 4),
+        "ajuste_defensa_vis_mult": round(ajuste_defensa_visita, 4),
         "factor_ritmo_instancia": factor_ritmo,
     }
     return tabla, meta
@@ -443,6 +577,10 @@ def cargar_matriz(ruta_csv: str = "") -> pd.DataFrame:
 
 
 def ejecutar_simulacion_montecarlo(*args, **kwargs):
+    """
+    Wrapper único. Contrato explícito:
+    ajuste_ataque_* y ajuste_defensa_* SIEMPRE en PORCENTAJE (0.0 = sin cambio, -5.0 = -5%, tope ±15%).
+    """
     if kwargs:
         competicion = kwargs.get("competicion") or kwargs.get("liga") or ""
         datos_local = kwargs.get("datos_local") or kwargs.get("local") or {}
@@ -454,18 +592,47 @@ def ejecutar_simulacion_montecarlo(*args, **kwargs):
         inteligencia = kwargs.get("inteligencia") or kwargs.get("contexto") or {}
         cuotas_betplay = kwargs.get("cuotas_betplay") or kwargs.get("cuotas") or {}
         movimientos = kwargs.get("movimientos") or {}
-        raw_l = float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))
-        raw_v = float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))
-        aj_l = (1.0 + raw_l / 100.0) if abs(raw_l) > 2.5 or raw_l == 0 else raw_l
-        aj_v = (1.0 + raw_v / 100.0) if abs(raw_v) > 2.5 or raw_v == 0 else raw_v
+
+        pct_atq_l = max(-15.0, min(15.0, float(kwargs.get("ajuste_ataque_local", kwargs.get("ajuste_local", 0.0)))))
+        pct_def_l = max(-15.0, min(15.0, float(kwargs.get("ajuste_defensa_local", 0.0))))
+        pct_atq_v = max(-15.0, min(15.0, float(kwargs.get("ajuste_ataque_visita", kwargs.get("ajuste_visita", 0.0)))))
+        pct_def_v = max(-15.0, min(15.0, float(kwargs.get("ajuste_defensa_visita", 0.0))))
+
+        aj_atq_l = 1.0 + (pct_atq_l / 100.0)
+        aj_def_l = 1.0 + (pct_def_l / 100.0)
+        aj_atq_v = 1.0 + (pct_atq_v / 100.0)
+        aj_def_v = 1.0 + (pct_def_v / 100.0)
+
         n_sim = int(kwargs.get("n_simulaciones", kwargs.get("simulaciones", 15000)))
         return simular_partido_hibrido(
-            competicion, datos_local, datos_visita, inteligencia,
-            cuotas_betplay, movimientos, aj_l, aj_v, n_sim
+            competicion,
+            datos_local,
+            datos_visita,
+            inteligencia,
+            cuotas_betplay,
+            movimientos,
+            aj_atq_l,
+            aj_atq_v,
+            n_sim,
+            aj_def_l,
+            aj_def_v,
         )
 
     if len(args) >= 2 and isinstance(args[0], str):
-        return simular_partido_hibrido(*args)
+        lista_args = list(args)
+        if len(lista_args) >= 7:
+            pct_l = max(-15.0, min(15.0, float(lista_args[6])))
+            lista_args[6] = 1.0 + (pct_l / 100.0)
+        if len(lista_args) >= 8:
+            pct_v = max(-15.0, min(15.0, float(lista_args[7])))
+            lista_args[7] = 1.0 + (pct_v / 100.0)
+        if len(lista_args) >= 10:
+            pct_dl = max(-15.0, min(15.0, float(lista_args[9])))
+            lista_args[9] = 1.0 + (pct_dl / 100.0)
+        if len(lista_args) >= 11:
+            pct_dv = max(-15.0, min(15.0, float(lista_args[10])))
+            lista_args[10] = 1.0 + (pct_dv / 100.0)
+        return simular_partido_hibrido(*lista_args)
     if len(args) >= 4 and isinstance(args[0], dict):
         return simular_partido_hibrido("", args[0], args[1], args[2], args[3], args[4] if len(args) > 4 else {})
     if len(args) >= 2 and isinstance(args[0], pd.DataFrame):
@@ -499,14 +666,13 @@ def _buscar_cuota_flexible(
     if nm in norm_map:
         return norm_map[nm]
 
-    loc_tokens = [t for t in re.split(r"\W+", _norm(eq_local)) if len(t) >= 4]
-    vis_tokens = [t for t in re.split(r"\W+", _norm(eq_visita)) if len(t) >= 4]
+    loc_tokens, vis_tokens = _tokens_unicos_equipos(_norm(eq_local), _norm(eq_visita))
 
     def _menciona_local(nk: str) -> bool:
-        return "local" in nk or any(t in nk for t in loc_tokens)
+        return "local" in nk or _contiene_token(nk, loc_tokens)
 
     def _menciona_visita(nk: str) -> bool:
-        return "visita" in nk or any(t in nk for t in vis_tokens)
+        return "visita" in nk or _contiene_token(nk, vis_tokens)
 
     if "ganador local" in nm or "local (1)" in nm or nm == "local" or nm == "1":
         for nk, v in norm_map.items():
@@ -563,20 +729,52 @@ def _buscar_cuota_flexible(
     return None
 
 
-def evaluar_todos_los_mercados(probs_o_sim, cuotas_betplay: dict = None, movimientos: dict = None, *args, **kwargs):
+def evaluar_todos_los_mercados(
+    probs_o_sim,
+    cuotas_betplay: dict = None,
+    movimientos: dict = None,
+    deporte: str = "futbol",
+    eq_local: str = "",
+    eq_visita: str = "",
+    *args,
+    **kwargs
+):
+    """
+    Evalúa y calibra siempre desde Prob_Cruda_% (si existe) para evitar doble shrinkage.
+    Pasa eq_local y eq_visita a _buscar_cuota_flexible para mantener tokens únicos.
+    """
     cuotas_betplay = cuotas_betplay or {}
     movimientos = movimientos or {}
+    deporte_norm = "nba" if es_baloncesto(deporte) else "futbol"
 
     if isinstance(probs_o_sim, list):
         tabla_actualizada = []
         for fila in probs_o_sim:
             f = dict(fila)
             nombre = f.get("Mercado", "")
-            prob = float(f.get("Prob_Modelo_%", 0)) / 100.0
-            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
+            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, eq_local, eq_visita)
             if cuota_bp is not None:
-                f["Cuota_BetPlay"] = float(cuota_bp)
-                f["EV_%"] = round((prob * float(cuota_bp) - 1.0) * 100.0, 2) if prob > 0 else ""
+                # Si la fila ya viene calibrada sin Prob_Cruda_%, NO recalibrar encima
+                if f.get("Prob_Cruda_%") not in ("", None):
+                    prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
+                        prob_modelo_cruda=float(f["Prob_Cruda_%"]),
+                        cuota_betplay=float(cuota_bp),
+                        deporte=deporte_norm,
+                    )
+                    f["Prob_Modelo_%"] = prob_cal_pct
+                    f["Cuota_Justa"] = cuota_justa
+                    f["Cuota_BetPlay"] = float(cuota_bp)
+                    f["EV_%"] = ev_pct
+                elif f.get("Cuota_BetPlay") in ("", None):
+                    prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
+                        prob_modelo_cruda=float(f.get("Prob_Modelo_%", 0)),
+                        cuota_betplay=float(cuota_bp),
+                        deporte=deporte_norm,
+                    )
+                    f["Prob_Modelo_%"] = prob_cal_pct
+                    f["Cuota_Justa"] = cuota_justa
+                    f["Cuota_BetPlay"] = float(cuota_bp)
+                    f["EV_%"] = ev_pct
             if nombre in movimientos:
                 f["Señal_Mercado"] = movimientos[nombre]
             tabla_actualizada.append(f)
@@ -587,17 +785,27 @@ def evaluar_todos_los_mercados(probs_o_sim, cuotas_betplay: dict = None, movimie
         for nombre, p in probs_o_sim.items():
             if not isinstance(p, (int, float)):
                 continue
-            prob = float(p) / 100.0 if p > 1.0 else float(p)
-            prob = min(0.97, max(0.03, prob))
-            cuota_justa = round(1.0 / prob, 2)
-            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay)
-            ev_pct = round((prob * cuota_bp - 1.0) * 100.0, 2) if cuota_bp else None
+            prob_cruda_pct = round(min(97.0, max(3.0, float(p) if p > 1.0 else float(p) * 100.0)), 2)
+            cuota_bp = _buscar_cuota_flexible(nombre, cuotas_betplay, eq_local, eq_visita)
+            if cuota_bp is not None:
+                prob_cal_pct, _, cuota_justa, ev_pct = calibrar_probabilidad(
+                    prob_modelo_cruda=prob_cruda_pct,
+                    cuota_betplay=float(cuota_bp),
+                    deporte=deporte_norm,
+                )
+                prob_final_pct = prob_cal_pct
+                ev_final = ev_pct
+            else:
+                prob_final_pct = round(prob_cruda_pct, 1)
+                cuota_justa = round(100.0 / max(prob_final_pct, 1.0), 2)
+                ev_final = ""
             tabla.append({
                 "Mercado": nombre,
-                "Prob_Modelo_%": round(prob * 100.0, 1),
+                "Prob_Cruda_%": prob_cruda_pct,
+                "Prob_Modelo_%": prob_final_pct,
                 "Cuota_Justa": cuota_justa,
                 "Cuota_BetPlay": cuota_bp if cuota_bp else "",
-                "EV_%": ev_pct if ev_pct is not None else "",
+                "EV_%": ev_final,
                 "Señal_Mercado": movimientos.get(nombre, "Estable"),
             })
         return tabla

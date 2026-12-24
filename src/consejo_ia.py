@@ -8,8 +8,7 @@ from urllib3.util.retry import Retry
 import pathlib
 import base64
 from pathlib import Path
-from typing import Dict, Any, Tuple, List
-from rapidocr_onnxruntime import RapidOCR
+from typing import Dict, Any, Tuple, List, Set
 
 DIR_BASE = Path(__file__).resolve().parent.parent
 ARCHIVO_ENV = DIR_BASE / ".env"
@@ -17,7 +16,7 @@ ARCHIVO_ENV = DIR_BASE / ".env"
 # Caché en memoria para evitar consultar GET /models en cada partido
 _CACHE_MODELO_GROQ = {"modelo": None, "ts": 0.0}
 
-# Única fuente de verdad para AXIOM v2.2 (importada directamente por panel_control.py)
+# Única fuente de verdad para AXIOM v2.4 (importada directamente por panel_control.py)
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
     "En Bitácora (BetPlay) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
@@ -32,31 +31,47 @@ REGLA_AUDITORIA_DISCIPLINA = (
     "No inventes bajas, lesiones ni noticias no verificadas."
 )
 
-# Patrones dinámicos para clasificar severidad e impacto de bajas (sin hardcodear equipos ni jugadores)
 _PAT_BAJA_CONFIRMADA = re.compile(
     r"\b(out|fuera|descartad[oa]|baja confirmada|ruled out|suspendid[oa]|suspended|"
-    r"sancionad[oa]|lesionad[oa]|injured|season[- ]ending|no disponible|ausente|ausencia)\b",
+    r"sancionad[oa]|lesionad[oa]|lesi[oó]n|injured|season[- ]ending|no disponible|ausente|ausencia|baja)\b",
     re.IGNORECASE,
 )
 _PAT_BAJA_DUDA = re.compile(
-    r"\b(questionable|doubtful|probable|day[- ]to[- ]day|gtd|en duda|evaluaci[oó]n|duda|molestias)\b",
+    r"\b(questionable|doubtful|day[- ]to[- ]day|gtd|en duda|evaluaci[oó]n|duda|molestias)\b",
     re.IGNORECASE,
 )
+_PAT_BAJA_PROBABLE = re.compile(r"\b(probable)\b", re.IGNORECASE)
 _PAT_IMPACTO_ALTO = re.compile(
-    r"\b(titular|starter|estrella|star|figura|clave|principal|franquicia|goleador|"
+    r"\b(alto|alta|estrella|star|figura|clave|principal|franquicia|goleador|"
     r"m[aá]ximo anotador|leading scorer|mvp|all[- ]star|capit[aá]n|captain|primary|core|eje|referente)\b",
     re.IGNORECASE,
 )
 _PAT_IMPACTO_BAJO = re.compile(
-    r"\b(suplente|rotaci[oó]n|rotation|bench|reserva|two[- ]way|g[- ]league|juvenil|"
+    r"\b(bajo|suplente|rotaci[oó]n|rotation|bench|reserva|two[- ]way|g[- ]league|juvenil|"
     r"no habitual|tercer arquero|minor|banca|profundidad|descarte t[eé]cnico)\b",
     re.IGNORECASE,
 )
+_PAT_OFENSIVO = re.compile(
+    r"\b(ofensiv[oa]|anotad[oa]r|scorer|playmaker|base|creador|pg|sg|delantero|striker|extremo|winger|goleador)\b",
+    re.IGNORECASE,
+)
+_PAT_DEFENSIVO = re.compile(
+    r"\b(defens[ao]|defensor|defensiv[oa]|zaga|central|lateral|carrilero|portero|arquero|"
+    r"guardameta|goalkeeper|defender|center back|fullback|cb|lb|rb|gk|pivot|p[ií]vot|center|protector|rim)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS_DEDUP = {
+    "out", "baja", "bajas", "duda", "fuera", "lesion", "lesionado", "lesionada",
+    "injured", "alto", "alta", "medio", "media", "bajo", "ofensivo", "ofensiva",
+    "defensivo", "defensiva", "reporta", "confirma", "confirmada", "para", "por",
+    "con", "sin", "los", "las", "del", "que", "esta", "este", "hoy", "partido",
+}
 
 
 def _es_deporte_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
-    return any(k in comp_low for k in ("nba", "baloncesto", "basket"))
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga"))
 
 
 def _es_mercado_over(nombre_mercado: str) -> bool:
@@ -69,8 +84,36 @@ def _es_mercado_under(nombre_mercado: str) -> bool:
     return any(k in m for k in ("menos de", "under"))
 
 
+def _formatear_baja_texto(item: Any) -> str:
+    if isinstance(item, dict):
+        if item.get("baja") is False or item.get("disponible") is True:
+            return ""
+        jugador = str(item.get("jugador") or item.get("nombre") or "Jugador").strip()
+        estado = str(item.get("estado") or item.get("status") or "out").strip()
+        impacto = str(item.get("impacto") or "").strip()
+        perfil = str(item.get("perfil") or item.get("rol") or item.get("posicion") or "").strip()
+        partes = [p for p in [f"{jugador} ({estado})", impacto, perfil] if p]
+        return " | ".join(partes)
+    return str(item or "").strip()
+
+
+def _tokens_unicos_equipos_ia(eq_loc: str, eq_vis: str) -> Tuple[List[str], List[str]]:
+    loc_raw = {t for t in re.split(r"\W+", (eq_loc or "").lower()) if len(t) >= 3}
+    vis_raw = {t for t in re.split(r"\W+", (eq_vis or "").lower()) if len(t) >= 3}
+    stopwords = {
+        "los", "las", "the", "new", "san", "club", "real", "city",
+        "deportivo", "atletico", "sporting", "united", "estado", "del",
+    }
+    compartidos = (loc_raw & vis_raw) | stopwords
+    return sorted(loc_raw - compartidos), sorted(vis_raw - compartidos)
+
+
+def _contiene_token_ia(texto: str, tokens: List[str]) -> bool:
+    t_low = (texto or "").lower()
+    return any(re.search(rf"\b{re.escape(tk)}\b", t_low) for tk in tokens)
+
+
 def _limpiar_negaciones_bajas(texto: str) -> str:
-    """Elimina frases que niegan bajas antes de evaluar palabras clave."""
     t = (texto or "").lower()
     patrones_negacion = [
         r"\bno\s+(?:hay|existen|tiene|tienen|reporta|reportan|presenta|presentan|registra|registran)\s+(?:bajas|lesiones|ausencias|lesionados|sancionados)(?:\s+defensiv[ao]s?)?",
@@ -84,15 +127,20 @@ def _limpiar_negaciones_bajas(texto: str) -> str:
     return t
 
 
-def _extraer_lineas_equipo(contexto_usuario: str, nombre_equipo: str) -> List[str]:
-    """Extrae solo las oraciones/líneas de contexto_usuario que mencionan al equipo evaluado."""
+def _extraer_lineas_equipo(contexto_usuario: str, nombre_equipo: str, rival: str = "") -> List[str]:
     if not contexto_usuario or not nombre_equipo:
         return []
-    tokens = [
-        w.lower()
-        for w in re.sub(r"[^a-zA-Z0-9\s]", " ", nombre_equipo).split()
-        if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico", "sporting", "united"}
-    ]
+    if rival:
+        tokens, _ = _tokens_unicos_equipos_ia(nombre_equipo, rival)
+    else:
+        tokens = [
+            w.lower()
+            for w in re.sub(r"[^a-zA-Z0-9\s]", " ", nombre_equipo).split()
+            if len(w) >= 3 and w.lower() not in {
+                "los", "las", "the", "new", "san", "club", "real",
+                "city", "deportivo", "atletico", "sporting", "united",
+            }
+        ]
     if not tokens:
         tokens = [nombre_equipo.strip().lower()]
 
@@ -100,19 +148,65 @@ def _extraer_lineas_equipo(contexto_usuario: str, nombre_equipo: str) -> List[st
     return [
         frag.strip()
         for frag in fragmentos
-        if frag.strip() and any(tk in frag.lower() for tk in tokens)
+        if frag.strip() and _contiene_token_ia(frag, tokens)
     ]
 
 
-def _clasificar_baja_linea(linea: str) -> Dict[str, str] | None:
-    """Clasifica una línea de baja por estado ('out'/'duda') e impacto ('alto'/'medio'/'bajo')."""
-    txt_limpio = _limpiar_negaciones_bajas(str(linea or "").strip())
+def _tokens_identidad_baja(texto: str) -> Set[str]:
+    """Extrae tokens distintivos (nombre/apellido) para deduplicar por solape."""
+    t = re.sub(r"\([^)]*\)", " ", (texto or "").lower())
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    return {w for w in t.split() if len(w) >= 3 and w not in _STOPWORDS_DEDUP}
+
+
+def _clasificar_baja_linea(linea: Any) -> Dict[str, Any] | None:
+    """Clasifica una baja (str o dict) leyendo directamente campos de dict si existen."""
+    if isinstance(linea, dict):
+        if linea.get("baja") is False or linea.get("disponible") is True:
+            return None
+        raw_txt = _formatear_baja_texto(linea)
+        if not raw_txt:
+            return None
+        estado_raw = str(linea.get("estado") or linea.get("status") or "").strip().lower()
+        imp_raw = str(linea.get("impacto") or "").strip().lower()
+        perf_raw = str(linea.get("perfil") or linea.get("rol") or linea.get("posicion") or "").strip().lower()
+        nom_raw = str(linea.get("jugador") or linea.get("nombre") or "").strip()
+
+        if not estado_raw or _PAT_BAJA_CONFIRMADA.search(estado_raw):
+            estado = "out"
+        elif _PAT_BAJA_DUDA.search(estado_raw):
+            estado = "duda"
+        elif _PAT_BAJA_PROBABLE.search(estado_raw):
+            return None
+        else:
+            estado = "out"
+
+        if _PAT_IMPACTO_ALTO.search(imp_raw):
+            impacto = "alto"
+        elif _PAT_IMPACTO_BAJO.search(imp_raw):
+            impacto = "bajo"
+        else:
+            impacto = "medio"
+
+        es_def = bool(_PAT_DEFENSIVO.search(perf_raw))
+        es_ofe = bool(_PAT_OFENSIVO.search(perf_raw))
+        perfil = "defensivo" if (es_def and not es_ofe) else ("ofensivo" if (es_ofe and not es_def) else "mixto")
+        tokens_id = _tokens_identidad_baja(nom_raw or raw_txt)
+        return {"texto": raw_txt, "estado": estado, "impacto": impacto, "perfil": perfil, "tokens": tokens_id}
+
+    raw_txt = str(linea or "").strip()
+    if not raw_txt:
+        return None
+    txt_limpio = _limpiar_negaciones_bajas(raw_txt)
     if not txt_limpio.strip():
         return None
 
     es_confirmada = bool(_PAT_BAJA_CONFIRMADA.search(txt_limpio)) or ("out (" in txt_limpio) or ("out |" in txt_limpio)
     es_duda = bool(_PAT_BAJA_DUDA.search(txt_limpio))
+    es_probable = bool(_PAT_BAJA_PROBABLE.search(txt_limpio))
 
+    if es_probable and not (es_confirmada or es_duda):
+        return None
     if not (es_confirmada or es_duda):
         return None
 
@@ -123,22 +217,42 @@ def _clasificar_baja_linea(linea: str) -> Dict[str, str] | None:
     else:
         impacto = "medio"
 
+    es_def = bool(_PAT_DEFENSIVO.search(txt_limpio))
+    es_ofe = bool(_PAT_OFENSIVO.search(txt_limpio))
+    perfil = "defensivo" if (es_def and not es_ofe) else ("ofensivo" if (es_ofe and not es_def) else "mixto")
     estado = "out" if es_confirmada else "duda"
-    return {"texto": str(linea).strip(), "estado": estado, "impacto": impacto}
+    return {
+        "texto": raw_txt,
+        "estado": estado,
+        "impacto": impacto,
+        "perfil": perfil,
+        "tokens": _tokens_identidad_baja(raw_txt),
+    }
 
 
-def _resumir_bajas_equipo(bajas_lista: List[str], lineas_ctx: List[str]) -> Dict[str, Any]:
-    """Resume la severidad real de las bajas de un equipo."""
-    items: List[Dict[str, str]] = []
+def _resumir_bajas_equipo(bajas_lista: List[Any], lineas_ctx: List[str]) -> Dict[str, Any]:
+    """Resume severidad deduplicando por solape de tokens de jugador."""
+    items: List[Dict[str, Any]] = []
     for fuente in list(bajas_lista or []) + list(lineas_ctx or []):
-        c = _clasificar_baja_linea(str(fuente))
-        if c:
-            items.append(c)
+        c = _clasificar_baja_linea(fuente)
+        if not c:
+            continue
+        tks_c = c["tokens"]
+        es_dup = False
+        for prev in items:
+            if tks_c and prev["tokens"] and (tks_c & prev["tokens"]):
+                es_dup = True
+                break
+        if es_dup:
+            continue
+        items.append(c)
 
     altas_out = [i for i in items if i["estado"] == "out" and i["impacto"] == "alto"]
     medias_out = [i for i in items if i["estado"] == "out" and i["impacto"] == "medio"]
     bajas_out = [i for i in items if i["estado"] == "out" and i["impacto"] == "bajo"]
     dudas = [i for i in items if i["estado"] == "duda"]
+    altas_ofensivas = [i for i in altas_out if i["perfil"] == "ofensivo"]
+    altas_defensivas = [i for i in altas_out if i["perfil"] == "defensivo"]
 
     total_out_relevantes = len(altas_out) + len(medias_out)
     es_relevante = bool(altas_out) or total_out_relevantes >= 2 or (
@@ -161,66 +275,61 @@ def _resumir_bajas_equipo(bajas_lista: List[str], lineas_ctx: List[str]) -> Dict
         "medias_out": len(medias_out),
         "bajas_out": len(bajas_out),
         "dudas": len(dudas),
+        "solo_ofensivas": bool(altas_ofensivas) and not bool(altas_defensivas),
+        "tiene_defensiva_alta": bool(altas_defensivas),
     }
 
 
 def _tiene_baja_defensiva(texto_estructurado: str) -> bool:
-    """Evalúa únicamente texto ya filtrado por equipo y limpio de negaciones."""
     t = _limpiar_negaciones_bajas(texto_estructurado)
     if not t.strip():
         return False
-
-    keywords_baja = (
-        "baja", "bajas", "lesionado", "lesionada", "lesion", "lesión",
-        "descartado", "descartada", "fuera por", "ausencia", "ausente",
-        "no disponible", "out (", "out |", "injured", "sancionado", "suspendido",
-        "duda", "molestias",
-    )
-    keywords_defensa = (
-        "defensa", "defensas", "defensor", "defensivo", "defensiva",
-        "zaga", "central", "lateral", "carrilero", "portero", "arquero",
-        "guardameta", "goalkeeper", "defender", "center back", "fullback",
-        "cb", "lb", "rb", "gk",
-    )
-    return any(k in t for k in keywords_baja) and any(k in t for k in keywords_defensa)
+    return bool(_PAT_BAJA_CONFIRMADA.search(t) or _PAT_BAJA_DUDA.search(t)) and bool(_PAT_DEFENSIVO.search(t))
 
 
 def _evaluar_riesgo_cruzado_under(
     aprobados: List[Dict[str, Any]],
     equipo_local: str,
     equipo_visita: str,
-    bajas_loc: List[str],
-    bajas_vis: List[str],
+    bajas_loc: List[Any],
+    bajas_vis: List[Any],
     contexto_usuario: str,
 ) -> Tuple[bool, str]:
-    """
-    FUSIÓN REAL POR EQUIPO (sin auditoria_txt ni nombres quemados):
-    - Visita Under -> revisa SOLO bajas_loc + líneas de contexto que mencionen al local.
-    - Local Under  -> revisa SOLO bajas_vis + líneas de contexto que mencionen a la visita.
-    - Under partido -> revisa ambos por separado.
-    """
     picks_under = [p for p in (aprobados or []) if _es_mercado_under(str(p.get("Mercado", "")))]
     if not picks_under:
         return False, ""
 
-    txt_bajas_loc = " | ".join(str(x) for x in (bajas_loc or []))
-    txt_bajas_vis = " | ".join(str(x) for x in (bajas_vis or []))
-    ctx_loc = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_local))
-    ctx_vis = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_visita))
+    txt_bajas_loc = " | ".join(filter(None, (_formatear_baja_texto(x) for x in (bajas_loc or []))))
+    txt_bajas_vis = " | ".join(filter(None, (_formatear_baja_texto(x) for x in (bajas_vis or []))))
+    ctx_loc = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_local, rival=equipo_visita))
+    ctx_vis = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_visita, rival=equipo_local))
 
     fuente_local = f"{txt_bajas_loc} | {ctx_loc}"
     fuente_visita = f"{txt_bajas_vis} | {ctx_vis}"
 
     el_low = (equipo_local or "").strip().lower()
     ev_low = (equipo_visita or "").strip().lower()
+    toks_loc, toks_vis = _tokens_unicos_equipos_ia(equipo_local, equipo_visita)
 
     for p in picks_under:
         nom_m = str(p.get("Mercado", "")).strip()
         nom_low = nom_m.lower()
         eq_pick = str(p.get("Equipo", "")).strip().lower()
 
-        es_under_visita = "visita" in nom_low or (ev_low and ev_low in nom_low) or (eq_pick and eq_pick == ev_low)
-        es_under_local = "local" in nom_low or (el_low and el_low in nom_low) or (eq_pick and eq_pick == el_low)
+        if eq_pick and eq_pick == ev_low:
+            es_under_visita, es_under_local = True, False
+        elif eq_pick and eq_pick == el_low:
+            es_under_visita, es_under_local = False, True
+        else:
+            match_loc = bool(el_low and el_low in nom_low) or _contiene_token_ia(nom_low, toks_loc)
+            match_vis = bool(ev_low and ev_low in nom_low) or _contiene_token_ia(nom_low, toks_vis)
+            if match_vis and not match_loc:
+                es_under_visita, es_under_local = True, False
+            elif match_loc and not match_vis:
+                es_under_visita, es_under_local = False, True
+            else:
+                es_under_visita = "visita" in nom_low
+                es_under_local = "local" in nom_low
 
         if es_under_visita:
             if _tiene_baja_defensiva(fuente_local):
@@ -255,17 +364,12 @@ def _evaluar_direccion_bajas_equipo(
     aprobados: List[Dict[str, Any]],
     eq_loc: str,
     eq_vis: str,
-    b_loc: List[str],
-    b_vis: List[str],
+    b_loc: List[Any],
+    b_vis: List[Any],
     ctx_usuario: str,
 ) -> Tuple[str, str]:
-    """
-    Evalúa si las bajas RELEVANTES contradicen la dirección de cada pick (sin leer auditoria_txt).
-    Distingue bajas de impacto alto/acumuladas vs. rotación/duda aislada.
-    Cubre: Over/Under de equipo, Total de partido, Ganador (ML) y Hándicap.
-    """
-    ctx_loc = _extraer_lineas_equipo(ctx_usuario, eq_loc)
-    ctx_vis = _extraer_lineas_equipo(ctx_usuario, eq_vis)
+    ctx_loc = _extraer_lineas_equipo(ctx_usuario, eq_loc, rival=eq_vis)
+    ctx_vis = _extraer_lineas_equipo(ctx_usuario, eq_vis, rival=eq_loc)
 
     res_loc = _resumir_bajas_equipo(b_loc, ctx_loc)
     res_vis = _resumir_bajas_equipo(b_vis, ctx_vis)
@@ -284,8 +388,10 @@ def _evaluar_direccion_bajas_equipo(
         es_vis = "visita" in nom_low or (ev_low and ev_low in nom_low) or (eq_pick and eq_pick == ev_low)
         es_ml_o_hcp = (not es_over and not es_under) and (es_loc or es_vis)
 
-        # 1. Total del partido (Over/Under): alerta solo si hay bajas de impacto ALTO o acumuladas (>=2 Out)
         if (es_over or es_under) and not es_loc and not es_vis:
+            if es_under and not res_loc["tiene_defensiva_alta"] and not res_vis["tiene_defensiva_alta"]:
+                if res_loc["solo_ofensivas"] or res_vis["solo_ofensivas"]:
+                    continue
             if res_loc["nivel"] == "alto" or res_vis["nivel"] == "alto":
                 detalles = []
                 if res_loc["nivel"] == "alto":
@@ -298,38 +404,102 @@ def _evaluar_direccion_bajas_equipo(
                 )
             continue
 
-        # 2. Over de equipo propio: alerta solo si el PROPIO equipo tiene bajas relevantes
         if es_over and es_loc and res_loc["es_relevante"]:
-            return (
-                "RIESGO",
-                f"'{nom_m}' es Over de {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']}).",
-            )
+            return "RIESGO", f"'{nom_m}' es Over de {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']})."
         if es_over and es_vis and res_vis["es_relevante"]:
-            return (
-                "RIESGO",
-                f"'{nom_m}' es Over de {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']}).",
-            )
-
-        # 3. Ganador (ML) o Hándicap: alerta solo si el equipo respaldado tiene bajas relevantes
+            return "RIESGO", f"'{nom_m}' es Over de {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']})."
         if es_ml_o_hcp and es_loc and res_loc["es_relevante"]:
-            return (
-                "RIESGO",
-                f"'{nom_m}' respalda a {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']}).",
-            )
+            return "RIESGO", f"'{nom_m}' respalda a {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']})."
         if es_ml_o_hcp and es_vis and res_vis["es_relevante"]:
-            return (
-                "RIESGO",
-                f"'{nom_m}' respalda a {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']}).",
-            )
+            return "RIESGO", f"'{nom_m}' respalda a {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']})."
 
     return "OK", ""
+
+
+def _extraer_dictamen_auditor(auditoria_txt: str) -> str:
+    matches = re.findall(
+        r"DICTAMEN_CONTEXTO\s*:\s*\*{0,2}\s*(RESPALDA\s+CON\s+RIESGO|DESACUERDO|RESPALDA)\b",
+        str(auditoria_txt or "").upper(),
+    )
+    if not matches:
+        return ""
+    return re.sub(r"\s+", " ", matches[-1]).strip()
+
+
+def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]], con_riesgo: bool = False) -> str:
+    """
+    Fail-closed real: verifica que Mercado, Cuota, Cuota_Justa (si existe), Probabilidad y EV
+    aparezcan exactos y que no haya picks extra numerados/añadidos.
+    """
+    if not aprobados:
+        return veredicto_txt
+
+    ficha_exacta = "\n".join(
+        f"{i}. **{ap['Mercado']}** | Cuota BetPlay: **{float(ap['Cuota_BetPlay']):.2f}** "
+        f"(Justa: {ap.get('Cuota_Justa', '')}) | Probabilidad: **{float(ap['Prob_Modelo_%']):.1f}%** | "
+        f"EV: **{float(ap['EV_%']):+.2f}%**"
+        for i, ap in enumerate(aprobados, start=1)
+    )
+
+    vt_str = str(veredicto_txt or "")
+    vt_low = vt_str.lower()
+    ok = True
+
+    for ap in aprobados:
+        nom = str(ap["Mercado"]).lower()
+        cuota_s = f"{float(ap['Cuota_BetPlay']):.2f}"
+        prob_s = f"{float(ap['Prob_Modelo_%']):.1f}"
+        ev_s = f"{float(ap['EV_%']):.2f}"
+        if not (nom in vt_low and cuota_s in vt_low and prob_s in vt_low and ev_s in vt_low):
+            ok = False
+            break
+        cj = ap.get("Cuota_Justa")
+        if cj is not None and str(cj).strip() != "":
+            try:
+                cj_s = f"{float(str(cj).replace(',', '.')):.2f}"
+                if cj_s not in vt_low:
+                    ok = False
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    # Detectar picks extra numerados o viñetas con '|' (ficha de pick) fuera del conteo aprobado
+    if ok:
+        en_bloque = False
+        lineas_pick = []
+        for ln in vt_str.splitlines():
+            up = ln.strip().upper()
+            if "OPCIONES DE APUESTA APROBADAS" in up:
+                en_bloque = True
+                continue
+            if en_bloque and any(sec in up for sec in ("LECTURA CONTEXTUAL", "CONFIANZA Y RIESGO", "NOTA DE INTEGRIDAD")):
+                break
+            if en_bloque and re.match(r"^\s*(?:\d+\.|[-*•])\s+.*\|", ln):
+                lineas_pick.append(ln.lower())
+        if len(lineas_pick) != len(aprobados):
+            ok = False
+        else:
+            for lp, ap in zip(lineas_pick, aprobados):
+                if str(ap["Mercado"]).lower() not in lp:
+                    ok = False
+                    break
+
+    if ok:
+        return veredicto_txt
+
+    nota_riesgo = "Stake bajo / mínimo | Confianza: Media" if con_riesgo else "Confianza: Según consenso verificado"
+    return (
+        "✅ OPCIONES DE APUESTA APROBADAS (Ficha Exacta Python)\n"
+        f"{ficha_exacta}\n\n"
+        "⚠️ NOTA DE INTEGRIDAD\n"
+        f"- El texto del Juez no coincidió exactamente con las cifras o picks aprobados y fue reemplazado por la ficha oficial. ({nota_riesgo})"
+    )
 
 
 def _crear_sesion_robusta() -> requests.Session:
     s = requests.Session()
     reintentos = Retry(
-        total=2,
-        backoff_factor=1.0,
+        total=2, backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "POST"],
     )
@@ -374,14 +544,7 @@ def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
         )
         if r.status_code == 200:
             modelos = [m.get("id", "") for m in r.json().get("data", [])]
-            preferidos = [
-                "openai/gpt-oss-120b",
-                "qwen/qwen3-32b",
-                "llama-3.3-70b-versatile",
-                "llama-3.1-8b-instant",
-                "gemma2-9b-it",
-            ]
-            for p in preferidos:
+            for p in ["openai/gpt-oss-120b", "qwen/qwen3-32b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"]:
                 if p in modelos:
                     _CACHE_MODELO_GROQ["modelo"] = p
                     _CACHE_MODELO_GROQ["ts"] = ahora
@@ -397,14 +560,6 @@ def _obtener_modelo_groq_activo(sesion: requests.Session, groq_key: str) -> str:
 
 
 def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: float = 0.2) -> Tuple[bool, str]:
-    if len(prompt) > 6000:
-        cfg_g = _cargar_env()
-        g_key = _buscar_llave(cfg_g, ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-        if g_key:
-            ok_g, txt_g = _llamar_gemini_gratis(sesion, g_key, prompt)
-            if ok_g and txt_g:
-                return True, txt_g
-
     modelo = _obtener_modelo_groq_activo(sesion, groq_key)
     ultimo_err = ""
     for intento in range(3):
@@ -412,11 +567,7 @@ def _llamar_groq(sesion: requests.Session, groq_key: str, prompt: str, temp: flo
             r = sesion.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                json={
-                    "model": modelo,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": temp,
-                },
+                json={"model": modelo, "messages": [{"role": "user", "content": prompt}], "temperature": temp},
                 timeout=15,
             )
             if r.status_code == 200:
@@ -463,10 +614,13 @@ def _llamar_gemini_gratis(sesion, api_key: str, prompt: str) -> Tuple[bool, str]
 
 
 def _extraer_cuotas_ocr_respaldo(
-    ruta_imagen: str,
-    equipo_local: str = "",
-    equipo_visita: str = ""
+    ruta_imagen: str, equipo_local: str = "", equipo_visita: str = ""
 ) -> Tuple[Dict[str, float], Dict[str, str], str]:
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError:
+        return {}, {}, "RapidOCR no está instalado en este entorno."
+
     ocr = RapidOCR()
     resultado, _ = ocr(ruta_imagen)
     if not resultado:
@@ -476,26 +630,18 @@ def _extraer_cuotas_ocr_respaldo(
     for box, texto, conf in resultado:
         xs = [p[0] for p in box]
         ys = [p[1] for p in box]
-        items.append({
-            "texto": str(texto).strip(),
-            "x_min": min(xs),
-            "x_max": max(xs),
-            "y_mid": sum(ys) / 4.0,
-        })
+        items.append({"texto": str(texto).strip(), "x_min": min(xs), "x_max": max(xs), "y_mid": sum(ys) / 4.0})
 
     items.sort(key=lambda i: (round(i["y_mid"] / 18.0), i["x_min"]))
-
     filas: List[List[Dict[str, Any]]] = []
     for it in items:
         if not filas:
-            filas.append([it])
-            continue
+            filas.append([it]); continue
         y_ref = sum(x["y_mid"] for x in filas[-1]) / len(filas[-1])
         if abs(it["y_mid"] - y_ref) <= 22.0:
             filas[-1].append(it)
         else:
             filas.append([it])
-
     for f in filas:
         f.sort(key=lambda x: x["x_min"])
 
@@ -517,34 +663,26 @@ def _extraer_cuotas_ocr_respaldo(
         txt_fila = " ".join(x["texto"] for x in f)
         txt_low = txt_fila.lower()
         lineas_debug.append(txt_fila)
-
         if "resultado final" in txt_low or "1x2" in txt_low:
-            seccion = "RESULTADO"
-            continue
+            seccion = "RESULTADO"; continue
         if "total de goles" in txt_low or "total goles" in txt_low:
-            seccion = "GOLES"
-            continue
+            seccion = "GOLES"; continue
         if "doble oportunidad" in txt_low:
-            seccion = "DOBLE"
-            continue
+            seccion = "DOBLE"; continue
         if "ambos equipos" in txt_low or "ambos marcan" in txt_low or "marcarán" in txt_low or "marcaran" in txt_low:
-            seccion = "AMBOS"
-            continue
+            seccion = "AMBOS"; continue
         if "resultado correcto" in txt_low or "hándicap" in txt_low or "handicap" in txt_low:
-            seccion = "OTROS"
-            continue
+            seccion = "OTROS"; continue
 
         nums = _nums_fila(f)
         if not nums:
             continue
-
         if seccion == "RESULTADO" and len(nums) >= 3:
             cuotas["Local (1)"] = nums[0]
             cuotas["Empate (X)"] = nums[1]
             cuotas["Visita (2)"] = nums[-1]
             if len(nums) >= 4:
                 movimientos["Visita (2)"] = f"Bajó cuota ({nums[-2]} -> {nums[-1]})"
-
         elif seccion == "GOLES":
             for linea in ["1.5", "2.5", "3.5"]:
                 if linea in txt_low:
@@ -557,7 +695,6 @@ def _extraer_cuotas_ocr_respaldo(
                             cuotas[f"Over {linea} Goles"] = c_validas[0]
                         elif "menos" in txt_low or "under" in txt_low:
                             cuotas[f"Under {linea} Goles"] = c_validas[0]
-
         elif seccion == "DOBLE":
             if re.search(r"(^|\s)[1il]x(\s|\d|$)", txt_low):
                 cuotas["1X (Local o Empate)"] = nums[-1]
@@ -565,7 +702,6 @@ def _extraer_cuotas_ocr_respaldo(
                 cuotas["12 (Cualquiera Gana)"] = nums[-1]
             elif re.search(r"(^|\s)x2(\s|\d|$)", txt_low):
                 cuotas["X2 (Visita o Empate)"] = nums[-1]
-
         elif seccion == "AMBOS":
             if len(nums) >= 2:
                 cuotas["Ambos Marcan (SI)"] = nums[0]
@@ -604,46 +740,33 @@ def _extraer_cuotas_ocr_respaldo(
 
 
 def _sanitizar_texto_veredicto(texto: str, max_picks: int = 1) -> str:
-    """Corrige 'Problema:' -> 'Probabilidad:' y limita a max_picks únicamente dentro del bloque de opciones aprobadas."""
     if not texto:
         return texto
-
     texto = re.sub(r"(\*{0,2})\b[Pp]roblema\b(\*{0,2})(\s*:?)", r"\1Probabilidad\2\3", texto)
     texto = re.sub(r"(\*{0,2})\b[Pp]rob\.?\b(\*{0,2})\s*:", r"\1Probabilidad\2:", texto)
 
     lineas = texto.splitlines()
     filtradas: List[str] = []
     en_bloque_opciones = False
-
     for ln in lineas:
         ln_up = ln.strip().upper()
         if "OPCIONES DE APUESTA APROBADAS" in ln_up:
-            en_bloque_opciones = True
-            filtradas.append(ln)
-            continue
-        if any(sec in ln_up for sec in ("LECTURA CONTEXTUAL", "CONFIANZA Y RIESGO", "OPERACIÓN BLOQUEADA", "OPERACION BLOQUEADA")):
+            en_bloque_opciones = True; filtradas.append(ln); continue
+        if any(sec in ln_up for sec in ("LECTURA CONTEXTUAL", "CONFIANZA Y RIESGO", "OPERACIÓN BLOQUEADA", "OPERACION BLOQUEADA", "NOTA DE INTEGRIDAD")):
             en_bloque_opciones = False
-
         if en_bloque_opciones:
             m_num = re.match(r"^\s*(\d+)\.\s+", ln)
             if m_num and int(m_num.group(1)) > max_picks:
                 continue
-
         filtradas.append(ln)
-
     return "\n".join(filtradas).strip()
 
 
 def _normalizar_familia_freno(mercado: str) -> str:
-    """Agrupa mercados en familias independientes: 'GOLES' vs 'RESULTADO' usando límites de palabra."""
     m = (mercado or "").strip().lower()
     m_sin_acento = (
-        m.replace("á", "a")
-        .replace("é", "e")
-        .replace("í", "i")
-        .replace("ó", "o")
-        .replace("ú", "u")
-        .replace(",", ".")
+        m.replace("á", "a").replace("é", "e").replace("í", "i")
+        .replace("ó", "o").replace("ú", "u").replace(",", ".")
     )
     if re.search(r"\b(total|over|under|mas\s+de|menos\s+de|pts|goles|ambos|btts)\b", m_sin_acento):
         return "GOLES"
@@ -666,7 +789,6 @@ def _extraer_numero_freno(data: Dict[str, Any], claves: List[str], default: floa
 
 
 def mapear_picks_a_frenos(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Adapta las claves reales de la tabla/dict al formato esperado por filtrar_picks_seguros."""
     normalizados: List[Dict[str, Any]] = []
     for p in picks or []:
         if not isinstance(p, dict):
@@ -674,21 +796,14 @@ def mapear_picks_a_frenos(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         prob_raw = _extraer_numero_freno(p, ["Prob_Modelo_%", "prob_modelo_%", "prob_modelo", "prob"], 0.0)
         ev_raw = _extraer_numero_freno(p, ["EV_%", "ev_%", "ev"], 0.0)
         cuota_val = _extraer_numero_freno(p, ["Cuota_BetPlay", "Cuota", "cuota", "odd"], 0.0)
-
         prob_dec = prob_raw / 100.0 if prob_raw > 1.0 else prob_raw
         ev_dec = ev_raw / 100.0
-
         equipo_txt = str(p.get("Equipo") or p.get("equipo") or "").strip()
         mercado_txt = str(p.get("Mercado") or p.get("mercado") or "").strip()
-
         normalizados.append({
-            **p,
-            "equipo": equipo_txt,
-            "mercado_raw": mercado_txt,
+            **p, "equipo": equipo_txt, "mercado_raw": mercado_txt,
             "mercado": _normalizar_familia_freno(mercado_txt),
-            "cuota": cuota_val,
-            "prob_modelo": prob_dec,
-            "ev": ev_dec,
+            "cuota": cuota_val, "prob_modelo": prob_dec, "ev": ev_dec,
         })
     return normalizados
 
@@ -699,14 +814,8 @@ def filtrar_picks_seguros(
     max_divergencia: float = 0.25,
     max_ev: float = 0.18,
     permitir_misma_familia: bool = False,
+    min_ev: float | None = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    Aplica frenos de seguridad AXIOM v2.2 sobre candidatos:
-      1) Divergencia máxima |prob_modelo - (1/cuota)| <= max_divergencia.
-      2) Tope de EV <= max_ev; si supera el tope, pasa a 'sospechosos'.
-      3) Independencia de familia de mercado a nivel de partido ('GOLES' vs 'RESULTADO').
-      4) Límite de picks por partido según modo activo.
-    """
     aprobados: List[Dict[str, Any]] = []
     bloqueados: List[Dict[str, Any]] = []
     sospechosos: List[Dict[str, Any]] = []
@@ -718,46 +827,28 @@ def filtrar_picks_seguros(
         prob = pick["prob_modelo"]
         ev_eval = pick["ev"]
 
+        if min_ev is not None and ev_eval < min_ev:
+            bloqueados.append({**pick, "motivo": f"BAJO_MIN_EV ({ev_eval * 100:.1f}% < {min_ev * 100:.1f}%)"})
+            continue
         if cuota > 1.0:
-            prob_implicita = 1.0 / cuota
-            divergencia = abs(prob - prob_implicita)
+            divergencia = abs(prob - (1.0 / cuota))
             if divergencia > max_divergencia:
-                bloqueados.append({
-                    **pick,
-                    "motivo": f"BLOQUEADO_DIVERGENCIA ({divergencia * 100:.1f} pts > {max_divergencia * 100:.1f} pts)",
-                })
+                bloqueados.append({**pick, "motivo": f"BLOQUEADO_DIVERGENCIA ({divergencia * 100:.1f} pts > {max_divergencia * 100:.1f} pts)"})
                 continue
-
         if ev_eval > max_ev:
-            sospechosos.append({
-                **pick,
-                "motivo": f"SOSPECHOSO_EV ({ev_eval * 100:.1f}% > {max_ev * 100:.1f}%)",
-            })
+            sospechosos.append({**pick, "motivo": f"SOSPECHOSO_EV ({ev_eval * 100:.1f}% > {max_ev * 100:.1f}%)"})
             continue
-
         if (not permitir_misma_familia) and familia and familia in familias_vistas:
-            bloqueados.append({
-                **pick,
-                "motivo": f"MISMA_FAMILIA_PARTIDO ({familia})",
-            })
+            bloqueados.append({**pick, "motivo": f"MISMA_FAMILIA_PARTIDO ({familia})"})
             continue
-
         if len(aprobados) >= max_picks:
-            bloqueados.append({
-                **pick,
-                "motivo": f"LIMITE_MAX_PICKS ({max_picks})",
-            })
+            bloqueados.append({**pick, "motivo": f"LIMITE_MAX_PICKS ({max_picks})"})
             continue
-
         if familia:
             familias_vistas.add(familia)
         aprobados.append(pick)
 
-    return {
-        "aprobados": aprobados,
-        "sospechosos": sospechosos,
-        "bloqueados": bloqueados,
-    }
+    return {"aprobados": aprobados, "sospechosos": sospechosos, "bloqueados": bloqueados}
 
 
 def _inferir_equipo_pick(nombre_mercado: str, eq_loc: str, eq_vis: str) -> str:
@@ -768,11 +859,12 @@ def _inferir_equipo_pick(nombre_mercado: str, eq_loc: str, eq_vis: str) -> str:
         return el
     if ev and ev.lower() in nl:
         return ev
-    toks_l = [w for w in re.sub(r"[^a-zA-Z0-9\s]", " ", el).lower().split() if len(w) >= 4]
-    toks_v = [w for w in re.sub(r"[^a-zA-Z0-9\s]", " ", ev).lower().split() if len(w) >= 4]
-    if any(t in nl for t in toks_l):
+    toks_l, toks_v = _tokens_unicos_equipos_ia(el, ev)
+    es_l = _contiene_token_ia(nl, toks_l)
+    es_v = _contiene_token_ia(nl, toks_v)
+    if es_l and not es_v:
         return el
-    if any(t in nl for t in toks_v):
+    if es_v and not es_l:
         return ev
     if any(k in nl for k in ("más de", "mas de", "menos de", "total", "ambos")):
         return "PARTIDO"
@@ -799,19 +891,12 @@ def consultar_consejo_ia(
     es_b2i = "AXIOM_Quant" in str(modo_perfil)
 
     if es_b2i:
-        prob_minima = 62.5
-        cuota_min = 1.65
-        cuota_max = 999.0
-        ev_minimo = 3.0
-        ev_maximo = 0.16
-        div_maxima = 0.20
+        prob_minima, cuota_min, cuota_max, ev_minimo, ev_maximo, div_maxima = 62.5, 1.65, 999.0, 3.0, 0.16, 0.20
         max_picks_deporte = 2 if es_nba else 1
-        permitir_misma_familia = False
         regla_activa = (
             f"MODO ACTIVO: {modo_perfil}. "
-            "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
+            "En Baloncesto (NBA/Euroliga) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
             f"Aprueba MÁXIMO {max_picks_deporte} PICK(S) INDEPENDIENTE(S) por partido "
-            "(1 por familia de mercado: ej. Resultado/Hándicap + Total de puntos) "
             "si cumple Probabilidad >= 62.5%, Cuota >= 1.65, 3.0% <= EV <= 16.0% y Divergencia <= 20 pts. "
             "Si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."
         )
@@ -819,168 +904,108 @@ def consultar_consejo_ia(
         prob_minima = 66.5 if es_nba else 65.0
         cuota_min = 1.45 if es_nba else 1.50
         cuota_max = 1.64 if es_nba else 999.0
-        ev_minimo = 0.0
-        ev_maximo = 0.18
-        div_maxima = 0.25
+        ev_minimo, ev_maximo, div_maxima = 0.0, 0.18, 0.25
         max_picks_deporte = 1
-        permitir_misma_familia = False
         regla_activa = regla_disciplina
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
+    bajas_loc_str = [x for x in (_formatear_baja_texto(b) for b in bajas_loc) if x]
+    bajas_vis_str = [x for x in (_formatear_baja_texto(b) for b in bajas_vis) if x]
 
-    bajas_loc_txt = (
-        ", ".join(bajas_loc)
-        if bajas_loc
-        else "SIN PARTE OFICIAL PUBLICADO (NO asumir que la plantilla está al 100%; incertidumbre de plantilla)"
-    )
-    bajas_vis_txt = (
-        ", ".join(bajas_vis)
-        if bajas_vis
-        else "SIN PARTE OFICIAL PUBLICADO (NO asumir que la plantilla está al 100%; incertidumbre de plantilla)"
-    )
+    bajas_loc_txt = ", ".join(bajas_loc_str) if bajas_loc_str else "SIN PARTE OFICIAL PUBLICADO (incertidumbre de plantilla)"
+    bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else "SIN PARTE OFICIAL PUBLICADO (incertidumbre de plantilla)"
 
     candidatos_brutos: List[Dict[str, Any]] = []
     mercados_descartados: List[str] = []
 
     for m in tabla_mercados:
-        c_bp = m.get("Cuota_BetPlay")
-        prob_m = m.get("Prob_Modelo_%")
-        ev_m = m.get("EV_%")
+        c_bp, prob_m, ev_m = m.get("Cuota_BetPlay"), m.get("Prob_Modelo_%"), m.get("EV_%")
         nom_m = str(m.get("Mercado", ""))
-
         if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
             linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
             es_over_nba_alto = (not es_b2i) and es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
             cuota_ok = (cuota_min <= c_bp <= cuota_max) and not es_over_nba_alto
             ev_ok = (ev_m >= ev_minimo) if es_b2i else (ev_m > 0.0)
-
             if cuota_ok and prob_m >= prob_minima and ev_ok:
                 eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
                 candidatos_brutos.append({
-                    **m,
-                    "Equipo": eq_pick,
-                    "Mercado": nom_m,
-                    "Cuota_BetPlay": float(c_bp),
-                    "Prob_Modelo_%": float(prob_m),
-                    "EV_%": float(ev_m),
+                    **m, "Equipo": eq_pick, "Mercado": nom_m,
+                    "Cuota_BetPlay": float(c_bp), "Prob_Modelo_%": float(prob_m), "EV_%": float(ev_m),
                     "_linea_base": linea_m,
                 })
             else:
-                razones = []
-                if prob_m < prob_minima:
-                    razones.append(f"Probabilidad {prob_m}% < {prob_minima}%")
-                if c_bp < cuota_min:
-                    razones.append(f"Cuota {c_bp} < {cuota_min:.2f}")
-                if c_bp > cuota_max:
-                    razones.append(f"Cuota {c_bp} > {cuota_max:.2f} (techo NBA Bitácora)")
-                if es_over_nba_alto:
-                    razones.append("Bloqueo NBA Over alto (cuota >= 1.65)")
-                if not ev_ok:
-                    razones.append(f"EV {ev_m}% no cumple mínimo ({ev_minimo}%)")
-                mercados_descartados.append(f"{linea_m} [DESCARTADO: {', '.join(razones)}]")
+                mercados_descartados.append(linea_m)
 
-    candidatos_brutos.sort(
-        key=lambda x: (float(x.get("Prob_Modelo_%", 0.0)), float(x.get("EV_%", 0.0))),
-        reverse=True,
-    )
+    candidatos_brutos.sort(key=lambda x: (float(x.get("Prob_Modelo_%", 0.0)), float(x.get("EV_%", 0.0))), reverse=True)
+    min_ev_dec = (ev_minimo / 100.0) if es_b2i else 0.0
     res_frenos = filtrar_picks_seguros(
         candidatos_brutos,
         max_picks=max_picks_deporte,
         max_divergencia=div_maxima,
         max_ev=ev_maximo,
-        permitir_misma_familia=permitir_misma_familia,
+        min_ev=min_ev_dec,
     )
-
-    for b in res_frenos["bloqueados"]:
-        mercados_descartados.append(f"{b.get('_linea_base', b.get('Mercado', ''))} [DESCARTADO: {b.get('motivo', 'BLOQUEADO')}]")
-    for s in res_frenos["sospechosos"]:
-        mercados_descartados.append(f"{s.get('_linea_base', s.get('Mercado', ''))} [RETENIDO EN REVISIÓN: {s.get('motivo', 'SOSPECHOSO_EV')}]")
 
     mercados_unicos: List[str] = []
     for ap in res_frenos["aprobados"]:
         ev_v = float(ap.get("EV_%", 0.0))
         tag_val = "VENTAJA SÓLIDA" if ev_v >= 5.0 else "VENTAJA MARGINAL (Stake bajo)"
-        linea_ap = ap.get("_linea_base") or (
-            f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | "
-            f"CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}% | Mov={ap.get('Señal_Mercado')}"
-        )
+        linea_ap = ap.get("_linea_base") or f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}%"
         mercados_unicos.append(f"{linea_ap} | Familia={ap.get('mercado', '')} | Clasificación={tag_val}")
 
-    meta_limpia = dict(meta or {})
     rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if (es_nba and not es_b2i) else f"Cuota >= {cuota_min:.2f}"
     op_ev = ">=" if es_b2i else ">"
-    regla_fam_txt = " e independencia de familia"
-    resumen_validos = (
-        "\n".join(mercados_unicos)
-        if mercados_unicos
-        else (
-            f"NINGUNO (Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, "
-            f"{rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, "
-            f"Divergencia <= {div_maxima * 100:.1f} pts{regla_fam_txt})"
-        )
-    )
+    resumen_validos = "\n".join(mercados_unicos) if mercados_unicos else f"NINGUNO (Prob >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, Div <= {div_maxima * 100:.1f} pts)"
 
-    toks_loc = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_local).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
-    toks_vis = [w.lower() for w in re.sub(r"[^a-zA-Z0-9\s]", " ", equipo_visita).split() if len(w) >= 4 and w.lower() not in {"club", "real", "city", "deportivo", "atletico"}]
-    titulares_filtrados = [
-        tit for tit in (inteligencia.get("titulares_previa") or [])
-        if any(tk in tit.lower() for tk in (toks_loc + toks_vis))
-    ]
+    # Cortocircuito si no hay mercados aprobados: no llamar al Auditor ni reportar falso desacuerdo
+    if not mercados_unicos:
+        motivo_sin_picks = (
+            f"Ningún mercado superó los filtros duros ({prob_minima}%, {rango_txt}, "
+            f"{ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, Div <= {div_maxima * 100:.1f} pts)."
+        )
+        auditoria_sin_picks = f"[SIN CANDIDATOS APROBADOS]: {motivo_sin_picks}"
+        veredicto_sin_picks = (
+            "⛔ OPERACIÓN BLOQUEADA POR FILTROS CUANTITATIVOS\n**NO OPERAR**\n\n"
+            f"📊 LECTURA CONTEXTUAL Y DE MERCADO\n- {motivo_sin_picks}\n\n"
+            "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n- **Confianza:** Nula\n- **Riesgo principal:** Sin mercados elegibles."
+        )
+        return (
+            _sanitizar_texto_veredicto(auditoria_sin_picks, max_picks=max_picks_deporte),
+            _sanitizar_texto_veredicto(veredicto_sin_picks, max_picks=max_picks_deporte),
+        )
+
+    toks_loc, toks_vis = _tokens_unicos_equipos_ia(equipo_local, equipo_visita)
+    titulares_filtrados = [t for t in (inteligencia.get("titulares_previa") or []) if _contiene_token_ia(t, toks_loc + toks_vis)]
 
     expediente = f"""
-REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.2 - {modo_perfil}):
+REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.4 - {modo_perfil}):
 {regla_activa}
 
 PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
 INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
-ÚLTIMOS 5 {equipo_local}: {', '.join(inteligencia.get('local', {}).get('ultimos_5', [])) or 'Sin datos'}
-ÚLTIMOS 5 {equipo_visita}: {', '.join(inteligencia.get('visita', {}).get('ultimos_5', [])) or 'Sin datos'}
 BAJAS {equipo_local}: {bajas_loc_txt}
 BAJAS {equipo_visita}: {bajas_vis_txt}
-TITULARES / NOTICIAS PREVIAS (PRENSA OFICIAL <40H): {' | '.join(titulares_filtrados) or 'Sin titulares verificados para estos equipos'}
+TITULARES: {' | '.join(titulares_filtrados) or 'Sin titulares verificados'}
 NOTA TÁCTICA DEL OPERADOR: {contexto_usuario or 'Ninguna'}
-PARÁMETROS SIMULACIÓN: {json.dumps(meta_limpia, ensure_ascii=False)}
-RESUMEN AUDITORÍA CUANTITATIVA: {len(tabla_mercados)} mercados analizados | {len(mercados_unicos)} seleccionados (máx {max_picks_deporte}) | {len(mercados_descartados)} descartados/retenidos.
+PARÁMETROS SIMULACIÓN: {json.dumps(dict(meta or {}), ensure_ascii=False)}
 
-MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - COPIA TEXTUALMENTE EL NOMBRE Y CIFRAS:
+MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
 {resumen_validos}
 """
 
     prompt_auditor = (
-        f"Eres el Auditor Contextual y Táctico (Primera Línea) para {equipo_local} vs {equipo_visita}. "
-        f"Cumple estrictamente la REGLA DE DISCIPLINA OPERATIVA VIGENTE ({regla_activa}). "
-        "PROHIBIDO inventar nombres de jugadores o datos que no estén escritos textualmente en el expediente. "
-        "PROHIBIDO asignar jugadores de otros equipos o de otras ligas a los equipos de este partido. "
-        "Si el mercado aprobado es 'Under / Menos de' de un equipo, DEBES revisar obligatoriamente si el EQUIPO RIVAL tiene bajas defensivas o de portería; si las tiene, dicta obligatoriamente DESACUERDO. "
-        "Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', está PROHIBIDO afirmar que ambos equipos están al 100% o sin bajas; trátalo como incertidumbre de plantilla que exige verificación manual antes de apostar. "
-        f"Evalúa el contexto real frente a los 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)'. "
-        "En máximo 4 líneas directas, evalúa el contexto y al final escribe obligatoriamente en una línea aparte UNO de estos 3 dictámenes exactos:\n"
-        "- 'DICTAMEN_CONTEXTO: RESPALDA' -> Si el contexto confirma o no invalida las líneas aprobadas.\n"
-        "- 'DICTAMEN_CONTEXTO: RESPALDA CON RIESGO' -> Si existe riesgo moderado (baja de jugador clave que exige stake bajo o cautela en alguno de los mercados, pero hay opciones viables).\n"
-        "- 'DICTAMEN_CONTEXTO: DESACUERDO' -> Si hay riesgo cruzado defensivo en un Under, alineación suplente masiva, localía invertida o contradicción táctica total.\n\n"
+        f"Eres el Auditor Contextual para {equipo_local} vs {equipo_visita}. "
+        "No inventes nombres ni datos. Al final escribe obligatoriamente en una línea aparte:\n"
+        "- DICTAMEN_CONTEXTO: RESPALDA\n- DICTAMEN_CONTEXTO: RESPALDA CON RIESGO\n- DICTAMEN_CONTEXTO: DESACUERDO\n\n"
         + expediente
     )
-
     prompt_juez = (
-        "Eres el Juez Cuantitativo y Táctico final. REGLAS INQUEBRANTABLES:\n"
-        f"0) {regla_activa}\n"
-        "1) PROHIBIDO recomendar porcentajes de bankroll o Kelly.\n"
-        "2) PROHIBIDO inventar nombres de jugadores, alineaciones o estadísticas que no aparezcan textualmente en el expediente.\n"
-        f"3) ÚNICAMENTE puedes incluir los mercados que figuren en 'MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES)' (nunca más de {max_picks_deporte}).\n"
-        "4) Escribe la palabra completa 'Probabilidad:' (NUNCA abrevies como 'Prob' ni escribas 'Problema').\n"
-        "5) Si la lista aprobada dice NINGUNO, tu única salida en el bloque 1 es: NO OPERAR.\n"
-        "6) Si el Auditor exige priorizar mercados totales/no afectados ante una baja clave, NO apruebes hándicaps ni ganadores directamente afectados por esa baja.\n"
-        "7) Si BAJAS indica 'SIN PARTE OFICIAL PUBLICADO', no afirmes que las alineaciones están al 100%; aclara que no hay parte oficial publicado y fija Confianza máxima: Media.\n\n"
-        "Redacta el veredicto con una estructura visual limpia, directa y fácil de leer, exactamente con estos 3 bloques:\n\n"
+        "Eres el Juez Cuantitativo final. Copia EXACTAMENTE el nombre, Cuota BetPlay, Cuota Justa, Probabilidad y EV de la lista aprobada.\n\n"
         "✅ OPCIONES DE APUESTA APROBADAS\n"
-        f"Lista numerada (máximo {max_picks_deporte} ítem/s) usando este formato exacto por línea:\n"
-        "1. **[Nombre Exacto del Mercado]** | Cuota BetPlay: **[X.XX]** (Justa: [X.XX]) | Probabilidad: **[XX.X%]** | EV: **[+X.XX%]**\n\n"
-        "📊 LECTURA CONTEXTUAL Y DE MERCADO\n"
-        "- Máximo 3 viñetas cortas y concretas explicando cómo la instancia, bajas confirmadas o movimiento de cuota respaldan o condicionan estas entradas.\n\n"
-        "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n"
-        "- **Confianza:** Alta / Media / Baja\n"
-        "- **Riesgo principal:** Una sola frase concreta.\n\n"
+        "1. **[Nombre Exacto]** | Cuota BetPlay: **[X.XX]** (Justa: [X.XX]) | Probabilidad: **[XX.X%]** | EV: **[+X.XX%]**\n\n"
+        "📊 LECTURA CONTEXTUAL Y DE MERCADO\n- Máximo 3 viñetas.\n\n"
+        "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n- **Confianza:** Alta / Media / Baja\n- **Riesgo principal:** Una frase.\n\n"
         + expediente
     )
 
@@ -988,138 +1013,96 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES) - CO
     if groq_key:
         _, auditoria_txt = _llamar_groq(sesion, groq_key, prompt_auditor, temp=0.1)
 
-    lineas_dictamen = [
-        ln.strip().upper()
-        for ln in auditoria_txt.splitlines()
-        if ln.strip().upper().startswith("DICTAMEN_CONTEXTO:")
-    ]
-    desacuerdo_ia = bool(lineas_dictamen and lineas_dictamen[-1].startswith("DICTAMEN_CONTEXTO: DESACUERDO"))
+    dictamen = _extraer_dictamen_auditor(auditoria_txt)
+    if not dictamen:
+        desacuerdo_ia = True
+        auditoria_txt += "\n[CANDADO FAIL-CLOSED]: El Auditor no emitió DICTAMEN_CONTEXTO válido. Operación bloqueada."
+    else:
+        desacuerdo_ia = (dictamen == "DESACUERDO")
 
-    # --- CANDADO DURO DE RIESGO CRUZADO POR EQUIPO (FUSIÓN REAL ALEIA <-> AXIOM) ---
     riesgo_cruzado_under, motivo_cruzado = _evaluar_riesgo_cruzado_under(
-        aprobados=res_frenos["aprobados"],
-        equipo_local=equipo_local,
-        equipo_visita=equipo_visita,
-        bajas_loc=bajas_loc,
-        bajas_vis=bajas_vis,
-        contexto_usuario=contexto_usuario,
+        aprobados=res_frenos["aprobados"], equipo_local=equipo_local, equipo_visita=equipo_visita,
+        bajas_loc=bajas_loc, bajas_vis=bajas_vis, contexto_usuario=contexto_usuario,
     )
     if riesgo_cruzado_under:
         desacuerdo_ia = True
-        lineas_dictamen.append("DICTAMEN_CONTEXTO: DESACUERDO")
-        auditoria_txt += f"\n[CANDADO PYTHON - FUSIÓN REAL]: Escalado a DESACUERDO -> {motivo_cruzado}"
+        dictamen = "DESACUERDO"
+        auditoria_txt += f"\n[CANDADO PYTHON - FUSIÓN REAL]: {motivo_cruzado}"
 
-    # --- SEGUNDO CANDADO: BAJAS POR EQUIPO, IMPACTO Y DIRECCIÓN (SIN auditoria_txt) ---
     if not desacuerdo_ia:
         estado_dir, motivo_dir = _evaluar_direccion_bajas_equipo(
-            aprobados=res_frenos["aprobados"],
-            eq_loc=equipo_local,
-            eq_vis=equipo_visita,
-            b_loc=bajas_loc,
-            b_vis=bajas_vis,
-            ctx_usuario=contexto_usuario,
+            aprobados=res_frenos["aprobados"], eq_loc=equipo_local, eq_vis=equipo_visita,
+            b_loc=bajas_loc, b_vis=bajas_vis, ctx_usuario=contexto_usuario,
         )
-        if estado_dir == "RIESGO" and not any("RESPALDA CON RIESGO" in d for d in lineas_dictamen):
-            lineas_dictamen.append("DICTAMEN_CONTEXTO: RESPALDA CON RIESGO")
-            auditoria_txt += f"\n[CANDADO PYTHON - DIRECCIÓN]: Escalado a RESPALDA CON RIESGO -> {motivo_dir}"
+        if estado_dir == "RIESGO" and dictamen != "RESPALDA CON RIESGO":
+            dictamen = "RESPALDA CON RIESGO"
+            auditoria_txt += f"\n[CANDADO PYTHON - DIRECCIÓN]: {motivo_dir}"
 
-    con_riesgo_ia = bool(lineas_dictamen and "RESPALDA CON RIESGO" in lineas_dictamen[-1])
+    con_riesgo_ia = (dictamen == "RESPALDA CON RIESGO")
 
-    if desacuerdo_ia or not mercados_unicos:
-        motivo_bloqueo = (
-            f"Desacuerdo interno entre Auditor Contextual (Aleia) y Modelo Cuantitativo (AXIOM): {motivo_cruzado}"
-            if riesgo_cruzado_under else
-            (
-                "Desacuerdo interno entre Auditor Contextual y Modelo Cuantitativo (las bajas o el contexto contradicen la línea aprobada)."
-                if desacuerdo_ia else
-                (
-                    f"Ningún mercado superó simultáneamente Probabilidad >= {prob_minima}%, "
-                    f"{rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_maximo * 100:.1f}%, "
-                    f"Divergencia <= {div_maxima * 100:.1f} pts{regla_fam_txt}."
-                )
-            )
+    if desacuerdo_ia:
+        motivo_bloqueo = motivo_cruzado if riesgo_cruzado_under else (
+            "Bloqueado por candado fail-closed / desacuerdo del Auditor Contextual."
         )
         veredicto_txt = (
-            "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n"
-            "**NO OPERAR**\n\n"
-            "📊 LECTURA CONTEXTUAL Y DE MERCADO\n"
-            f"- {motivo_bloqueo}\n\n"
-            "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n"
-            "- **Confianza:** Nula (Operación bloqueada por candado de consenso)\n"
-            "- **Riesgo principal:** Entrar sin alineación entre datos estadísticos y contexto táctico."
+            "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n**NO OPERAR**\n\n"
+            f"📊 LECTURA CONTEXTUAL Y DE MERCADO\n- {motivo_bloqueo}\n\n"
+            "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n- **Confianza:** Nula\n- **Riesgo principal:** Sin alineación verificada."
         )
         return (
             _sanitizar_texto_veredicto(auditoria_txt, max_picks=max_picks_deporte),
             _sanitizar_texto_veredicto(veredicto_txt, max_picks=max_picks_deporte),
         )
 
-    regla_stake = (
-        "\nREGLA OBLIGATORIA DE RIESGO: El Auditor marcó 'RESPALDA CON RIESGO'. "
-        "DEBE indicar explícitamente en la jugada aprobada: 'Stake bajo / mínimo' y fijar 'Confianza: Media' como máximo (PROHIBIDO recomendar stake alto o confianza Alta)."
-        if con_riesgo_ia else ""
-    )
-    prompt_juez_con_consenso = (
-        prompt_juez
-        + f"\nDICTAMEN AUDITORÍA PRIMERA LÍNEA (YA VERIFICADO):\n{auditoria_txt}\n"
-        + regla_stake
-    )
+    regla_stake = "\nREGLA RIESGO: Indica 'Stake bajo / mínimo' y 'Confianza: Media' como máximo." if con_riesgo_ia else ""
+    prompt_juez_final = prompt_juez + f"\nDICTAMEN AUDITOR:\n{auditoria_txt}\n{regla_stake}"
+
     veredicto_txt = "No se encontró llave de IA en .env."
     ok_gem = False
     if gemini_key:
         time.sleep(1.5)
-        ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_con_consenso)
-
+        ok_gem, veredicto_txt = _llamar_gemini_gratis(sesion, gemini_key, prompt_juez_final)
     if not ok_gem and groq_key:
-        ok_jg, veredicto_groq = _llamar_groq(sesion, groq_key, prompt_juez_con_consenso, temp=0.1)
+        ok_jg, veredicto_groq = _llamar_groq(sesion, groq_key, prompt_juez_final, temp=0.1)
         if ok_jg:
             veredicto_txt = veredicto_groq
 
+    veredicto_verificado = _verificar_fidelidad_juez(veredicto_txt, res_frenos["aprobados"], con_riesgo=con_riesgo_ia)
     return (
         _sanitizar_texto_veredicto(auditoria_txt, max_picks=max_picks_deporte),
-        _sanitizar_texto_veredicto(veredicto_txt, max_picks=max_picks_deporte),
+        _sanitizar_texto_veredicto(veredicto_verificado, max_picks=max_picks_deporte),
     )
 
 
 def enviar_alerta_telegram(mensaje: str) -> Tuple[bool, str]:
-    mensaje = re.sub(r"\[Modelo:[^\]]+\]\s*", "", mensaje)
-    mensaje = mensaje.replace("**", "").replace("### ", "").replace("## ", "")
+    mensaje = re.sub(r"\[Modelo:[^\]]+\]\s*", "", mensaje).replace("**", "").replace("### ", "").replace("## ", "")
     mensaje = re.sub(r"\n{3,}", "\n\n", mensaje).strip()
-
-    if "Error HTTP" in mensaje or "Error conexión" in mensaje or "No se pudo conectar" in mensaje:
-        return False, "Envío bloqueado: hubo un error de API, no se envió basura a Telegram."
-
+    if any(x in mensaje for x in ("Error HTTP", "Error conexión", "No se pudo conectar")):
+        return False, "Envío bloqueado: hubo un error de API."
     cfg = _cargar_env()
     token = _buscar_llave(cfg, ["TELEGRAM_BOT", "BOT_TOKEN", "TELEGRAM_TOKEN"])
     chat_id = _buscar_llave(cfg, ["TELEGRAM_CHAT", "CHAT_ID"])
     if not token or not chat_id:
         return False, "Faltan credenciales de Telegram en .env"
-
     try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": mensaje},
-            timeout=12,
-        )
-        if r.status_code == 200:
-            return True, "Enviado correctamente a Telegram."
-        return False, f"Error Telegram ({r.status_code}): {r.text}"
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": mensaje}, timeout=12)
+        return (True, "Enviado correctamente a Telegram.") if r.status_code == 200 else (False, f"Error Telegram ({r.status_code}): {r.text}")
     except Exception as e:
         return False, f"Excepción Telegram: {e}"
 
 
 def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: str, mime: str) -> str:
-    """Sube un video o imagen completo a la File API multimodal nativa de Gemini."""
     data = pathlib.Path(ruta_archivo).read_bytes()
-    headers_init = {
-        "X-Goog-Upload-Protocol": "resumable",
-        "X-Goog-Upload-Command": "start",
-        "X-Goog-Upload-Header-Content-Length": str(len(data)),
-        "X-Goog-Upload-Header-Content-Type": mime,
-        "Content-Type": "application/json",
-    }
     r_init = sesion.post(
-        f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={api_key}",
-        headers=headers_init,
+        "https://generativelanguage.googleapis.com/upload/v1beta/files",
+        headers={
+            "x-goog-api-key": api_key,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(data)),
+            "X-Goog-Upload-Header-Content-Type": mime,
+            "Content-Type": "application/json",
+        },
         json={"file": {"display_name": pathlib.Path(ruta_archivo).name}},
         timeout=30,
     )
@@ -1130,27 +1113,18 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
         return ""
     r_up = sesion.post(
         upload_url,
-        headers={
-            "Content-Length": str(len(data)),
-            "X-Goog-Upload-Offset": "0",
-            "X-Goog-Upload-Command": "upload, finalize",
-        },
-        data=data,
-        timeout=120,
+        headers={"Content-Length": str(len(data)), "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize"},
+        data=data, timeout=120,
     )
     if r_up.status_code != 200:
         return ""
     info = r_up.json().get("file", {})
-    file_uri = info.get("uri", "")
-    file_name = info.get("name", "")
+    file_uri, file_name = info.get("uri", ""), info.get("name", "")
     if not file_uri or not file_name:
         return ""
     for _ in range(30):
         time.sleep(1.5)
-        r_st = sesion.get(
-            f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
-            timeout=15,
-        )
+        r_st = sesion.get(f"https://generativelanguage.googleapis.com/v1beta/{file_name}", headers={"x-goog-api-key": api_key}, timeout=15)
         if r_st.status_code == 200:
             st_val = r_st.json().get("state", "")
             if st_val == "ACTIVE":
@@ -1161,7 +1135,6 @@ def _subir_archivo_gemini(sesion: requests.Session, api_key: str, ruta_archivo: 
 
 
 def _normalizar_claves_betplay(cuotas_raw: Dict[str, float], eq_loc: str = "", eq_vis: str = "") -> Dict[str, float]:
-    """Conserva el 100% de mercados extraídos limpiando solo espacios o signos duplicados."""
     out: Dict[str, float] = {}
     for k, v in cuotas_raw.items():
         try:
@@ -1171,78 +1144,51 @@ def _normalizar_claves_betplay(cuotas_raw: Dict[str, float], eq_loc: str = "", e
         if not (1.02 <= val <= 50.0):
             continue
         clave = re.sub(r"\s+", " ", str(k).strip())
-        if not clave:
-            continue
-        out[clave] = round(val, 2)
+        if clave:
+            out[clave] = round(val, 2)
     return out
 
 
-def extraer_cuotas_imagen_local(
-    ruta_imagen: str,
-    equipo_local: str = "",
-    equipo_visita: str = "",
-) -> Tuple[Dict[str, float], Dict[str, str], str]:
-    """
-    Extractor multimodal nativo de Google Gemini (gemini-flash-latest).
-    Procesa el video completo o la imagen en alta resolucion sin recortar fotogramas ni usar OCR local.
-    """
+def extraer_cuotas_imagen_local(ruta_imagen: str, equipo_local: str = "", equipo_visita: str = "") -> Tuple[Dict[str, float], Dict[str, str], str]:
     cfg = _cargar_env()
     gemini_key = _buscar_llave(cfg, ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-    if not gemini_key:
-        return {}, {}, "ERROR: No se encontro GEMINI_API_KEY en el archivo .env"
-
     ruta = str(ruta_imagen or "").strip()
     if not ruta or not pathlib.Path(ruta).exists():
         return {}, {}, f"ERROR: Archivo no encontrado: {ruta}"
 
     ext = pathlib.Path(ruta).suffix.lower()
     es_video = ext in {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+    if not gemini_key:
+        if not es_video:
+            return _extraer_cuotas_ocr_respaldo(ruta, equipo_local, equipo_visita)
+        return {}, {}, "ERROR: No se encontro GEMINI_API_KEY en el archivo .env"
+
     mime_map = {
-        ".mp4": "video/mp4",
-        ".mov": "video/quicktime",
-        ".avi": "video/x-msvideo",
-        ".mkv": "video/x-matroska",
-        ".webm": "video/webm",
-        ".m4v": "video/mp4",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
+        ".mp4": "video/mp4", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
+        ".mkv": "video/x-matroska", ".webm": "video/webm", ".m4v": "video/mp4",
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
     }
     mime = mime_map.get(ext, "video/mp4" if es_video else "image/png")
-
-    loc_txt = equipo_local or "Equipo Local"
-    vis_txt = equipo_visita or "Equipo Visitante"
+    loc_txt, vis_txt = equipo_local or "Equipo Local", equipo_visita or "Equipo Visitante"
 
     prompt_gemini = (
         f"Eres un extractor experto de cuotas deportivas de BetPlay. Partido: {loc_txt} vs {vis_txt}.\n"
-        "Analiza TODO el contenido visual de principio a fin (cada segundo del desplazamiento del video o toda la imagen) "
-        "y extrae ABSOLUTAMENTE TODOS los mercados y cuotas visibles, sin omitir ni resumir ninguna linea.\n\n"
-        "REGLAS ESTRICTAS DE NOMENCLATURA (usa exactamente estos formatos):\n"
+        "REGLAS ESTRICTAS DE NOMENCLATURA:\n"
         "- FUTBOL 1X2: 'Local (1)', 'Empate (X)', 'Visita (2)'\n"
         "- FUTBOL Doble Oportunidad: 'Doble Oportunidad 1X', 'Doble Oportunidad 12', 'Doble Oportunidad X2'\n"
         "- FUTBOL Ambos Marcan: 'Ambos Equipos Marcarán Sí', 'Ambos Equipos Marcarán No'\n"
         "- FUTBOL Apuesta Sin Empate: 'Apuesta sin empate <NombreEquipo>'\n"
-        "- FUTBOL Totales Partido: 'Más de X.5 Goles', 'Menos de X.5 Goles' (todas las lineas visibles: 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, etc.)\n"
+        "- FUTBOL Totales Partido: 'Más de X.5 Goles', 'Menos de X.5 Goles'\n"
         "- FUTBOL Totales por Equipo: '<NombreEquipo> Más de X.5 Goles', '<NombreEquipo> Menos de X.5 Goles'\n"
         "- BALONCESTO/NBA Ganador: '<NombreEquipo> (Ganador)'\n"
-        "- BALONCESTO/NBA Handicaps (TODOS los de ambos equipos, con su signo + o -): '<NombreEquipo> +X.5' o '<NombreEquipo> -X.5'\n"
-        "- BALONCESTO/NBA Totales Partido (TODAS las lineas): 'Más de XXX.5 Pts', 'Menos de XXX.5 Pts'\n"
-        "- BALONCESTO/NBA Totales por Equipo (TODAS las lineas): '<NombreEquipo> Más de XXX.5 Pts', '<NombreEquipo> Menos de XXX.5 Pts'\n\n"
-        "REGLAS DE ORO:\n"
-        "1. NO inventes ni deduzcas cuotas que no aparezcan en pantalla.\n"
-        "2. NO omitas ninguna linea intermedia de handicap ni de totales.\n"
-        "3. Si un mercado muestra flecha verde de subida pon 'Subiendo'; si muestra flecha roja de bajada pon 'Bajando'; de lo contrario 'Estable'.\n"
-        "4. Responde UNICAMENTE con un objeto JSON valido con la estructura exacta:\n"
+        "- BALONCESTO/NBA Handicaps: '<NombreEquipo> +X.5' o '<NombreEquipo> -X.5'\n"
+        "- BALONCESTO/NBA Totales Partido: 'Más de XXX.5 Pts', 'Menos de XXX.5 Pts'\n"
+        "- BALONCESTO/NBA Totales por Equipo: '<NombreEquipo> Más de XXX.5 Pts', '<NombreEquipo> Menos de XXX.5 Pts'\n"
+        "Responde UNICAMENTE en JSON:\n"
         '{"cuotas": {"Nombre Mercado": 1.85}, "movimientos": {"Nombre Mercado": "Estable"}}'
     )
 
     sesion = _crear_sesion_robusta()
-    modelos = ["gemini-flash-latest", "gemini-3.1-flash-lite"]
-    parsed = None
-    modelo_usado = ""
-    ultimo_error = ""
-
     partes_contenido = [{"text": prompt_gemini}]
     if es_video:
         file_uri = _subir_archivo_gemini(sesion, gemini_key, ruta, mime)
@@ -1253,18 +1199,13 @@ def extraer_cuotas_imagen_local(
         b64 = base64.b64encode(pathlib.Path(ruta).read_bytes()).decode("utf-8")
         partes_contenido.append({"inline_data": {"mime_type": mime, "data": b64}})
 
-    for mod in modelos:
+    parsed, modelo_usado, ultimo_error = None, "", ""
+    for mod in ["gemini-flash-latest", "gemini-3.1-flash-lite"]:
         try:
             resp = sesion.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent?key={gemini_key}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "contents": [{"role": "user", "parts": partes_contenido}],
-                    "generationConfig": {
-                        "temperature": 0.0,
-                        "responseMimeType": "application/json",
-                    },
-                },
+                f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent",
+                headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
+                json={"contents": [{"role": "user", "parts": partes_contenido}], "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"}},
                 timeout=180,
             )
             if resp.status_code == 200:
@@ -1273,8 +1214,7 @@ def extraer_cuotas_imagen_local(
                     raw_txt = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
                     m = re.search(r"\{.*\}", raw_txt, flags=re.DOTALL)
                     if m:
-                        parsed = json.loads(m.group(0))
-                        modelo_usado = mod
+                        parsed, modelo_usado = json.loads(m.group(0)), mod
                         break
             else:
                 ultimo_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
@@ -1282,13 +1222,11 @@ def extraer_cuotas_imagen_local(
             ultimo_error = str(e)
 
     if not isinstance(parsed, dict):
+        if not es_video:
+            return _extraer_cuotas_ocr_respaldo(ruta, equipo_local, equipo_visita)
         return {}, {}, f"ERROR Gemini multimodal: {ultimo_error or 'Respuesta vacia'}"
 
     cuotas_limpias = _normalizar_claves_betplay(parsed.get("cuotas") or {}, equipo_local, equipo_visita)
     movs_raw = parsed.get("movimientos") or {}
-    movimientos = {
-        k: (movs_raw.get(k) if movs_raw.get(k) in {"Subiendo", "Bajando", "Estable"} else "Estable")
-        for k in cuotas_limpias
-    }
-    resumen = f"Extraccion multimodal directa con {modelo_usado}: {len(cuotas_limpias)} mercados detectados."
-    return cuotas_limpias, movimientos, resumen
+    movimientos = {k: (movs_raw.get(k) if movs_raw.get(k) in {"Subiendo", "Bajando", "Estable"} else "Estable") for k in cuotas_limpias}
+    return cuotas_limpias, movimientos, f"Extraccion multimodal directa con {modelo_usado}: {len(cuotas_limpias)} mercados detectados."
