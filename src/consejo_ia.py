@@ -1,14 +1,16 @@
-import os
-import re
+import base64
 import json
+import os
+import pathlib
+from pathlib import Path
+import re
 import time
+import unicodedata
+from typing import Any, Dict, List, Set, Tuple
+
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-import pathlib
-import base64
-from pathlib import Path
-from typing import Dict, Any, Tuple, List, Set
 
 DIR_BASE = Path(__file__).resolve().parent.parent
 ARCHIVO_ENV = DIR_BASE / ".env"
@@ -52,12 +54,12 @@ _PAT_IMPACTO_BAJO = re.compile(
     re.IGNORECASE,
 )
 _PAT_OFENSIVO = re.compile(
-    r"\b(ofensiv[oa]|anotad[oa]r|scorer|playmaker|base|creador|pg|sg|delantero|striker|extremo|winger|goleador)\b",
+    r"\b(ofensiv[oa]|anotador|scorer|playmaker|base|creador|pg|sg|delantero|striker|extremo|winger|goleador)\b",
     re.IGNORECASE,
 )
 _PAT_DEFENSIVO = re.compile(
     r"\b(defens[ao]|defensor|defensiv[oa]|zaga|central|lateral|carrilero|portero|arquero|"
-    r"guardameta|goalkeeper|defender|center back|fullback|cb|lb|rb|gk|pivot|p[ií]vot|center|protector|rim)\b",
+    r"guardameta|goalkeeper|defender|center back|fullback|cb|lb|rb|gk|pivot|p[íi]vot|center|protector|rim)\b",
     re.IGNORECASE,
 )
 
@@ -67,6 +69,201 @@ _STOPWORDS_DEDUP = {
     "defensivo", "defensiva", "reporta", "confirma", "confirmada", "para", "por",
     "con", "sin", "los", "las", "del", "que", "esta", "este", "hoy", "partido",
 }
+
+# --- BLOQUE TRASPLANTADO: CANDADO UNDER RESIDUAL (AXIOM v2.4) ---
+PESOS_BAJAS_MOTOR = {
+    "alto": 0.032,
+    "alta": 0.032,
+    "medio": 0.014,
+    "media": 0.014,
+    "bajo": 0.003,
+    "baja": 0.003,
+}
+PESO_IMPACTO_DEFAULT = 0.009
+
+FACTOR_DISPONIBILIDAD = {
+    "out": 1.00,
+    "baja": 1.00,
+    "doubt": 0.35,
+    "doubtful": 0.35,
+    "questionable": 0.35,
+    "probable": 0.10,
+}
+
+# Neto sobre el total:
+# - defensivo: +0.65 boost rival - 0.35 ataque propio = +0.30
+# - ofensivo: -1.00 ataque propio
+# - mixto: +0.20 boost rival - 0.80 ataque propio = -0.60
+FACTOR_NETO_PERFIL = {
+    "defensivo": 0.30,
+    "ofensivo": -1.00,
+    "mixto": -0.60,
+}
+
+_RE_BAJA_STR = re.compile(
+    r"^\s*(?P<nombre>.+?)\s*-\s*(?P<estado>[a-zA-Z]+)\s*\(\s*(?P<impacto>[a-zA-Z]+)\s*,\s*(?P<perfil>[a-zA-Z]+)\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _normalizar_texto_sin_tildes(texto: str) -> str:
+    base = unicodedata.normalize("NFKD", str(texto or ""))
+    sin_tildes = "".join(ch for ch in base if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", sin_tildes.lower()).strip()
+
+
+def extraer_tokens_nombre_baja(texto_baja: str) -> frozenset[str]:
+    """Extrae tokens normalizados del nombre del jugador desde formatos ESPN o Aleia."""
+    raw = str(texto_baja or "").strip()
+    if not raw:
+        return frozenset()
+    if " - " in raw:
+        nombre = raw.split(" - ", 1)[0]
+    elif "(" in raw:
+        nombre = raw.split("(", 1)[0]
+    else:
+        nombre = raw
+    limpio = re.sub(r"[^a-z0-9\s]", " ", _normalizar_texto_sin_tildes(nombre))
+    tokens = {t for t in limpio.split() if len(t) > 1}
+    return frozenset(tokens)
+
+
+def _normalizar_perfil_baja(perfil_raw: str) -> str | None:
+    p = _normalizar_texto_sin_tildes(perfil_raw)
+    if p in {"defensivo", "defensiva", "defensivos", "defensivas", "defensa"}:
+        return "defensivo"
+    if p in {"ofensivo", "ofensiva", "ofensivos", "ofensivas", "ataque"}:
+        return "ofensivo"
+    if p in {"mixto", "mixta", "mixtos", "mixtas"}:
+        return "mixto"
+    return None
+
+
+def _base_puntos_por_liga(liga: str | None, base_puntos: float | None = None) -> float:
+    if base_puntos is not None:
+        return float(base_puntos)
+    txt = _normalizar_texto_sin_tildes(liga or "")
+    if any(k in txt for k in ("euroliga", "euroleague", "eurocup", "fiba", "acb", "liga endesa")):
+        return 82.0
+    if "nba" in txt:
+        return 114.0
+    return 114.0
+
+
+def _parsear_baja_item(item: Any) -> Dict[str, Any] | None:
+    """Acepta dicts estructurados o strings tipo 'Nombre - OUT (medio, defensivo)'."""
+    if isinstance(item, dict):
+        nombre = str(item.get("jugador") or item.get("nombre") or "").strip()
+        estado_raw = _normalizar_texto_sin_tildes(item.get("estado", ""))
+        impacto = _normalizar_texto_sin_tildes(item.get("impacto", ""))
+        perfil = _normalizar_perfil_baja(item.get("perfil", ""))
+    elif isinstance(item, str):
+        m = _RE_BAJA_STR.search(item)
+        if not m:
+            return None
+        nombre = m.group("nombre").strip()
+        estado_raw = _normalizar_texto_sin_tildes(m.group("estado"))
+        impacto = _normalizar_texto_sin_tildes(m.group("impacto"))
+        perfil = _normalizar_perfil_baja(m.group("perfil"))
+    else:
+        return None
+
+    factor_disp = None
+    for clave, factor in FACTOR_DISPONIBILIDAD.items():
+        if estado_raw == clave or estado_raw.startswith(clave):
+            factor_disp = factor
+            break
+    if factor_disp is None or perfil is None:
+        return None
+
+    return {
+        "nombre": nombre,
+        "tokens": extraer_tokens_nombre_baja(nombre or str(item)),
+        "factor_disp": factor_disp,
+        "impacto": impacto,
+        "perfil": perfil,
+    }
+
+
+def _empuje_neto_bajas_no_modeladas(
+    bajas_no_modeladas: List[Any] | None,
+    liga: str | None = None,
+    base_puntos: float | None = None,
+) -> float:
+    if not bajas_no_modeladas:
+        return 0.0
+
+    base = _base_puntos_por_liga(liga, base_puntos)
+    neto_pts = 0.0
+
+    for raw in bajas_no_modeladas:
+        parsed = _parsear_baja_item(raw)
+        if not parsed:
+            continue
+        peso = PESOS_BAJAS_MOTOR.get(parsed["impacto"], PESO_IMPACTO_DEFAULT)
+        factor_perfil = FACTOR_NETO_PERFIL[parsed["perfil"]]
+        neto_pts += base * peso * factor_perfil * parsed["factor_disp"]
+
+    return neto_pts
+
+
+def evaluar_candado_under_residual(
+    mercado: str,
+    linea: float | None,
+    proyeccion_total: float | None,
+    bajas_nuevas_sin_simular: bool,
+    bajas_no_modeladas: List[Any] | None = None,
+    liga: str | None = None,
+    base_puntos: float | None = None,
+    fraccion_umbral: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    Evalúa el candado Under solo ante bajas nuevas confirmadas fuera de la simulación.
+    No muta el texto del Auditor ni toca colchones <= 0 (eso corresponde al filtro base).
+    """
+    m_norm = _normalizar_texto_sin_tildes(mercado or "")
+    es_under = ("menos" in m_norm) or ("under" in m_norm)
+
+    if linea is None or proyeccion_total is None or not es_under or not bajas_nuevas_sin_simular:
+        return {
+            "veto_activo": False,
+            "aplico_evaluacion": False,
+            "empuje_neto": 0.0,
+            "colchon_puntos": 0.0,
+            "motivo": "",
+        }
+
+    colchon = float(linea) - float(proyeccion_total)
+    if colchon <= 0.0:
+        return {
+            "veto_activo": False,
+            "aplico_evaluacion": False,
+            "empuje_neto": 0.0,
+            "colchon_puntos": colchon,
+            "motivo": "",
+        }
+
+    empuje_neto = _empuje_neto_bajas_no_modeladas(
+        bajas_no_modeladas=bajas_no_modeladas,
+        liga=liga,
+        base_puntos=base_puntos,
+    )
+
+    veto = empuje_neto >= (colchon * fraccion_umbral)
+    motivo = (
+        f"VETO POST-AUDITORÍA: empuje neto {empuje_neto:+.2f} pts >= "
+        f"{fraccion_umbral:.0%} del colchón ({colchon:.2f} pts) por bajas no simuladas."
+        if veto
+        else f"AVISO POST-AUDITORÍA: empuje neto {empuje_neto:+.2f} pts dentro del colchón ({colchon:.2f} pts)."
+    )
+    return {
+        "veto_activo": veto,
+        "aplico_evaluacion": True,
+        "empuje_neto": empuje_neto,
+        "colchon_puntos": colchon,
+        "motivo": motivo,
+    }
+# --- FIN BLOQUE TRASPLANTADO ---
 
 
 def _es_deporte_nba(competicion: str) -> bool:
@@ -1065,17 +1262,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     else:
         desacuerdo_ia = (dictamen == "DESACUERDO")
 
-    bloquear_under, nivel_under, motivo_under = _evaluar_riesgo_cruzado_under(
-        aprobados=res_frenos["aprobados"], equipo_local=equipo_local, equipo_visita=equipo_visita,
-        bajas_loc=bajas_loc, bajas_vis=bajas_vis, contexto_usuario=contexto_usuario,
-    )
-    if bloquear_under:
-        desacuerdo_ia = True
-        dictamen = "DESACUERDO"
-        auditoria_txt += f"\n[CANDADO PYTHON - VETO REAL]: {motivo_under}"
-    elif nivel_under == "ADVERTENCIA" and motivo_under:
-        auditoria_txt += f"\n[ADVERTENCIA CONTEXTO]: {motivo_under}"
-
+    # Evaluación de dirección/riesgo de bajas sin concatenar vetos viejos al texto del Auditor
     if not desacuerdo_ia:
         estado_dir, motivo_dir = _evaluar_direccion_bajas_equipo(
             aprobados=res_frenos["aprobados"], eq_loc=equipo_local, eq_vis=equipo_visita,
@@ -1083,17 +1270,13 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
         )
         if estado_dir == "RIESGO" and dictamen != "RESPALDA CON RIESGO":
             dictamen = "RESPALDA CON RIESGO"
-            auditoria_txt += f"\n[CANDADO PYTHON - DIRECCIÓN]: {motivo_dir}"
 
     con_riesgo_ia = (dictamen == "RESPALDA CON RIESGO")
 
     if desacuerdo_ia:
-        motivo_bloqueo = motivo_under if bloquear_under else (
-            "Bloqueado por candado fail-closed / desacuerdo del Auditor Contextual."
-        )
         veredicto_txt = (
             "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n**NO OPERAR**\n\n"
-            f"📊 LECTURA CONTEXTUAL Y DE MERCADO\n- {motivo_bloqueo}\n\n"
+            "📊 LECTURA CONTEXTUAL Y DE MERCADO\n- Bloqueado por candado fail-closed / desacuerdo del Auditor Contextual.\n\n"
             "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n- **Confianza:** Nula\n- **Riesgo principal:** Sin alineación verificada."
         )
         return (

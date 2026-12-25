@@ -55,6 +55,13 @@ from consejo_ia import (
     REGLA_AUDITORIA_DISCIPLINA,
     consultar_consejo_ia,
     enviar_alerta_telegram,
+    evaluar_candado_under_residual,
+    extraer_tokens_nombre_baja,
+)
+
+_RE_LINEA_BAJA_ALEIA = re.compile(
+    r"^\s*[-*•]?\s*.+?-\s*(?:out|baja|doubt|doubtful|questionable|probable)\s*\([^)]+\)",
+    re.IGNORECASE,
 )
 
 
@@ -75,7 +82,7 @@ def _a_float_seguro(valor, default=None):
 
 def _es_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
-    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga"))
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb"))
 
 
 def _es_mercado_over(mercado: str) -> bool:
@@ -144,6 +151,62 @@ def _prioridad_estabilidad_mercado(mercado: str) -> int:
     if re.search(r"\b(total|over|under|mas\s+de|menos\s+de)\b", m_norm):
         return 2
     return 0
+
+
+def _extraer_bajas_nuevas_aleia(texto_parte: str, intel: dict | None) -> list[str]:
+    """Extrae líneas de bajas de Aleia y deduplica contra las bajas ya simuladas en intel."""
+    if not texto_parte:
+        return []
+
+    tokens_simulados: list[frozenset[str]] = []
+    if isinstance(intel, dict):
+        for lado in ("local", "visita"):
+            for baja in (intel.get(lado) or {}).get("bajas") or []:
+                toks = extraer_tokens_nombre_baja(baja)
+                if toks:
+                    tokens_simulados.append(toks)
+
+    pendientes: list[str] = []
+    for linea_raw in str(texto_parte).splitlines():
+        limpia = linea_raw.strip().lstrip("-*•").strip()
+        if not _RE_LINEA_BAJA_ALEIA.match(limpia):
+            continue
+        toks_linea = extraer_tokens_nombre_baja(limpia)
+        if toks_linea and any(
+            (toks_linea == t_sim) or (len(toks_linea & t_sim) >= 2) or (len(toks_linea) == 1 and toks_linea.issubset(t_sim))
+            for t_sim in tokens_simulados
+        ):
+            continue
+        pendientes.append(limpia)
+    return pendientes
+
+
+def sincronizar_estado_aleia_partido(clave_parte_fecha: str, bajas_aleia_actuales: list[str]) -> None:
+    """Sincroniza bajas nuevas de Aleia para el partido activo sin duplicar simulaciones."""
+    pendientes_map = st.session_state.setdefault("aleia_bajas_pendientes_map", {})
+    incorporadas_map = st.session_state.setdefault("aleia_bajas_incorporadas_map", {})
+
+    previas = pendientes_map.get(clave_parte_fecha, [])
+    if bajas_aleia_actuales != previas:
+        pendientes_map[clave_parte_fecha] = list(bajas_aleia_actuales)
+        incorporadas_map[clave_parte_fecha] = len(bajas_aleia_actuales) == 0
+
+
+def marcar_bajas_aleia_simuladas(clave_parte_fecha: str) -> None:
+    """Marca las bajas pendientes de Aleia como ya incorporadas tras re-simular."""
+    incorporadas_map = st.session_state.setdefault("aleia_bajas_incorporadas_map", {})
+    incorporadas_map[clave_parte_fecha] = True
+
+
+def _render_bloque_auditoria(auditoria_txt: str, resultado_candado: dict | None) -> None:
+    """Renderiza el recuadro azul intacto y, solo si aplica, el bloque post-auditoría."""
+    st.info(auditoria_txt)
+    if not resultado_candado or not resultado_candado.get("aplico_evaluacion"):
+        return
+    if resultado_candado.get("veto_activo"):
+        st.warning(f"[POST-AUDITORÍA PYTHON] {resultado_candado['motivo']}")
+    else:
+        st.caption(f"[POST-AUDITORÍA PYTHON] {resultado_candado['motivo']}")
 
 
 def _obtener_webhook_sheets() -> str:
@@ -566,7 +629,6 @@ def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_loc
 
 
 def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
-    """Empareja Over<->Under, Más de<->Menos de, spreads opuestos, Ambos SI<->NO y Ganador Local<->Visita."""
     if not cuotas_leidas:
         return None
     m = str(mercado or "").strip()
@@ -705,7 +767,7 @@ def _construir_tabla_calibrada(
     competicion: str,
 ) -> list[dict]:
     dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
-    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket", "euroliga")) else "futbol"
+    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb")) else "futbol"
 
     if isinstance(probs_base, list):
         try:
@@ -970,9 +1032,13 @@ def _enriquecer_tabla_con_kelly(
 
 
 def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
+    # Reset consciente del flujo secuencial Paso 1 -> Paso 2 -> Paso 3:
+    # al re-evaluar cuotas en Paso 1 se limpia el expediente previo del partido.
     st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
     st.session_state.get("ultimo_resultado_sim", {}).pop(clave_partido_actual, None)
     st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("aleia_bajas_pendientes_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("aleia_bajas_incorporadas_map", {}).pop(clave_parte_fecha_actual, None)
 
 
 st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
@@ -1037,6 +1103,10 @@ if "ultimo_resultado_sim" not in st.session_state:
     st.session_state["ultimo_resultado_sim"] = {}
 if "picks_enviados_gs" not in st.session_state:
     st.session_state["picks_enviados_gs"] = set()
+if "aleia_bajas_pendientes_map" not in st.session_state:
+    st.session_state["aleia_bajas_pendientes_map"] = {}
+if "aleia_bajas_incorporadas_map" not in st.session_state:
+    st.session_state["aleia_bajas_incorporadas_map"] = {}
 
 clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
 fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now(ZONA_CO)).strftime("%Y-%m-%d")
@@ -1173,7 +1243,9 @@ parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
 parte_editado = ""
 contexto_manual = ""
 resim_atq_loc = 0.0
+resim_def_loc = 0.0
 resim_atq_vis = 0.0
+resim_def_vis = 0.0
 
 if not filtro_res:
     st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático antes de consultar a Aleia.")
@@ -1222,6 +1294,9 @@ else:
             key=f"txt_parte_manual_{clave_parte_fecha}",
         )
 
+    bajas_nuevas_aleia = _extraer_bajas_nuevas_aleia(parte_editado, filtro_res.get("intel"))
+    sincronizar_estado_aleia_partido(clave_parte_fecha, bajas_nuevas_aleia)
+
     if intel:
         st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
         tiene_respaldo_web = any(
@@ -1245,12 +1320,24 @@ else:
             step=1.0,
             key=f"resim_loc_{clave_parte_fecha}",
         )
+        resim_def_loc = st.number_input(
+            f"Ajuste extra defensa {eq_loc} % por bajas nuevas de Aleia (0 = sin cambios)",
+            value=0.0,
+            step=1.0,
+            key=f"resim_def_loc_{clave_parte_fecha}",
+        )
     with c_rj2:
         resim_atq_vis = st.number_input(
             f"Ajuste extra ataque {eq_vis} % por bajas nuevas de Aleia (0 = sin cambios)",
             value=0.0,
             step=1.0,
             key=f"resim_vis_{clave_parte_fecha}",
+        )
+        resim_def_vis = st.number_input(
+            f"Ajuste extra defensa {eq_vis} % por bajas nuevas de Aleia (0 = sin cambios)",
+            value=0.0,
+            step=1.0,
+            key=f"resim_def_vis_{clave_parte_fecha}",
         )
 
     contexto_manual = st.text_input(
@@ -1279,7 +1366,10 @@ if filtro_res and picks_candidatos_activos:
         tabla_para_auditar = filtro_res["tabla_completa"]
         meta_para_auditar = filtro_res["meta"]
 
-        if resim_atq_loc != 0.0 or resim_atq_vis != 0.0:
+        hubo_resimulacion = any(
+            v != 0.0 for v in (resim_atq_loc, resim_def_loc, resim_atq_vis, resim_def_vis)
+        )
+        if hubo_resimulacion:
             with st.spinner("Re-simulando Monte Carlo con el ajuste de bajas de Aleia..."):
                 row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
                 row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
@@ -1294,9 +1384,9 @@ if filtro_res and picks_candidatos_activos:
                     inteligencia=intel_base,
                     cuotas_betplay=filtro_res["cuotas_leidas"],
                     ajuste_ataque_local=_a_float_seguro(aj_base.get("atq_loc"), _a_float_seguro(intel_base.get("ajuste_ataque_local"), 0.0)) + resim_atq_loc,
-                    ajuste_defensa_local=_a_float_seguro(aj_base.get("def_loc"), _a_float_seguro(intel_base.get("ajuste_defensa_local"), 0.0)),
+                    ajuste_defensa_local=_a_float_seguro(aj_base.get("def_loc"), _a_float_seguro(intel_base.get("ajuste_defensa_local"), 0.0)) + resim_def_loc,
                     ajuste_ataque_visita=_a_float_seguro(aj_base.get("atq_vis"), _a_float_seguro(intel_base.get("ajuste_ataque_visita"), 0.0)) + resim_atq_vis,
-                    ajuste_defensa_visita=_a_float_seguro(aj_base.get("def_vis"), _a_float_seguro(intel_base.get("ajuste_defensa_visita"), 0.0)),
+                    ajuste_defensa_visita=_a_float_seguro(aj_base.get("def_vis"), _a_float_seguro(intel_base.get("ajuste_defensa_visita"), 0.0)) + resim_def_vis,
                 )
                 tabla_para_auditar = _construir_tabla_calibrada(
                     cuotas_leidas=filtro_res["cuotas_leidas"],
@@ -1316,6 +1406,7 @@ if filtro_res and picks_candidatos_activos:
                     competicion=comp_sel,
                     modo_perfil=modo_perfil,
                 )
+                marcar_bajas_aleia_simuladas(clave_parte_fecha)
 
         contexto_consolidado = (
             f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
@@ -1337,10 +1428,26 @@ if filtro_res and picks_candidatos_activos:
             )
             dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
+            bajas_pendientes_actuales = st.session_state.get("aleia_bajas_pendientes_map", {}).get(clave_parte_fecha, [])
+            bajas_incorporadas = st.session_state.get("aleia_bajas_incorporadas_map", {}).get(clave_parte_fecha, True)
+            bajas_nuevas_sin_simular = bool(bajas_pendientes_actuales) and (not bool(bajas_incorporadas))
+
+            cand_principal = picks_candidatos_activos[0]
+            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
+            resultado_candado = evaluar_candado_under_residual(
+                mercado=cand_principal.get("Mercado", ""),
+                linea=_extraer_linea_limpia(cand_principal.get("Mercado", "")),
+                proyeccion_total=_a_float_seguro(proy_candado),
+                bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
+                bajas_no_modeladas=bajas_pendientes_actuales,
+                liga=comp_sel,
+            )
+
+            dictamen_post = "BLOQUEA" if resultado_candado.get("veto_activo") else dictamen_ctx
             tabla_final_aud = _enriquecer_tabla_con_kelly(
                 tabla_completa=tabla_para_auditar,
                 banca_cop=banca_cop,
-                dictamen=dictamen_ctx,
+                dictamen=dictamen_post,
                 confianza=confianza_ctx,
                 competicion=comp_sel,
                 modo_perfil=modo_perfil,
@@ -1355,14 +1462,12 @@ if filtro_res and picks_candidatos_activos:
             except Exception as _e_bit:
                 msg_sync += f"Bitácora local aviso: {_e_bit}. "
 
-            # Sincroniza tanto Bitácora (BetPlay) como los verdes de AXIOM_Quant | Bet2Invest
-            # diferenciados en la columna Origen para auditoría/filtrado.
             n_gs, estado_gs = _sincronizar_picks_google_sheets(
                 comp_sel,
                 eq_loc,
                 eq_vis,
                 tabla_final_aud,
-                dictamen_ctx,
+                dictamen_post,
                 confianza_ctx,
                 modo_perfil=modo_perfil,
             )
@@ -1381,6 +1486,8 @@ if filtro_res and picks_candidatos_activos:
                 "auditoria": auditoria,
                 "veredicto": veredicto,
                 "dictamen_ctx": dictamen_ctx,
+                "dictamen_post": dictamen_post,
+                "resultado_candado": resultado_candado,
                 "confianza_ctx": confianza_ctx,
                 "modo_auditado": modo_perfil,
                 "msg_sync": msg_sync,
@@ -1388,10 +1495,15 @@ if filtro_res and picks_candidatos_activos:
 
 res_sim = st.session_state["ultimo_resultado_sim"].get(clave_partido)
 if res_sim:
+    dictamen_ctx = res_sim["dictamen_ctx"]
+    dictamen_post = res_sim.get("dictamen_post", dictamen_ctx)
+    resultado_candado = res_sim.get("resultado_candado")
+    dictamen_efectivo = "BLOQUEA" if (resultado_candado and resultado_candado.get("veto_activo")) else dictamen_post
+
     tabla_final = _enriquecer_tabla_con_kelly(
         tabla_completa=res_sim["tabla_completa"],
         banca_cop=banca_cop,
-        dictamen=res_sim["dictamen_ctx"],
+        dictamen=dictamen_efectivo,
         confianza=res_sim["confianza_ctx"],
         competicion=comp_sel,
         modo_perfil=modo_perfil,
@@ -1399,7 +1511,6 @@ if res_sim:
     meta = res_sim["meta"]
     auditoria = res_sim["auditoria"]
     veredicto = res_sim["veredicto"]
-    dictamen_ctx = res_sim["dictamen_ctx"]
     confianza_ctx = res_sim["confianza_ctx"]
     modo_auditado = res_sim.get("modo_auditado", modo_perfil)
     es_vista_previa = (modo_perfil != modo_auditado)
@@ -1418,10 +1529,10 @@ if res_sim:
     c_aud, c_ver = st.columns(2)
     with c_aud:
         st.subheader("Auditoría Contextual y Táctica")
-        st.info(auditoria)
+        _render_bloque_auditoria(auditoria, resultado_candado)
     with c_ver:
         st.subheader("Veredicto Final (Juez Cuantitativo)")
-        if dictamen_ctx == "BLOQUEA":
+        if dictamen_efectivo == "BLOQUEA":
             st.error(veredicto)
         else:
             st.success(veredicto)
@@ -1462,7 +1573,7 @@ if res_sim:
 
     encabezado_limpio = sanitizar_texto_plano(
         f"Partido: {eq_loc} vs {eq_vis}\n"
-        f"Liga: {comp_sel} | Dictamen: {dictamen_ctx}\n"
+        f"Liga: {comp_sel} | Dictamen: {dictamen_efectivo}\n"
         f"Proyeccion: {proy_txt}\n\n"
         f"{titulo_seccion} (Banca ${int(banca_cop):,} COP):".replace(",", ".")
     )
