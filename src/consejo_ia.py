@@ -277,11 +277,26 @@ def _resumir_bajas_equipo(bajas_lista: List[Any], lineas_ctx: List[str]) -> Dict
     }
 
 
-def _tiene_baja_defensiva(texto_estructurado: str) -> bool:
+def _tiene_baja_defensiva_ancla_confirmada(items_bajas: List[Any], texto_estructurado: str) -> Tuple[bool, List[str]]:
+    """
+    Solo detecta baja defensiva ANCLA confirmada OUT/FUERA (evita vetar por day-to-day o dudas).
+    """
+    anclas: List[str] = []
+    for it in (items_bajas or []):
+        c = _clasificar_baja_linea(it)
+        if not c:
+            continue
+        if c["estado"] == "out" and c["impacto"] == "alto" and c["perfil"] == "defensivo":
+            anclas.append(c["texto"])
+
+    if anclas:
+        return True, anclas
+
     t = _limpiar_negaciones_bajas(texto_estructurado)
-    if not t.strip():
-        return False
-    return bool(_PAT_BAJA_CONFIRMADA.search(t) or _PAT_BAJA_DUDA.search(t)) and bool(_PAT_DEFENSIVO.search(t))
+    if t.strip() and _PAT_BAJA_CONFIRMADA.search(t) and _PAT_IMPACTO_ALTO.search(t) and _PAT_DEFENSIVO.search(t):
+        if not _PAT_BAJA_DUDA.search(t):
+            return True, [t.strip()[:120]]
+    return False, []
 
 
 def _evaluar_riesgo_cruzado_under(
@@ -291,10 +306,15 @@ def _evaluar_riesgo_cruzado_under(
     bajas_loc: List[Any],
     bajas_vis: List[Any],
     contexto_usuario: str,
-) -> Tuple[bool, str]:
+) -> Tuple[bool, str, str]:
+    """
+    Devuelve (bloquear, nivel, motivo):
+    - bloquear=True solo si hay baja defensiva ancla confirmada OUT (veto real).
+    - bloquear=False, nivel='ADVERTENCIA' si solo hay dudas/rotación/bajas menores (no pisa al auditor).
+    """
     picks_under = [p for p in (aprobados or []) if _es_mercado_under(str(p.get("Mercado", "")))]
     if not picks_under:
-        return False, ""
+        return False, "OK", ""
 
     txt_bajas_loc = " | ".join(filter(None, (_formatear_baja_texto(x) for x in (bajas_loc or []))))
     txt_bajas_vis = " | ".join(filter(None, (_formatear_baja_texto(x) for x in (bajas_vis or []))))
@@ -307,6 +327,8 @@ def _evaluar_riesgo_cruzado_under(
     el_low = (equipo_local or "").strip().lower()
     ev_low = (equipo_visita or "").strip().lower()
     toks_loc, toks_vis = _tokens_unicos_equipos_ia(equipo_local, equipo_visita)
+
+    advertencias: List[str] = []
 
     for p in picks_under:
         nom_m = str(p.get("Mercado", "")).strip()
@@ -328,18 +350,34 @@ def _evaluar_riesgo_cruzado_under(
                 es_under_visita = "visita" in nom_low
                 es_under_local = "local" in nom_low
 
-        if es_under_visita and _tiene_baja_defensiva(fuente_local):
-            return True, f"Riesgo cruzado en '{nom_m}': {equipo_local} reporta bajas/dudas defensivas o de portería."
-        if es_under_local and _tiene_baja_defensiva(fuente_visita):
-            return True, f"Riesgo cruzado en '{nom_m}': {equipo_visita} reporta bajas/dudas defensivas o de portería."
-        if not es_under_visita and not es_under_local:
-            loc_af = _tiene_baja_defensiva(fuente_local)
-            vis_af = _tiene_baja_defensiva(fuente_visita)
-            if loc_af or vis_af:
-                quienes = [eq for eq, flag in ((equipo_local, loc_af), (equipo_visita, vis_af)) if flag]
-                return True, f"Riesgo cruzado en '{nom_m}' (total partido): bajas/dudas defensivas en {', '.join(quienes)}."
+        if es_under_visita:
+            ok_v, det_v = _tiene_baja_defensiva_ancla_confirmada(bajas_loc, fuente_local)
+            if ok_v:
+                return True, "VETO", f"Riesgo cruzado en '{nom_m}': {equipo_local} tiene baja defensiva ancla OUT ({', '.join(det_v)})."
+            if _PAT_BAJA_DUDA.search(fuente_local) or _PAT_DEFENSIVO.search(fuente_local):
+                advertencias.append(f"Revisar dudas/rotación defensiva en {equipo_local} para '{nom_m}'.")
+        elif es_under_local:
+            ok_l, det_l = _tiene_baja_defensiva_ancla_confirmada(bajas_vis, fuente_visita)
+            if ok_l:
+                return True, "VETO", f"Riesgo cruzado en '{nom_m}': {equipo_visita} tiene baja defensiva ancla OUT ({', '.join(det_l)})."
+            if _PAT_BAJA_DUDA.search(fuente_visita) or _PAT_DEFENSIVO.search(fuente_visita):
+                advertencias.append(f"Revisar dudas/rotación defensiva en {equipo_visita} para '{nom_m}'.")
+        else:
+            ok_l, det_l = _tiene_baja_defensiva_ancla_confirmada(bajas_loc, fuente_local)
+            ok_v, det_v = _tiene_baja_defensiva_ancla_confirmada(bajas_vis, fuente_visita)
+            if ok_l or ok_v:
+                quienes = []
+                if ok_l:
+                    quienes.append(f"{equipo_local} ({', '.join(det_l)})")
+                if ok_v:
+                    quienes.append(f"{equipo_visita} ({', '.join(det_v)})")
+                return True, "VETO", f"Riesgo cruzado en '{nom_m}' (total partido): baja defensiva ancla OUT en {', '.join(quienes)}."
+            if _PAT_BAJA_DUDA.search(f"{fuente_local} | {fuente_visita}"):
+                advertencias.append(f"Revisar jugadores day-to-day/dudas antes de ejecutar '{nom_m}' (sin veto automático).")
 
-    return False, ""
+    if advertencias:
+        return False, "ADVERTENCIA", " | ".join(dict.fromkeys(advertencias))
+    return False, "OK", ""
 
 
 def _evaluar_direccion_bajas_equipo(
@@ -416,10 +454,6 @@ def _extraer_nums_texto(patron: str, texto: str) -> List[float]:
 
 
 def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]], con_riesgo: bool = False) -> str:
-    """
-    Fail-closed con tolerancia numérica (±0.25 pts en Prob/EV): evita falsos reemplazos
-    por redondeo del LLM sin permitir inventar picks extra ni alterar cuotas.
-    """
     if not aprobados:
         return veredicto_txt
 
@@ -1031,14 +1065,16 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     else:
         desacuerdo_ia = (dictamen == "DESACUERDO")
 
-    riesgo_cruzado_under, motivo_cruzado = _evaluar_riesgo_cruzado_under(
+    bloquear_under, nivel_under, motivo_under = _evaluar_riesgo_cruzado_under(
         aprobados=res_frenos["aprobados"], equipo_local=equipo_local, equipo_visita=equipo_visita,
         bajas_loc=bajas_loc, bajas_vis=bajas_vis, contexto_usuario=contexto_usuario,
     )
-    if riesgo_cruzado_under:
+    if bloquear_under:
         desacuerdo_ia = True
         dictamen = "DESACUERDO"
-        auditoria_txt += f"\n[CANDADO PYTHON - FUSIÓN REAL]: {motivo_cruzado}"
+        auditoria_txt += f"\n[CANDADO PYTHON - VETO REAL]: {motivo_under}"
+    elif nivel_under == "ADVERTENCIA" and motivo_under:
+        auditoria_txt += f"\n[ADVERTENCIA CONTEXTO]: {motivo_under}"
 
     if not desacuerdo_ia:
         estado_dir, motivo_dir = _evaluar_direccion_bajas_equipo(
@@ -1052,7 +1088,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     con_riesgo_ia = (dictamen == "RESPALDA CON RIESGO")
 
     if desacuerdo_ia:
-        motivo_bloqueo = motivo_cruzado if riesgo_cruzado_under else (
+        motivo_bloqueo = motivo_under if bloquear_under else (
             "Bloqueado por candado fail-closed / desacuerdo del Auditor Contextual."
         )
         veredicto_txt = (
@@ -1086,6 +1122,9 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
 
 
 def enviar_alerta_telegram(mensaje: str) -> Tuple[bool, str]:
+    """
+    Envía registro/alerta a Telegram incluso en NO OPERAR para mantener trazabilidad personal.
+    """
     mensaje = re.sub(r"\[Modelo:[^\]]+\]\s*", "", mensaje).replace("**", "").replace("### ", "").replace("## ", "")
     mensaje = re.sub(r"\n{3,}", "\n\n", mensaje).strip()
     if any(x in mensaje for x in ("Error HTTP", "Error conexión", "No se pudo conectar")):

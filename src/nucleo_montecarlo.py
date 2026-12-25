@@ -13,12 +13,18 @@ from lector_cuotas import calibrar_probabilidad, calibrar_proyeccion
 
 def es_baloncesto(competicion: str) -> bool:
     c = (competicion or "").lower()
-    return any(k in c for k in ("nba", "baloncesto", "basketball", "euroliga", "euroleague", "wnba", "acb", "fiba"))
+    return any(
+        k in c
+        for k in ("nba", "baloncesto", "basketball", "euroliga", "euroleague", "wnba", "acb", "fiba")
+    )
 
 
 def _es_euroliga_o_fiba(competicion: str) -> bool:
     c = (competicion or "").lower()
-    return any(k in c for k in ("euroliga", "euroleague", "eurocup", "fiba", "champions league basketball", "acb"))
+    return any(
+        k in c
+        for k in ("euroliga", "euroleague", "eurocup", "fiba", "champions league basketball", "acb")
+    )
 
 
 def normal_cdf(x: float, mu: float, sigma: float) -> float:
@@ -54,6 +60,92 @@ def _num_seguro(valor: Any, default: float = 0.0) -> float:
         return default if not math.isfinite(num) else num
     except (TypeError, ValueError):
         return default
+
+
+def clasificar_origen_bitacora(modo_activo: str) -> str:
+    """Etiqueta explícita para filtrar en Google Drive / Excel / Sheets."""
+    m = (modo_activo or "").strip().lower()
+    if "backtest" in m:
+        return "AXIOM Backtest"
+    if any(k in m for k in ("axiom", "bet2invest", "quant")):
+        return "AXIOM Quant"
+    return "Bitácora (BetPlay)"
+
+
+def construir_fila_bitacora(
+    modo_activo: str,
+    competicion: str,
+    partido: str,
+    mercado: str,
+    cuota: float,
+    prob_modelo: float,
+    ev_pct: Any,
+    stake_pct: float,
+    estado_veredicto: str,
+    notas: str = "",
+) -> Dict[str, Any]:
+    """Construye una fila homogénea para la bitácora en Google Drive con origen filtrable."""
+    origen = clasificar_origen_bitacora(modo_activo)
+    ev_num = _num_seguro(ev_pct, 0.0) if ev_pct not in ("", None) else ""
+    return {
+        "Origen": origen,
+        "Modo_Ejecucion": modo_activo,
+        "Competicion": competicion,
+        "Partido": partido,
+        "Mercado": mercado,
+        "Cuota": round(float(cuota), 2) if _num_seguro(cuota, 0.0) > 0 else "",
+        "Prob_Modelo_%": round(float(prob_modelo), 2) if _num_seguro(prob_modelo, 0.0) > 0 else "",
+        "EV_%": round(ev_num, 2) if ev_num != "" else "",
+        "Stake_%": round(_num_seguro(stake_pct, 0.0), 2),
+        "Estado_Veredicto": estado_veredicto,
+        "Notas": notas,
+    }
+
+
+def evaluar_riesgo_cruzado_under(
+    mercado: str,
+    bajas_local: List[Any],
+    bajas_visita: List[Any],
+) -> Dict[str, Any]:
+    """
+    Evita falsos negativos en Under: solo dispara veto duro si hay baja defensiva ancla confirmada OUT.
+    Dudas/rotación se reportan como ADVERTENCIA sin anular el dictamen del auditor.
+    """
+    ml = (mercado or "").lower()
+    if not any(k in ml for k in ("menos de", "under")):
+        return {"bloquear": False, "nivel": "OK", "motivo": ""}
+
+    def _anclas_fuera(bajas: List[Any]) -> List[str]:
+        encontrados: List[str] = []
+        for b in (bajas or []):
+            if isinstance(b, dict):
+                estado = str(b.get("estado", b.get("status", ""))).lower()
+                imp = str(b.get("impacto", "")).lower()
+                rol = str(b.get("perfil", b.get("rol", b.get("posicion", "")))).lower()
+                nombre = str(b.get("jugador", b.get("nombre", "Jugador"))).strip()
+            else:
+                txt = str(b).lower()
+                estado, imp, rol, nombre = txt, txt, txt, str(b).strip()
+
+            es_fuera = any(w in estado for w in ("out", "fuera", "confirmado out", "descartado"))
+            es_alto = any(w in imp for w in ("alto", "alta", "estrella", "star", "clave", "all-star", "mvp"))
+            es_def = any(w in rol for w in ("defens", "pivot", "pívot", "center", "protector", "rim"))
+            if es_fuera and es_alto and es_def:
+                encontrados.append(nombre)
+        return encontrados
+
+    anclas = _anclas_fuera(bajas_local) + _anclas_fuera(bajas_visita)
+    if anclas:
+        return {
+            "bloquear": True,
+            "nivel": "VETO",
+            "motivo": f"Baja defensiva ancla confirmada OUT ({', '.join(anclas)}).",
+        }
+    return {
+        "bloquear": False,
+        "nivel": "ADVERTENCIA",
+        "motivo": "Sin baja defensiva ancla OUT confirmada; revisar dudas/rotación sin veto automático.",
+    }
 
 
 def simular_partido_hibrido(
@@ -357,7 +449,7 @@ def _simular_nba(
     pen_ataque_loc, boost_rival_desde_loc, inc_loc = _calcular_impacto_bajas_nba(bajas_loc)
     pen_ataque_vis, boost_rival_desde_vis, inc_vis = _calcular_impacto_bajas_nba(bajas_vis)
 
-    # Sin pre-anclaje a la línea de mercado para evitar doble shrinkage con lector_cuotas.py
+    # Multiplicadores corregidos (antes restaban por error de transcripción)
     pts_esp_loc = (
         ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts)
         * ajuste_ataque_local
@@ -551,7 +643,6 @@ def _simular_futbol(
         1.30,
     )
 
-    # La ingesta ya aplica el ajuste por instancia decisiva; aquí no se duplica el recorte.
     lambda_l_crudo = max(0.25, (gf_l + gc_v) / 2.0 * 1.08 * ajuste_ataque_local * ajuste_defensa_visita)
     lambda_v_crudo = max(0.20, (gf_v + gc_l) / 2.0 * 0.94 * ajuste_ataque_visita * ajuste_defensa_local)
 

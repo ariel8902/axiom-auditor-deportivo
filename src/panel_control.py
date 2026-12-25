@@ -83,6 +83,15 @@ def _es_mercado_over(mercado: str) -> bool:
     return any(k in m for k in ("mas de", "over"))
 
 
+def _clasificar_etiqueta_modo(modo_perfil: str) -> str:
+    m = str(modo_perfil or "").strip().lower()
+    if "backtest" in m:
+        return "AXIOM Backtest"
+    if any(k in m for k in ("axiom_quant", "bet2invest", "quant")):
+        return "AXIOM Quant"
+    return "Bitácora (BetPlay)"
+
+
 def _redondear_stake_cop(monto: float, paso: int = 500, minimo: int = 1000) -> int:
     """Redondea el stake a múltiplos cerrados (ej. $500 COP) para evitar montos atípicos en BetPlay."""
     monto_num = _a_float_seguro(monto, 0.0)
@@ -205,6 +214,9 @@ def _sincronizar_picks_google_sheets(
         return 0, "NO OPERAR (0 picks aprobados; bitácora limpia)"
 
     origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+    etiqueta_modo = _clasificar_etiqueta_modo(modo_perfil)
+    origen_etiquetado = f"{origen_puerta} | {etiqueta_modo}"
+
     ahora = datetime.now(ZONA_CO)
     fecha_txt = ahora.strftime("%d/%m/%Y")
     hora_txt = ahora.strftime("%H:%M")
@@ -216,9 +228,9 @@ def _sincronizar_picks_google_sheets(
     enviados_sesion = st.session_state.setdefault("picks_enviados_gs", set())
 
     for fila in filas_aprobadas:
-        llave_pick = f"{fecha_txt}|{partido_txt}|{fila.get('Mercado', '')}|{modo_perfil}"
+        llave_pick = f"{fecha_txt}|{partido_txt}|{fila.get('Mercado', '')}|{etiqueta_modo}"
         if llave_pick in enviados_sesion:
-            ultimo_estado = "Ya registrado en esta sesión (omitido)"
+            ultimo_estado = f"Ya registrado en esta sesión ({etiqueta_modo}, omitido)"
             continue
 
         fila_gs = [
@@ -231,12 +243,12 @@ def _sincronizar_picks_google_sheets(
             str(fila.get("Cuota_Justa", "")).replace(".", ","),
             str(fila.get("Cuota_BetPlay", "")).replace(".", ","),
             str(fila.get("EV_%", "")).replace(".", ","),
-            dictamen,
+            f"{dictamen} [{etiqueta_modo}]",
             f"{stake_label} ({fila.get('Unidades', 0)}u / {fila.get('Stake_COP', '$0')})",
             "",
             "",
             "",
-            origen_puerta,
+            origen_etiquetado,
             str(fila.get("Prob_Cruda_%", "")).replace(".", ","),
         ]
         ok_envio, estado = _enviar_fila_apps_script(webhook_url, fila_gs)
@@ -304,7 +316,6 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
         return {}
     s = texto_raw.strip()
 
-    # 1. Intentar JSON primero
     m_json = re.search(r"\{.*\}", s, flags=re.DOTALL)
     if m_json:
         try:
@@ -321,7 +332,6 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
         except Exception:
             pass
 
-    # 2. Parseo línea por línea con separador explícito (: = | @ -> tab)
     out = {}
     for linea in s.splitlines():
         l = linea.strip().lstrip("-*•").strip()
@@ -339,7 +349,6 @@ def _parsear_cuotas_texto(texto_raw: str) -> dict:
     if out:
         return out
 
-    # 3. Parseo de bloque copiado directo de BetPlay (etiqueta en una línea, cuota decimal abajo)
     lineas_limpias = [ln.strip() for ln in s.splitlines() if ln.strip()]
     etiqueta_pendiente = None
     titulos_ignorar = {
@@ -990,7 +999,7 @@ with st.sidebar:
     if "AXIOM_Quant" in modo_perfil:
         st.caption(
             "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=62.5% | 3.0%<=EV<=16.0% | Div<=20 pts | "
-            "Máx 2 picks indep. en NBA / 1 en Fútbol (No duplica en Google Sheets)."
+            "Máx 2 picks indep. en NBA / 1 en Fútbol (Se registra en Google Sheets etiquetado como AXIOM Quant)."
         )
     else:
         st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Máx 1 pick/partido | Stake redondeado a $500.")
@@ -1337,31 +1346,32 @@ if filtro_res and picks_candidatos_activos:
                 modo_perfil=modo_perfil,
             )
 
-            es_modo_bitacora = "AXIOM_Quant" not in str(modo_perfil)
             msg_sync = ""
-            if es_modo_bitacora:
-                try:
-                    from bitacora import registrar_picks_aprobados
-                    n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto)
-                    if n_reg > 0:
-                        msg_sync += f"Bitácora local: {n_reg} pick(s) guardado(s). "
-                except Exception as _e_bit:
-                    msg_sync += f"Bitácora local aviso: {_e_bit}. "
+            try:
+                from bitacora import registrar_picks_aprobados
+                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto)
+                if n_reg > 0:
+                    msg_sync += f"Bitácora local: {n_reg} pick(s) guardado(s). "
+            except Exception as _e_bit:
+                msg_sync += f"Bitácora local aviso: {_e_bit}. "
 
-                n_gs, estado_gs = _sincronizar_picks_google_sheets(
-                    comp_sel,
-                    eq_loc,
-                    eq_vis,
-                    tabla_final_aud,
-                    dictamen_ctx,
-                    confianza_ctx,
-                    modo_perfil=modo_perfil,
-                )
-                puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-                if n_gs > 0:
-                    msg_sync += f"Google Sheets [{puerta_txt}]: {n_gs} pick(s) enviado(s) ({estado_gs})."
-                else:
-                    msg_sync += f"Google Sheets [{puerta_txt}]: {estado_gs}."
+            # Sincroniza tanto Bitácora (BetPlay) como los verdes de AXIOM_Quant | Bet2Invest
+            # diferenciados en la columna Origen para auditoría/filtrado.
+            n_gs, estado_gs = _sincronizar_picks_google_sheets(
+                comp_sel,
+                eq_loc,
+                eq_vis,
+                tabla_final_aud,
+                dictamen_ctx,
+                confianza_ctx,
+                modo_perfil=modo_perfil,
+            )
+            puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
+            etiqueta_sync = _clasificar_etiqueta_modo(modo_perfil)
+            if n_gs > 0:
+                msg_sync += f"Google Sheets [{puerta_txt} | {etiqueta_sync}]: {n_gs} pick(s) enviado(s) ({estado_gs})."
+            else:
+                msg_sync += f"Google Sheets [{puerta_txt} | {etiqueta_sync}]: {estado_gs}."
 
             st.session_state["ultimo_resultado_sim"][clave_partido] = {
                 "cuotas_leidas": filtro_res["cuotas_leidas"],
@@ -1411,11 +1421,12 @@ if res_sim:
         st.info(auditoria)
     with c_ver:
         st.subheader("Veredicto Final (Juez Cuantitativo)")
-        st.success(veredicto)
+        if dictamen_ctx == "BLOQUEA":
+            st.error(veredicto)
+        else:
+            st.success(veredicto)
         if res_sim.get("msg_sync"):
             st.caption(res_sim["msg_sync"])
-        elif "AXIOM_Quant" in str(modo_perfil):
-            st.caption("Modo AXIOM_Quant | Bet2Invest activo: no se duplica registro en Google Sheets.")
 
     stakes_activos = [
         f"📍 - {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
@@ -1465,6 +1476,7 @@ if res_sim:
     st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
     st.code(msg_tg, language="text")
 
+    # Telegram se envía SIEMPRE al ejecutar auditoría (incluyendo NO OPERAR) como registro personal
     if ejecutar_auditoria:
         ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
         if ok_tg:
