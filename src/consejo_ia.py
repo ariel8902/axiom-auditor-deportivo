@@ -263,6 +263,41 @@ def evaluar_candado_under_residual(
         "colchon_puntos": colchon,
         "motivo": motivo,
     }
+
+
+def evaluar_candado_under_picks(
+    picks: List[Dict[str, Any]],
+    linea: float | None,
+    proyeccion_total: float | None,
+    bajas_nuevas_sin_simular: bool,
+    bajas_no_modeladas: List[Any] | None = None,
+    liga: str | None = None,
+    base_puntos: float | None = None,
+    fraccion_umbral: float = 0.5,
+) -> Dict[str, Any]:
+    """Evalúa el candado Under residual sobre todos los picks aprobados (soporte multi-pick NBA)."""
+    resultados: List[Dict[str, Any]] = []
+    vetos: List[str] = []
+    for pick in picks or []:
+        mercado = str(pick.get("Mercado") or pick.get("mercado") or "")
+        res = evaluar_candado_under_residual(
+            mercado=mercado,
+            linea=linea,
+            proyeccion_total=proyeccion_total,
+            bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
+            bajas_no_modeladas=bajas_no_modeladas,
+            liga=liga,
+            base_puntos=base_puntos,
+            fraccion_umbral=fraccion_umbral,
+        )
+        resultados.append({"mercado": mercado, **res})
+        if res.get("veto_activo"):
+            vetos.append(res.get("motivo", ""))
+    return {
+        "veto_activo": bool(vetos),
+        "vetos": vetos,
+        "resultados": resultados,
+    }
 # --- FIN BLOQUE TRASPLANTADO ---
 
 
@@ -432,12 +467,7 @@ def _resumir_bajas_equipo(bajas_lista: List[Any], lineas_ctx: List[str]) -> Dict
         if not c:
             continue
         tks_c = c["tokens"]
-        es_dup = False
-        for prev in items:
-            if tks_c and prev["tokens"] and (tks_c & prev["tokens"]):
-                es_dup = True
-                break
-        if es_dup:
+        if any(tks_c and prev["tokens"] and (tks_c & prev["tokens"]) for prev in items):
             continue
         items.append(c)
 
@@ -475,17 +505,11 @@ def _resumir_bajas_equipo(bajas_lista: List[Any], lineas_ctx: List[str]) -> Dict
 
 
 def _tiene_baja_defensiva_ancla_confirmada(items_bajas: List[Any], texto_estructurado: str) -> Tuple[bool, List[str]]:
-    """
-    Solo detecta baja defensiva ANCLA confirmada OUT/FUERA (evita vetar por day-to-day o dudas).
-    """
     anclas: List[str] = []
     for it in (items_bajas or []):
         c = _clasificar_baja_linea(it)
-        if not c:
-            continue
-        if c["estado"] == "out" and c["impacto"] == "alto" and c["perfil"] == "defensivo":
+        if c and c["estado"] == "out" and c["impacto"] == "alto" and c["perfil"] == "defensivo":
             anclas.append(c["texto"])
-
     if anclas:
         return True, anclas
 
@@ -504,11 +528,6 @@ def _evaluar_riesgo_cruzado_under(
     bajas_vis: List[Any],
     contexto_usuario: str,
 ) -> Tuple[bool, str, str]:
-    """
-    Devuelve (bloquear, nivel, motivo):
-    - bloquear=True solo si hay baja defensiva ancla confirmada OUT (veto real).
-    - bloquear=False, nivel='ADVERTENCIA' si solo hay dudas/rotación/bajas menores (no pisa al auditor).
-    """
     picks_under = [p for p in (aprobados or []) if _es_mercado_under(str(p.get("Mercado", "")))]
     if not picks_under:
         return False, "OK", ""
@@ -524,7 +543,6 @@ def _evaluar_riesgo_cruzado_under(
     el_low = (equipo_local or "").strip().lower()
     ev_low = (equipo_visita or "").strip().lower()
     toks_loc, toks_vis = _tokens_unicos_equipos_ia(equipo_local, equipo_visita)
-
     advertencias: List[str] = []
 
     for p in picks_under:
@@ -679,17 +697,11 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
             ok = False
             break
 
-        if idx < len(probs_txt) and abs(probs_txt[idx] - prob_val) > 0.25:
-            ok = False
-            break
-        if idx >= len(probs_txt) and f"{prob_val:.1f}" not in vt_low:
+        if not any(abs(x - prob_val) <= 0.25 for x in probs_txt) and f"{prob_val:.1f}" not in vt_low:
             ok = False
             break
 
-        if idx < len(evs_txt) and abs(evs_txt[idx] - ev_val) > 0.25:
-            ok = False
-            break
-        if idx >= len(evs_txt) and f"{ev_val:.2f}" not in vt_low and f"{ev_val:.1f}" not in vt_low:
+        if not any(abs(x - ev_val) <= 0.25 for x in evs_txt) and f"{ev_val:.2f}" not in vt_low and f"{ev_val:.1f}" not in vt_low:
             ok = False
             break
 
@@ -866,7 +878,7 @@ def _extraer_cuotas_ocr_respaldo(
         return {}, {}, "Sin texto detectado en la captura."
 
     items = []
-    for box, texto, conf in resultado:
+    for box, texto, _conf in resultado:
         xs = [p[0] for p in box]
         ys = [p[1] for p in box]
         items.append({"texto": str(texto).strip(), "x_min": min(xs), "x_max": max(xs), "y_mid": sum(ys) / 4.0})
@@ -875,7 +887,8 @@ def _extraer_cuotas_ocr_respaldo(
     filas: List[List[Dict[str, Any]]] = []
     for it in items:
         if not filas:
-            filas.append([it]); continue
+            filas.append([it])
+            continue
         y_ref = sum(x["y_mid"] for x in filas[-1]) / len(filas[-1])
         if abs(it["y_mid"] - y_ref) <= 22.0:
             filas[-1].append(it)
@@ -903,15 +916,20 @@ def _extraer_cuotas_ocr_respaldo(
         txt_low = txt_fila.lower()
         lineas_debug.append(txt_fila)
         if "resultado final" in txt_low or "1x2" in txt_low:
-            seccion = "RESULTADO"; continue
+            seccion = "RESULTADO"
+            continue
         if "total de goles" in txt_low or "total goles" in txt_low:
-            seccion = "GOLES"; continue
+            seccion = "GOLES"
+            continue
         if "doble oportunidad" in txt_low:
-            seccion = "DOBLE"; continue
+            seccion = "DOBLE"
+            continue
         if "ambos equipos" in txt_low or "ambos marcan" in txt_low or "marcarán" in txt_low or "marcaran" in txt_low:
-            seccion = "AMBOS"; continue
+            seccion = "AMBOS"
+            continue
         if "resultado correcto" in txt_low or "hándicap" in txt_low or "handicap" in txt_low:
-            seccion = "OTROS"; continue
+            seccion = "OTROS"
+            continue
 
         nums = _nums_fila(f)
         if not nums:
@@ -990,7 +1008,9 @@ def _sanitizar_texto_veredicto(texto: str, max_picks: int = 1) -> str:
     for ln in lineas:
         ln_up = ln.strip().upper()
         if "OPCIONES DE APUESTA APROBADAS" in ln_up:
-            en_bloque_opciones = True; filtradas.append(ln); continue
+            en_bloque_opciones = True
+            filtradas.append(ln)
+            continue
         if any(sec in ln_up for sec in ("LECTURA CONTEXTUAL", "CONFIANZA Y RIESGO", "OPERACIÓN BLOQUEADA", "OPERACION BLOQUEADA", "NOTA DE INTEGRIDAD")):
             en_bloque_opciones = False
         if en_bloque_opciones:
@@ -1156,8 +1176,6 @@ def consultar_consejo_ia(
     bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else "SIN PARTE OFICIAL PUBLICADO (incertidumbre de plantilla)"
 
     candidatos_brutos: List[Dict[str, Any]] = []
-    mercados_descartados: List[str] = []
-
     ev_max_pct = ev_maximo * 100.0
     div_max_pct = div_maxima * 100.0
 
@@ -1177,8 +1195,6 @@ def consultar_consejo_ia(
                     "Cuota_BetPlay": float(c_bp), "Prob_Modelo_%": float(prob_m), "EV_%": float(ev_m),
                     "_linea_base": linea_m,
                 })
-            else:
-                mercados_descartados.append(linea_m)
 
     candidatos_brutos.sort(key=lambda x: (float(x.get("Prob_Modelo_%", 0.0)), float(x.get("EV_%", 0.0))), reverse=True)
     min_ev_dec = (ev_minimo / 100.0) if es_b2i else 0.0
@@ -1262,9 +1278,8 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     else:
         desacuerdo_ia = (dictamen == "DESACUERDO")
 
-    # Evaluación de dirección/riesgo de bajas sin concatenar vetos viejos al texto del Auditor
     if not desacuerdo_ia:
-        estado_dir, motivo_dir = _evaluar_direccion_bajas_equipo(
+        estado_dir, _motivo_dir = _evaluar_direccion_bajas_equipo(
             aprobados=res_frenos["aprobados"], eq_loc=equipo_local, eq_vis=equipo_visita,
             b_loc=bajas_loc, b_vis=bajas_vis, ctx_usuario=contexto_usuario,
         )
@@ -1305,9 +1320,7 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
 
 
 def enviar_alerta_telegram(mensaje: str) -> Tuple[bool, str]:
-    """
-    Envía registro/alerta a Telegram incluso en NO OPERAR para mantener trazabilidad personal.
-    """
+    """Envía registro/alerta a Telegram incluso en NO OPERAR para mantener trazabilidad personal."""
     mensaje = re.sub(r"\[Modelo:[^\]]+\]\s*", "", mensaje).replace("**", "").replace("### ", "").replace("## ", "")
     mensaje = re.sub(r"\n{3,}", "\n\n", mensaje).strip()
     if any(x in mensaje for x in ("Error HTTP", "Error conexión", "No se pudo conectar")):
