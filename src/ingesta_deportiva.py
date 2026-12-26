@@ -167,11 +167,9 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
                     media_anotada_cruda = (pf_total / pj) if pf_total > 0 else 82.0
                     media_recibida_cruda = (pa_total / pj) if pa_total > 0 else 82.0
 
-                    # Regresión a la media de Euroliga (82.0 pts, k=6 juegos fantasma)
                     media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 82.0, 6.0)
                     media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 82.0, 6.0)
 
-                    # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
                     filas.append({
                         "competicion": nombre_liga,
                         "deporte": "BALONCESTO",
@@ -252,18 +250,15 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
                     else:
                         media_recibida_cruda = 112.0
 
-                    # Regresión a la media NBA (112.0 pts, k=8 juegos fantasma)
                     media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 112.0, 8.0)
                     media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 112.0, 8.0)
                 else:
                     media_anotada_cruda = gf / pj if gf > 0 else 1.35
                     media_recibida_cruda = gc / pj if gc > 0 else 1.35
 
-                    # Regresión a la media Fútbol (1.35 goles, k=5 juegos fantasma)
                     media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 1.35, 5.0)
                     media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 1.35, 5.0)
 
-                # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
                 decimales = 3 if deporte_norm == "FUTBOL" else 2
                 filas.append({
                     "competicion": nombre_liga,
@@ -331,7 +326,6 @@ def _consultar_forma_apisports(league_id: str, season: str, equipo_id: str) -> D
                 finalizados.append((ts, marca, g_pro, g_riv, rival_nom))
 
             finalizados.sort(key=lambda x: x[0])
-            # Ventana de hasta 10 partidos para suavizar ruido manteniendo compatibilidad con clave *_5
             ult10 = finalizados[-10:]
             ult5_visual = finalizados[-5:]
             res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5_visual]
@@ -390,7 +384,6 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                     marca = "G" if g_pro > g_riv else ("E" if g_pro == g_riv else "P")
                     finalizados.append((dt_ev, marca, g_pro, g_riv, rival.get("team", {}).get("shortDisplayName", "")))
 
-            # Ventana de hasta 10 juegos para reducir ruido estadístico frente a Pinnacle
             ult10 = finalizados[-10:]
             ult5_visual = finalizados[-5:]
             res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5_visual]
@@ -402,7 +395,6 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                 if ultima_fecha:
                     dias = (datetime.now(timezone.utc) - ultima_fecha).days
                     res["dias_descanso"] = max(0, dias)
-                    # En NBA/baloncesto jugar con <= 1 día calendario desde el último juego suele ser back-to-back
                     res["es_back_to_back"] = es_basket and (dias <= 1)
     except Exception:
         pass
@@ -526,6 +518,10 @@ def obtener_inteligencia_completa_partido(
         "ajuste_defensa_visita": 0.0,
         "penalizacion_bajas_local_pts": 0.0,
         "penalizacion_bajas_visita_pts": 0.0,
+        "pinnacle_total": None,
+        "pinnacle_spread_local": None,
+        "pinnacle_game_id": None,
+        "pinnacle_consenso": None,
     }
     if not ARCHIVO_MATRIZ.exists():
         return vacio
@@ -573,7 +569,6 @@ def obtener_inteligencia_completa_partido(
     aj_atq_vis = info_vis["ajuste_atq"]
     aj_def_vis = info_vis["ajuste_def"]
 
-    # Peso suavizado de forma reciente (ventana hasta 10 juegos, tope ±8.0) escalado por muestra
     if info_loc["pj_5"] >= 3 and float(fila_loc["media_anotada"]) > 0:
         peso_muestra_l = min(1.0, info_loc["pj_5"] / 10.0)
         ratio_atq_l = (info_loc["gf_5"] / float(fila_loc["media_anotada"])) - 1.0
@@ -588,7 +583,6 @@ def obtener_inteligencia_completa_partido(
         aj_atq_vis += max(-8.0, min(8.0, ratio_atq_v * 35.0 * peso_muestra_v))
         aj_def_vis += max(-8.0, min(8.0, ratio_def_v * 35.0 * peso_muestra_v))
 
-    # Ajuste por fatiga (Back-to-Back) en baloncesto
     if es_basket:
         if info_loc.get("es_back_to_back"):
             aj_atq_loc -= 2.5
@@ -606,10 +600,29 @@ def obtener_inteligencia_completa_partido(
     pen_bajas_loc = 0.0
     pen_bajas_vis = 0.0
     if es_basket:
+        # _aplicar_penalizacion_bajas_nba ya descuenta pen_pts sobre info_equipo["ajuste_atq"]
         pen_bajas_loc = _aplicar_penalizacion_bajas_nba(info_loc, es_local=True)
         pen_bajas_vis = _aplicar_penalizacion_bajas_nba(info_vis, es_local=False)
-        aj_atq_loc = round(aj_atq_loc - pen_bajas_loc, 1)
-        aj_atq_vis = round(aj_atq_vis - pen_bajas_vis, 1)
+        aj_atq_loc = round(info_loc["ajuste_atq"] + (aj_atq_loc - info_loc["ajuste_atq"]), 1)
+        aj_atq_vis = round(info_vis["ajuste_atq"] + (aj_atq_vis - info_vis["ajuste_atq"]), 1)
+
+    pin_total = None
+    pin_spread_loc = None
+    pin_game_id = None
+    consenso_pin = None
+    if es_basket:
+        try:
+            consenso_pin = obtener_consenso_pinnacle_odds_api(competicion, equipo_local, equipo_visita)
+            if consenso_pin and consenso_pin.get("ok"):
+                pin_game_id = consenso_pin.get("game_id")
+                ou = consenso_pin.get("over_under") or {}
+                ah = consenso_pin.get("handicap") or {}
+                if ou.get("linea") is not None:
+                    pin_total = float(ou["linea"])
+                if ah.get("linea_home") is not None:
+                    pin_spread_loc = float(ah["linea_home"])
+        except Exception:
+            consenso_pin = None
 
     return {
         "tipo_partido": contexto["tipo_partido"],
@@ -625,6 +638,10 @@ def obtener_inteligencia_completa_partido(
         "ajuste_defensa_visita": round(aj_def_vis, 1),
         "penalizacion_bajas_local_pts": round(pen_bajas_loc, 1),
         "penalizacion_bajas_visita_pts": round(pen_bajas_vis, 1),
+        "pinnacle_total": pin_total,
+        "pinnacle_spread_local": pin_spread_loc,
+        "pinnacle_game_id": pin_game_id,
+        "pinnacle_consenso": consenso_pin,
     }
 
 
@@ -870,7 +887,6 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
 
 
 def _probabilidades_sin_vig(cuota_a: float, cuota_b: float) -> Dict[str, float] | None:
-    """Elimina el margen (vig) de una pareja de cuotas decimales."""
     if cuota_a <= 1.0 or cuota_b <= 1.0:
         return None
     p_a_raw = 1.0 / cuota_a
@@ -886,17 +902,14 @@ def _probabilidades_sin_vig(cuota_a: float, cuota_b: float) -> Dict[str, float] 
 
 
 def _media_implicita(linea: float, prob_sin_vig_over_o_home: float, sigma: float = 12.0) -> float:
-    """Estima la media implícita de mercado a partir de la línea y la probabilidad sin vig."""
     p = min(max(float(prob_sin_vig_over_o_home), 0.01), 0.99)
     return float(linea) + float(sigma) * NormalDist().inv_cdf(p)
 
 
 def _obtener_sigmas_por_liga(competicion: str) -> Dict[str, float]:
-    """Devuelve desviaciones estándar aproximadas de total y margen por liga."""
     c = str(competicion or "").lower()
     if "euroliga" in c or "euroleague" in c or "acb" in c:
         return {"sigma_total": 10.5, "sigma_margen": 10.0}
-    # Default NBA / baloncesto general
     return {"sigma_total": 12.0, "sigma_margen": 12.0}
 
 
@@ -912,11 +925,6 @@ def obtener_consenso_pinnacle_odds_api(
     ttl_segundos: int = 600,
     ttl_negativo_segundos: int = 120,
 ) -> Dict[str, Any]:
-    """
-    Consulta The Odds API para NBA / Euroliga y extrae la línea de consenso de
-    Pinnacle (home_away, over_under y handicap con prob. sin vig) usando la
-    misma estructura que espera calcular_proyeccion_equilibrada_sombra.
-    """
     k = _obtener_the_odds_api_key()
     if not k:
         return {"ok": False, "motivo": "sin_THE_ODDS_API_KEY"}
@@ -932,10 +940,12 @@ def obtener_consenso_pinnacle_odds_api(
     ahora = time.time()
     cached = _CACHE_ODDS_API_DEPORTE.get(sport_key)
     eventos: List[Dict[str, Any]] = []
+    motivo_cache = ""
     if cached:
         ttl_activo = ttl_segundos if cached.get("ok") else ttl_negativo_segundos
         if (ahora - cached.get("_ts", 0.0)) < ttl_activo:
             eventos = cached.get("eventos", [])
+            motivo_cache = cached.get("motivo", "")
         else:
             cached = None
 
@@ -952,14 +962,19 @@ def obtener_consenso_pinnacle_odds_api(
                 timeout=12,
             )
             if r.status_code != 200:
-                _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": []}
-                return {"ok": False, "motivo": f"http_{r.status_code}"}
+                motivo_err = f"http_{r.status_code}"
+                _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": [], "motivo": motivo_err}
+                return {"ok": False, "motivo": motivo_err}
             data = r.json()
             eventos = data if isinstance(data, list) else []
-            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": True, "eventos": eventos}
+            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": True, "eventos": eventos, "motivo": ""}
         except Exception as e:
-            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": []}
-            return {"ok": False, "motivo": str(e)}
+            motivo_err = str(e)
+            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": [], "motivo": motivo_err}
+            return {"ok": False, "motivo": motivo_err}
+
+    if not eventos and motivo_cache:
+        return {"ok": False, "motivo": motivo_cache}
 
     tok_loc = _token_equipo_odds(equipo_local)
     tok_vis = _token_equipo_odds(equipo_visita)
@@ -1053,10 +1068,6 @@ def obtener_consenso_pinnacle(
     ttl_segundos: int = 600,
     ttl_negativo_segundos: int = 120,
 ) -> Dict[str, Any]:
-    """
-    Consulta /odds en API-Sports y extrae la línea de consenso más equilibrada
-    de Pinnacle (con Bet365 como respaldo) usando claves numéricas y prob. sin vig.
-    """
     k = _obtener_api_sports_key()
     gid = str(game_id or "").strip()
     if not k or not gid:
@@ -1260,11 +1271,6 @@ def calcular_proyeccion_equilibrada_sombra(
     zona_muerta_margen: float = 1.0,
     alerta_extrema_margen: float = 6.0,
 ) -> Dict[str, Any]:
-    """
-    Calcula la proyección equilibrada v2.5 en MODO SOMBRA usando la media implícita
-    de mercado (línea + sigma * inv_cdf(prob_sin_vig)), zona muerta, tope máximo,
-    alerta por divergencia extrema y reconstrucción coherente de Local/Visita.
-    """
     axiom_total = round(float(axiom_local) + float(axiom_visita), 2)
     axiom_margen_local = round(float(axiom_local) - float(axiom_visita), 2)
     sigmas = _obtener_sigmas_por_liga(competicion)
@@ -1308,7 +1314,6 @@ def calcular_proyeccion_equilibrada_sombra(
     salida["es_fallback_bet365"] = bool(consenso_pinnacle.get("es_fallback_bet365", False))
     salida["timestamp_captura"] = consenso_pinnacle.get("timestamp_captura")
 
-    # 1) Total (Over/Under) contra media implícita sin vig
     ou = consenso_pinnacle.get("over_under")
     if ou and ou.get("linea") is not None:
         linea_total = float(ou["linea"])
@@ -1333,7 +1338,6 @@ def calcular_proyeccion_equilibrada_sombra(
             salida["estado_total"] = "AJUSTE_SUAVE"
             salida["equilibrada_total"] = round(axiom_total + aj_t, 2)
 
-    # 2) Margen / Hándicap contra media implícita sin vig
     ah = consenso_pinnacle.get("handicap")
     if ah and ah.get("linea_home") is not None:
         linea_home = float(ah["linea_home"])
@@ -1359,7 +1363,6 @@ def calcular_proyeccion_equilibrada_sombra(
             salida["estado_margen"] = "AJUSTE_SUAVE"
             salida["equilibrada_margen_local"] = round(axiom_margen_local + aj_m, 2)
 
-    # 3) Reconstrucción coherente Local/Visita
     eq_tot = salida["equilibrada_total"]
     eq_mar = salida["equilibrada_margen_local"]
     salida["equilibrada_local"] = round((eq_tot + eq_mar) / 2.0, 2)
