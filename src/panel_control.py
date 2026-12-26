@@ -101,6 +101,32 @@ def _es_nba(competicion: str) -> bool:
     return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb"))
 
 
+def _obtener_umbrales_filtro(competicion: str, modo_perfil: str) -> dict:
+    es_nba = _es_nba(competicion)
+    es_b2i = "AXIOM_Quant" in str(modo_perfil)
+
+    if es_b2i:
+        return {
+            "cuota_minima": 1.65,
+            "cuota_maxima": 999.0,
+            "prob_minima": 52.0,
+            "ev_minimo": 1.5,
+            "ev_maximo": 20.0,
+            "div_maxima": 20.0,
+            "max_picks_partido": 2 if es_nba else 1,
+        }
+
+    return {
+        "cuota_minima": 1.45 if es_nba else 1.50,
+        "cuota_maxima": 999.0,
+        "prob_minima": 55.0 if es_nba else 52.0,
+        "ev_minimo": 2.0,
+        "ev_maximo": 20.0,
+        "div_maxima": 25.0,
+        "max_picks_partido": 1,
+    }
+
+
 def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str, meta: dict, clave_parte_fecha: str) -> dict | None:
     """Muestra la referencia de Pinnacle desde The Odds API y devuelve el dict de sombra."""
     if not _es_nba(competicion):
@@ -1024,25 +1050,14 @@ def _enriquecer_tabla_con_kelly(
     competicion: str = "",
     modo_perfil: str = "Bitácora (BetPlay)",
 ) -> list[dict]:
-    es_nba = _es_nba(competicion)
-    es_b2i = "AXIOM_Quant" in str(modo_perfil)
-
-    if es_b2i:
-        cuota_minima = 1.65
-        cuota_maxima = 999.0
-        prob_minima = 52.0
-        ev_minimo = 1.5
-        ev_maximo = 20.0
-        div_maxima = 20.0
-    else:
-        cuota_minima = 1.45 if es_nba else 1.50
-        cuota_maxima = 999.0
-        prob_minima = 55.0 if es_nba else 52.0
-        ev_minimo = 2.0
-        ev_maximo = 20.0
-        div_maxima = 25.0
-
-    max_picks_partido = 2 if (es_b2i and es_nba) else 1
+    cfg = _obtener_umbrales_filtro(competicion, modo_perfil)
+    cuota_minima = cfg["cuota_minima"]
+    cuota_maxima = cfg["cuota_maxima"]
+    prob_minima = cfg["prob_minima"]
+    ev_minimo = cfg["ev_minimo"]
+    ev_maximo = cfg["ev_maximo"]
+    div_maxima = cfg["div_maxima"]
+    max_picks_partido = cfg["max_picks_partido"]
     permitir_misma_familia = False
 
     def _clave_orden_pick(i: int) -> tuple:
@@ -1074,16 +1089,11 @@ def _enriquecer_tabla_con_kelly(
         prob_imp_raw = _a_float_seguro(fila_out.get("Prob_Implicita_%"))
         prob_imp = prob_imp_raw if prob_imp_raw is not None else (round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0)
         familia_mkt = _familia_mercado_independiente(mercado_txt)
-
         div = abs(prob_mod - prob_imp)
-
-        es_over_nba_bloqueado = False
-        cond_ev = ev_minimo <= ev_val <= ev_maximo
 
         apto_filtro = (
             cuota_minima <= cuota_val <= cuota_maxima
-            and not es_over_nba_bloqueado
-            and cond_ev
+            and (ev_minimo <= ev_val <= ev_maximo)
             and div <= div_maxima
             and prob_mod >= prob_minima
         )
@@ -1379,10 +1389,10 @@ elif falta_pinnacle_nba:
 else:
     st.caption(
         "Las bajas conocidas ya están descontadas en Pinnacle. "
-        "Solo usa el desplegable de Aleia si confirmas una noticia de última hora (<30 min) que el mercado aún no haya movido."
+        "Solo usa el desplegable de Aleia como contexto informativo o si confirmas una noticia excepcional de última hora."
     )
 
-    with st.expander("Ajuste manual excepcional / Consulta Aleia (<30 min sin reflejar en Pinnacle)", expanded=False):
+    with st.expander("Contexto informativo Aleia / Ajuste manual excepcional", expanded=False):
         forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
         if st.button("🔍 Consultar Parte Oficial en Aleia", width="stretch"):
             with st.spinner("Aleia verificando bajas de última hora..."):
@@ -1401,7 +1411,7 @@ else:
 
         parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
         parte_editado = st.text_area(
-            "Parte oficial / bajas de última hora (opcional):",
+            "Parte oficial / bajas (contexto informativo):",
             value=parte.get("reporte_tactico", "") if (parte and parte.get("ok")) else "",
             height=150,
             key=f"txt_parte_{clave_parte_fecha}",
@@ -1502,7 +1512,7 @@ else:
             f"MODO PINNACLE TOP-DOWN ({fecha_partido_txt}): Sin ajustes manuales (bajas ya descontadas por el mercado)."
             if not (parte_editado.strip() or contexto_manual.strip())
             else (
-                f"NOVEDAD DE ÚLTIMA HORA (<30 MIN) ({fecha_partido_txt}):\n"
+                f"CONTEXTO INFORMATIVO ALEIA (NO APLICAR DOBLE CASTIGO SOBRE LÍNEA PINNACLE, {fecha_partido_txt}):\n"
                 f"{parte_editado.strip()}\n\n"
                 f"NOTA DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
             )
@@ -1522,18 +1532,15 @@ else:
             )
             dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
 
-            bajas_pendientes_actuales = st.session_state.get("aleia_bajas_pendientes_map", {}).get(clave_parte_fecha, [])
-            bajas_incorporadas = st.session_state.get("aleia_bajas_incorporadas_map", {}).get(clave_parte_fecha, True)
-            bajas_nuevas_sin_simular = bool(bajas_pendientes_actuales) and (not bool(bajas_incorporadas))
-
+            # Aleia es solo informativa: no disparamos veto automático por bajas ya reflejadas en el mercado.
             if picks_candidatos_activos:
                 proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
                 res_multi = evaluar_candado_under_picks(
                     picks=picks_candidatos_activos,
                     linea=_extraer_linea_limpia(picks_candidatos_activos[0].get("Mercado", "")),
                     proyeccion_total=_a_float_seguro(proy_candado),
-                    bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
-                    bajas_no_modeladas=bajas_pendientes_actuales,
+                    bajas_nuevas_sin_simular=False,
+                    bajas_no_modeladas=[],
                     liga=comp_sel,
                 )
                 if res_multi.get("veto_activo"):
