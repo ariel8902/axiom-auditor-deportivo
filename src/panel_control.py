@@ -1129,8 +1129,10 @@ def _enriquecer_tabla_con_kelly(
         if st_info["ejecutable"]:
             stake_redondeado = _redondear_stake_cop(st_info["stake_cop"], paso=500, minimo=1000)
             fila_out["Stake_COP"] = f"${stake_redondeado:,}".replace(",", ".")
+            fila_out["Motivo_Filtro"] = "APROBADO"
         else:
             fila_out["Stake_COP"] = "$0"
+            fila_out["Motivo_Filtro"] = st_info.get("motivo", "No ejecutado")
 
     return tabla_con_stake
 
@@ -1251,7 +1253,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 
     with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
-            intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
+            intel = obtener_intelencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
@@ -1671,11 +1673,21 @@ if res_sim:
     icono_estado = "✅" if hay_aprobadas else "⛔"
     etiqueta_modo = f"{modo_auditado} [VISTA PREVIA -> {modo_perfil}]" if es_vista_previa else modo_perfil
     estado_titulo = f"APROBADO | {etiqueta_modo}" if hay_aprobadas else f"NO OPERAR | {etiqueta_modo}"
-    bloque_stakes = (
-        "\n".join(stakes_activos)
-        if hay_aprobadas
-        else "• Sin ejecución (ningún mercado superó filtros)."
-    )
+
+    if hay_aprobadas:
+        bloque_stakes = "\n".join(stakes_activos)
+    else:
+        if resultado_candado and resultado_candado.get("veto_activo"):
+            motivo_bloqueo = f"Veto candado Under post-auditoría: {resultado_candado.get('motivo', 'riesgo residual')}"
+        elif dictamen_efectivo == "BLOQUEA":
+            motivo_bloqueo = "Bloqueo del Juez/Auditoría contextual (DICTAMEN: BLOQUEA)."
+        else:
+            top_rech = tabla_final[0] if tabla_final else None
+            if top_rech:
+                motivo_bloqueo = f"{top_rech.get('Mercado', 'Mercado')} -> {top_rech.get('Motivo_Filtro', 'No superó filtros')}"
+            else:
+                motivo_bloqueo = "Ningún mercado superó filtros."
+        bloque_stakes = f"• Sin ejecución ({motivo_bloqueo})"
 
     veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
     m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
