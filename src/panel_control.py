@@ -1380,6 +1380,8 @@ else:
                     forzar_actualizacion=forzar_aleia,
                 )
                 st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
+        	if res_parte and res_parte.get("ok"):
+            	    st.session_state[f"txt_parte_{clave_parte_fecha}"] = res_parte.get("reporte_tactico", "")
 
         parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
         parte_editado = st.text_area(
