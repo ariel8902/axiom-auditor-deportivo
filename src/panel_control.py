@@ -1685,7 +1685,7 @@ if filtro_res:
     )
     picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
-    if len(filtro_res["cuotas_leidas"]) > 0:
+if len(filtro_res["cuotas_leidas"]) > 0:
         st.success(
             f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
             f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
@@ -1707,7 +1707,7 @@ if filtro_res:
                 f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
                 "Ningún mercado superó los filtros de Prob/Cuota/EV. No es necesario consultar a Aleia."
             )
-        else:
+    else:
         st.info("Pega las cuotas reales de BetPlay arriba y presiona '1. Evaluar Cuotas y Correr Monte Carlo' para ver la tabla.")
 
 # ==============================================================================
