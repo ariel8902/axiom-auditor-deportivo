@@ -1253,7 +1253,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 
     with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
-            intel = obtener_intelencia_completa_partido(comp_sel, eq_loc, eq_vis)
+            intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
