@@ -67,6 +67,12 @@ _RE_LINEA_BAJA_ALEIA = re.compile(
     re.IGNORECASE,
 )
 
+MODOS_FILTRO = ("Bitácora (BetPlay)", "AXIOM_Quant | Bet2Invest")
+
+
+def _clave_sim_modo(clave_partido: str, modo_perfil: str) -> str:
+    return f"{clave_partido}|{modo_perfil}"
+
 
 def _a_float_seguro(valor, default=None):
     if valor is None or isinstance(valor, bool):
@@ -1131,7 +1137,10 @@ def _enriquecer_tabla_con_kelly(
 
 def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
     st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
-    st.session_state.get("ultimo_resultado_sim", {}).pop(clave_partido_actual, None)
+    ultimo_map = st.session_state.get("ultimo_resultado_sim", {})
+    ultimo_map.pop(clave_partido_actual, None)
+    for modo in MODOS_FILTRO:
+        ultimo_map.pop(_clave_sim_modo(clave_partido_actual, modo), None)
     st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
     st.session_state.get("aleia_bajas_pendientes_map", {}).pop(clave_parte_fecha_actual, None)
     st.session_state.get("aleia_bajas_incorporadas_map", {}).pop(clave_parte_fecha_actual, None)
@@ -1155,7 +1164,7 @@ with st.sidebar:
     st.divider()
     modo_perfil = st.radio(
         "Modo de Filtrado",
-        ["Bitácora (BetPlay)", "AXIOM_Quant | Bet2Invest"],
+        list(MODOS_FILTRO),
         index=0,
         key="modo_perfil_axiom",
     )
@@ -1324,7 +1333,8 @@ if filtro_res:
     if picks_candidatos_activos:
         cand = picks_candidatos_activos[0]
         st.success(
-            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
+            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)) en `{modo_perfil}`:** "
+            f"`{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
             f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
             "Avanza al **Paso 2** para confirmar y enviar a Bitácora / Telegram."
         )
@@ -1354,7 +1364,7 @@ falta_pinnacle_nba = _es_nba(comp_sel) and (not sombra_actual or not sombra_actu
 if not filtro_res:
     st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático frente a Pinnacle.")
 elif not picks_candidatos_activos:
-    st.caption("Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en el modo activo.")
+    st.caption(f"Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en **{modo_perfil}**.")
 elif falta_pinnacle_nba:
     st.error(
         "⛔ **CANDADO PINNACLE ACTIVO:** No hay línea real de Pinnacle en The Odds API para este partido. "
@@ -1553,7 +1563,7 @@ else:
             else:
                 msg_sync += f"Google Sheets [{puerta_txt} | {etiqueta_sync}]: {estado_gs}."
 
-            st.session_state["ultimo_resultado_sim"][clave_partido] = {
+            st.session_state["ultimo_resultado_sim"][_clave_sim_modo(clave_partido, modo_perfil)] = {
                 "cuotas_leidas": filtro_res["cuotas_leidas"],
                 "tabla_completa": tabla_para_auditar,
                 "meta": meta_para_auditar,
@@ -1568,7 +1578,16 @@ else:
                 "msg_sync": msg_sync,
             }
 
-res_sim = st.session_state["ultimo_resultado_sim"].get(clave_partido)
+clave_sim_actual = _clave_sim_modo(clave_partido, modo_perfil)
+res_sim = st.session_state["ultimo_resultado_sim"].get(clave_sim_actual)
+if not res_sim and filtro_res and picks_candidatos_activos:
+    otros_modos = [m for m in MODOS_FILTRO if m != modo_perfil and _clave_sim_modo(clave_partido, m) in st.session_state["ultimo_resultado_sim"]]
+    if otros_modos:
+        st.info(
+            f"Sin dictamen guardado para **{modo_perfil}** en este partido "
+            f"(existe auditoría previa en **{otros_modos[0]}**). Ejecuta el Paso 2 para auditar este modo."
+        )
+
 if res_sim:
     dictamen_ctx = res_sim["dictamen_ctx"]
     dictamen_post = res_sim.get("dictamen_post", dictamen_ctx)
@@ -1651,7 +1670,7 @@ if res_sim:
     st.subheader("Dictamen Final (Telegram / WhatsApp)")
     st.code(msg_tg, language="text")
 
-    if ejecutar_auditoria:
+    if ejecutar_auditoria and not es_vista_previa:
         ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
         if ok_tg:
             st.caption(f"Telegram: {resp_tg}")
