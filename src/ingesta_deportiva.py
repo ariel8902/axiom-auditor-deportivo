@@ -46,6 +46,7 @@ _CACHE_MODELOS_GEMINI: Dict[str, Any] = {"ts": 0.0, "modelos": []}
 
 # Caché en memoria de consenso Pinnacle (TTL 10 min positivos, 120 s negativos)
 _CACHE_CONSENSO_PINNACLE: Dict[str, Dict[str, Any]] = {}
+_CACHE_ODDS_API_DEPORTE: Dict[str, Dict[str, Any]] = {}
 
 
 def _es_baloncesto(texto: str) -> bool:
@@ -67,6 +68,10 @@ def _leer_env_key(nombre: str) -> str:
 
 def _obtener_api_sports_key() -> str:
     return _leer_env_key("API_SPORTS_KEY")
+
+
+def _obtener_the_odds_api_key() -> str:
+    return _leer_env_key("THE_ODDS_API_KEY") or _leer_env_key("ODDS_API_KEY")
 
 
 def _obtener_gemini_key() -> str:
@@ -794,6 +799,154 @@ def _obtener_sigmas_por_liga(competicion: str) -> Dict[str, float]:
         return {"sigma_total": 10.5, "sigma_margen": 10.0}
     # Default NBA / baloncesto general
     return {"sigma_total": 12.0, "sigma_margen": 12.0}
+
+
+def _token_equipo_odds(nombre: str) -> str:
+    partes = [p for p in _norm_txt(nombre).split() if p]
+    return partes[-1] if partes else ""
+
+
+def obtener_consenso_pinnacle_odds_api(
+    competicion: str,
+    equipo_local: str,
+    equipo_visita: str,
+    ttl_segundos: int = 600,
+    ttl_negativo_segundos: int = 120,
+) -> Dict[str, Any]:
+    """
+    Consulta The Odds API para NBA / Euroliga y extrae la línea de consenso de
+    Pinnacle (home_away, over_under y handicap con prob. sin vig) usando la
+    misma estructura que espera calcular_proyeccion_equilibrada_sombra.
+    """
+    k = _obtener_the_odds_api_key()
+    if not k:
+        return {"ok": False, "motivo": "sin_THE_ODDS_API_KEY"}
+
+    comp = str(competicion or "").lower()
+    if "nba" in comp:
+        sport_key = "basketball_nba"
+    elif "euro" in comp:
+        sport_key = "basketball_euroleague"
+    else:
+        return {"ok": False, "motivo": f"liga_no_soportada:{competicion}"}
+
+    ahora = time.time()
+    cached = _CACHE_ODDS_API_DEPORTE.get(sport_key)
+    eventos: List[Dict[str, Any]] = []
+    if cached:
+        ttl_activo = ttl_segundos if cached.get("ok") else ttl_negativo_segundos
+        if (ahora - cached.get("_ts", 0.0)) < ttl_activo:
+            eventos = cached.get("eventos", [])
+        else:
+            cached = None
+
+    if not cached:
+        try:
+            r = requests.get(
+                f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds",
+                params={
+                    "apiKey": k,
+                    "regions": "eu,us",
+                    "markets": "h2h,spreads,totals",
+                    "bookmakers": "pinnacle",
+                },
+                timeout=12,
+            )
+            if r.status_code != 200:
+                _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": []}
+                return {"ok": False, "motivo": f"http_{r.status_code}"}
+            data = r.json()
+            eventos = data if isinstance(data, list) else []
+            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": True, "eventos": eventos}
+        except Exception as e:
+            _CACHE_ODDS_API_DEPORTE[sport_key] = {"_ts": ahora, "ok": False, "eventos": []}
+            return {"ok": False, "motivo": str(e)}
+
+    tok_loc = _token_equipo_odds(equipo_local)
+    tok_vis = _token_equipo_odds(equipo_visita)
+    if not tok_loc or not tok_vis:
+        return {"ok": False, "motivo": "equipos_invalidos"}
+
+    evento_match = None
+    for ev in eventos:
+        h_tok = _token_equipo_odds(ev.get("home_team", ""))
+        a_tok = _token_equipo_odds(ev.get("away_team", ""))
+        if {tok_loc, tok_vis} == {h_tok, a_tok}:
+            evento_match = ev
+            break
+
+    if not evento_match:
+        return {"ok": False, "motivo": "partido_no_encontrado_en_odds_api"}
+
+    bookmakers = evento_match.get("bookmakers") or []
+    casa = next((b for b in bookmakers if str(b.get("key", "")).lower() == "pinnacle"), None)
+    if not casa:
+        return {"ok": False, "motivo": "sin_cuotas_pinnacle"}
+
+    home_away = None
+    over_under = None
+    handicap = None
+
+    for mkt in casa.get("markets") or []:
+        mkey = mkt.get("key")
+        outcomes = mkt.get("outcomes") or []
+        if mkey == "h2h" and len(outcomes) == 2:
+            out_h = next((o for o in outcomes if _token_equipo_odds(o.get("name", "")) == tok_loc), None)
+            out_a = next((o for o in outcomes if _token_equipo_odds(o.get("name", "")) == tok_vis), None)
+            if out_h and out_a:
+                ch, ca = float(out_h["price"]), float(out_a["price"])
+                sv = _probabilidades_sin_vig(ch, ca)
+                home_away = {
+                    "home": ch,
+                    "away": ca,
+                    "prob_sin_vig_home": sv["prob_a"] if sv else None,
+                    "prob_sin_vig_away": sv["prob_b"] if sv else None,
+                    "vig": sv["vig"] if sv else None,
+                }
+        elif mkey == "totals" and len(outcomes) == 2:
+            out_ov = next((o for o in outcomes if str(o.get("name", "")).lower() == "over"), None)
+            out_un = next((o for o in outcomes if str(o.get("name", "")).lower() == "under"), None)
+            if out_ov and out_un and out_ov.get("point") is not None:
+                ov, un = float(out_ov["price"]), float(out_un["price"])
+                sv = _probabilidades_sin_vig(ov, un)
+                if sv:
+                    over_under = {
+                        "linea": float(out_ov["point"]),
+                        "over": ov,
+                        "under": un,
+                        "prob_sin_vig_over": sv["prob_a"],
+                        "prob_sin_vig_under": sv["prob_b"],
+                        "vig": sv["vig"],
+                    }
+        elif mkey == "spreads" and len(outcomes) == 2:
+            out_h = next((o for o in outcomes if _token_equipo_odds(o.get("name", "")) == tok_loc), None)
+            out_a = next((o for o in outcomes if _token_equipo_odds(o.get("name", "")) == tok_vis), None)
+            if out_h and out_a and out_h.get("point") is not None:
+                ch, ca = float(out_h["price"]), float(out_a["price"])
+                sv = _probabilidades_sin_vig(ch, ca)
+                if sv:
+                    handicap = {
+                        "linea_home": float(out_h["point"]),
+                        "home": ch,
+                        "away": ca,
+                        "prob_sin_vig_home": sv["prob_a"],
+                        "prob_sin_vig_away": sv["prob_b"],
+                        "vig": sv["vig"],
+                    }
+
+    if not over_under and not handicap:
+        return {"ok": False, "motivo": "sin_mercados_ou_ni_ah", "fuente": "Pinnacle"}
+
+    return {
+        "ok": True,
+        "game_id": str(evento_match.get("id", "")),
+        "fuente": "Pinnacle (The Odds API)",
+        "es_fallback_bet365": False,
+        "timestamp_captura": datetime.now(timezone.utc).isoformat(),
+        "home_away": home_away,
+        "over_under": over_under,
+        "handicap": handicap,
+    }
 
 
 def obtener_consenso_pinnacle(

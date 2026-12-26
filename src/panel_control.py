@@ -103,6 +103,7 @@ from ingesta_deportiva import (
     sincronizar_todas_las_ligas,
     obtener_inteligencia_completa_partido,
     obtener_consenso_pinnacle,
+    obtener_consenso_pinnacle_odds_api,
     calcular_proyeccion_equilibrada_sombra,
     _obtener_api_sports_key,
 )
@@ -292,8 +293,18 @@ def _calcular_sombra_desde_meta(
         pts_loc = (total_ax + m_ref) / 2.0
         pts_vis = (total_ax - m_ref) / 2.0
 
-    game_id = _resolver_game_id_apisports(competicion, eq_loc, eq_vis, fecha_str)
-    consenso = obtener_consenso_pinnacle(game_id) if game_id else {"ok": False, "motivo": "game_id_no_encontrado"}
+    # Primario: The Odds API (temporada 2026-2027 en vivo, cuotas Pinnacle)
+    consenso = obtener_consenso_pinnacle_odds_api(competicion, eq_loc, eq_vis)
+    game_id = str(consenso.get("game_id") or "") if consenso.get("ok") else None
+
+    # Respaldo: API-Sports solo si The Odds API no encontró el partido
+    if not consenso.get("ok"):
+        gid_ap = _resolver_game_id_apisports(competicion, eq_loc, eq_vis, fecha_str)
+        if gid_ap:
+            consenso_ap = obtener_consenso_pinnacle(gid_ap)
+            if consenso_ap.get("ok"):
+                consenso = consenso_ap
+                game_id = gid_ap
 
     sombra = calcular_proyeccion_equilibrada_sombra(
         axiom_local=pts_loc,
