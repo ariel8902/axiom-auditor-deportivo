@@ -1487,6 +1487,9 @@ else:
                     competicion=comp_sel,
                     modo_perfil=modo_perfil,
                 )
+                picks_candidatos_activos = [
+                    r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
+                ]
                 marcar_bajas_aleia_simuladas(clave_parte_fecha)
 
         contexto_consolidado = (
@@ -1517,16 +1520,19 @@ else:
             bajas_incorporadas = st.session_state.get("aleia_bajas_incorporadas_map", {}).get(clave_parte_fecha, True)
             bajas_nuevas_sin_simular = bool(bajas_pendientes_actuales) and (not bool(bajas_incorporadas))
 
-            cand_principal = picks_candidatos_activos[0]
-            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
-            resultado_candado = evaluar_candado_under_residual(
-                mercado=cand_principal.get("Mercado", ""),
-                linea=_extraer_linea_limpia(cand_principal.get("Mercado", "")),
-                proyeccion_total=_a_float_seguro(proy_candado),
-                bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
-                bajas_no_modeladas=bajas_pendientes_actuales,
-                liga=comp_sel,
-            )
+            if picks_candidatos_activos:
+                cand_principal = picks_candidatos_activos[0]
+                proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
+                resultado_candado = evaluar_candado_under_residual(
+                    mercado=cand_principal.get("Mercado", ""),
+                    linea=_extraer_linea_limpia(cand_principal.get("Mercado", "")),
+                    proyeccion_total=_a_float_seguro(proy_candado),
+                    bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
+                    bajas_no_modeladas=bajas_pendientes_actuales,
+                    liga=comp_sel,
+                )
+            else:
+                resultado_candado = {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
 
             dictamen_post = "BLOQUEA" if resultado_candado.get("veto_activo") else dictamen_ctx
             tabla_final_aud = _enriquecer_tabla_con_kelly(
