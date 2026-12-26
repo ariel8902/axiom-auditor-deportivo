@@ -404,8 +404,9 @@ def _simular_nba(
         base_pts_default,
     )
 
-    intel_loc = inteligencia.get("local") if isinstance(inteligencia.get("local"), dict) else {}
-    intel_vis = inteligencia.get("visita") if isinstance(inteligencia.get("visita"), dict) else {}
+    intel_dict = inteligencia if isinstance(inteligencia, dict) else {}
+    intel_loc = intel_dict.get("local") if isinstance(intel_dict.get("local"), dict) else {}
+    intel_vis = intel_dict.get("visita") if isinstance(intel_dict.get("visita"), dict) else {}
 
     loc_nombre = (datos_local.get("nombre") or datos_local.get("equipo") or intel_loc.get("nombre") or "").lower().strip()
     vis_nombre = (datos_visita.get("nombre") or datos_visita.get("equipo") or intel_vis.get("nombre") or "").lower().strip()
@@ -417,30 +418,39 @@ def _simular_nba(
     def _es_visita(s: str) -> bool:
         return "visita" in s or _contiene_token(s, vis_tokens)
 
-    # 1. Desactivado el doble castigo automático de bajas en Paso 1 (Pinnacle ya lo descuenta)
-    pen_ataque_loc, boost_rival_desde_loc, inc_loc = 0.0, 0.0, 0.0
-    pen_ataque_vis, boost_rival_desde_vis, inc_vis = 0.0, 0.0, 0.0
+    # 1. Penalización acotada de bajas desde inteligencia (sin duplicar anclaje de mercado)
+    pen_bajas_loc = max(0.0, min(6.0, _num_seguro(intel_dict.get("penalizacion_bajas_local_pts"), 0.0)))
+    pen_bajas_vis = max(0.0, min(6.0, _num_seguro(intel_dict.get("penalizacion_bajas_visita_pts"), 0.0)))
+    pen_ataque_loc = round(pen_bajas_loc / max(base_pts_default, 1.0), 4)
+    pen_ataque_vis = round(pen_bajas_vis / max(base_pts_default, 1.0), 4)
+    boost_rival_desde_loc = 0.0
+    boost_rival_desde_vis = 0.0
+    inc_loc = min(0.20, pen_ataque_loc * 1.5)
+    inc_vis = min(0.20, pen_ataque_vis * 1.5)
 
-    # 2. Base estadística pura (CORREGIDO: multiplicadores con *, no -)
-    pts_esp_loc = (
-        ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts)
-        * ajuste_ataque_local
-        * ajuste_defensa_visita
+    # 2. Base estadística pura (multiplicadores *, acotados para evitar explosión)
+    mult_atq_l = max(0.80, min(1.20, ajuste_ataque_local))
+    mult_def_v = max(0.80, min(1.20, ajuste_defensa_visita))
+    mult_atq_v = max(0.80, min(1.20, ajuste_ataque_visita))
+    mult_def_l = max(0.80, min(1.20, ajuste_defensa_local))
+
+    pts_esp_loc = max(
+        50.0,
+        ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts) * mult_atq_l * mult_def_v - pen_bajas_loc,
     )
-    pts_esp_vis = (
-        ((pf_vis + pc_loc) / 2.0 - ventaja_local_pts)
-        * ajuste_ataque_visita
-        * ajuste_defensa_local
+    pts_esp_vis = max(
+        50.0,
+        ((pf_vis + pc_loc) / 2.0 - ventaja_local_pts) * mult_atq_v * mult_def_l - pen_bajas_vis,
     )
 
     # 3. Anclaje 100% Pinnacle (si viene disponible desde The Odds API)
-    pin_total = _num_seguro(inteligencia.get("pinnacle_total"), 0.0) if isinstance(inteligencia, dict) else 0.0
+    pin_total = _num_seguro(intel_dict.get("pinnacle_total"), 0.0)
     if 120.0 < pin_total < 280.0:
-        pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
+        pin_spread = _num_seguro(intel_dict.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) >= 40.0:
             pin_spread = pts_esp_vis - pts_esp_loc
-        pts_esp_loc = ((pin_total - pin_spread) / 2.0) * ajuste_ataque_local * ajuste_defensa_visita
-        pts_esp_vis = ((pin_total + pin_spread) / 2.0) * ajuste_ataque_visita * ajuste_defensa_local
+        pts_esp_loc = max(50.0, ((pin_total - pin_spread) / 2.0) * mult_atq_l * mult_def_v)
+        pts_esp_vis = max(50.0, ((pin_total + pin_spread) / 2.0) * mult_atq_v * mult_def_l)
         avisos_datos.append(f"Anclado 100% a Pinnacle (Total={pin_total:.1f}, Spread_Loc={pin_spread:+.1f})")
 
     sigma_loc = sigma_base * (1.0 + inc_loc)
@@ -569,7 +579,7 @@ def _simular_nba(
         })
 
     meta = {
-        "motor": "EuroLiga_Normal_Bivariada_v2.4" if es_euro else "NBA_Normal_Bivariada_Pace_v2.4",
+        "motor": "EuroLiga_Normal_Bivariada_v2.5" if es_euro else "NBA_Normal_Bivariada_Pace_v2.5",
         "pts_esperados_local": round(pts_esp_loc, 1),
         "pts_esperados_visita": round(pts_esp_vis, 1),
         "total_proyectado": round(pts_esp_loc + pts_esp_vis, 1),
@@ -654,7 +664,6 @@ def _simular_futbol(
     if 0.8 <= pin_total <= 6.5:
         pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) < 4.5:
-            # pin_spread < 0 implica local favorito (ej. -0.5 => lambda_l > lambda_v)
             lambda_l = max(0.20, ((pin_total - pin_spread) / 2.0) * ajuste_ataque_local * ajuste_defensa_visita)
             lambda_v = max(0.20, ((pin_total + pin_spread) / 2.0) * ajuste_ataque_visita * ajuste_defensa_local)
             avisos_datos.append(f"Anclado 100% a Pinnacle Fútbol (Total={pin_total:.2f}, Spread_Loc={pin_spread:+.2f})")
@@ -747,7 +756,7 @@ def _simular_futbol(
         })
 
     meta = {
-        "motor": "Fútbol_Gamma_Poisson_Pinnacle_v2.4",
+        "motor": "Fútbol_Gamma_Poisson_Pinnacle_v2.5",
         "goles_esperados_local": round(lambda_l, 2),
         "goles_esperados_visita": round(lambda_v, 2),
         "goles_esperados_totales": round(lambda_l + lambda_v, 2),
