@@ -34,10 +34,6 @@ def normal_cdf(x: float, mu: float, sigma: float) -> float:
 
 
 def _tokens_unicos_equipos(loc_nombre: str, vis_nombre: str) -> Tuple[List[str], List[str]]:
-    """
-    Extrae tokens distintivos para cada equipo, eliminando palabras compartidas
-    (ej. 'los', 'angeles' en LA Lakers vs LA Clippers).
-    """
     loc_raw = {t for t in re.split(r"\W+", (loc_nombre or "").lower()) if len(t) >= 3}
     vis_raw = {t for t in re.split(r"\W+", (vis_nombre or "").lower()) if len(t) >= 3}
     stopwords = {"los", "las", "the", "new", "san", "club", "real", "city", "united", "estado", "de"}
@@ -48,7 +44,6 @@ def _tokens_unicos_equipos(loc_nombre: str, vis_nombre: str) -> Tuple[List[str],
 
 
 def _contiene_token(texto: str, tokens: List[str]) -> bool:
-    """Coincidencia por palabra completa (evita falsos positivos por substring)."""
     return any(re.search(rf"\b{re.escape(t)}\b", texto) for t in tokens)
 
 
@@ -63,7 +58,6 @@ def _num_seguro(valor: Any, default: float = 0.0) -> float:
 
 
 def clasificar_origen_bitacora(modo_activo: str) -> str:
-    """Etiqueta explícita para filtrar en Google Drive / Excel / Sheets."""
     m = (modo_activo or "").strip().lower()
     if "backtest" in m:
         return "AXIOM Backtest"
@@ -84,7 +78,6 @@ def construir_fila_bitacora(
     estado_veredicto: str,
     notas: str = "",
 ) -> Dict[str, Any]:
-    """Construye una fila homogénea para la bitácora en Google Drive con origen filtrable."""
     origen = clasificar_origen_bitacora(modo_activo)
     ev_num = _num_seguro(ev_pct, 0.0) if ev_pct not in ("", None) else ""
     return {
@@ -107,10 +100,6 @@ def evaluar_riesgo_cruzado_under(
     bajas_local: List[Any],
     bajas_visita: List[Any],
 ) -> Dict[str, Any]:
-    """
-    Evita falsos negativos en Under: solo dispara veto duro si hay baja defensiva ancla confirmada OUT.
-    Dudas/rotación se reportan como ADVERTENCIA sin anular el dictamen del auditor.
-    """
     ml = (mercado or "").lower()
     if not any(k in ml for k in ("menos de", "under")):
         return {"bloquear": False, "nivel": "OK", "motivo": ""}
@@ -161,11 +150,6 @@ def simular_partido_hibrido(
     ajuste_defensa_local: float = 1.0,
     ajuste_defensa_visita: float = 1.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Contrato: ajuste_ataque_* y ajuste_defensa_* son MULTIPLICADORES (1.0 = sin cambio).
-    - ajuste_defensa_local > 1.0 significa que el local concede más goles/puntos.
-    - ajuste_defensa_visita > 1.0 significa que la visita concede más goles/puntos.
-    """
     n_sim = max(1000, int(_num_seguro(n_simulaciones, 15000)))
     if es_baloncesto(competicion):
         return _simular_nba(
@@ -200,10 +184,6 @@ def _extraer_lineas_referencia_nba(
     loc_tokens: List[str] | None = None,
     vis_tokens: List[str] | None = None,
 ) -> Tuple[Any, Any]:
-    """
-    Detecta línea de total (mediana de líneas >120) y hándicap local desde las cuotas
-    usando tokens únicos del equipo local. Acepta líneas con o sin signo +/-.
-    """
     lineas_total: List[float] = []
     handicap_local = None
     loc_tokens = loc_tokens or []
@@ -235,12 +215,6 @@ def _extraer_lineas_referencia_nba(
 
 
 def _calcular_impacto_bajas_nba(bajas: List[Any]) -> Tuple[float, float, float]:
-    """
-    Calcula impacto de bajas NBA en tres vías:
-    - pen_ataque: descuento al ataque propio
-    - boost_rival: aumento a los puntos del rival (bajas defensivas)
-    - incertidumbre_extra: ensanchamiento de sigma por ausencia o duda clave
-    """
     pen_ataque = 0.0
     boost_rival = 0.0
     incertidumbre_extra = 0.0
@@ -323,7 +297,6 @@ def _buscar_cuota_opuesta_simple(
     eq_local: str = "",
     eq_visita: str = "",
 ) -> float | None:
-    """Devuelve la cuota contraria básica (ML, BTTS, Over/Under) para devigging si existe."""
     if not cuotas_betplay or not nombre_mercado:
         return None
     m = str(nombre_mercado).strip()
@@ -448,7 +421,7 @@ def _simular_nba(
     pen_ataque_loc, boost_rival_desde_loc, inc_loc = 0.0, 0.0, 0.0
     pen_ataque_vis, boost_rival_desde_vis, inc_vis = 0.0, 0.0, 0.0
 
-    # 2. Base estadística pura (respaldo si no hay línea de Pinnacle)
+    # 2. Base estadística pura (CORREGIDO: multiplicadores con *, no -)
     pts_esp_loc = (
         ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts)
         * ajuste_ataque_local
@@ -465,10 +438,9 @@ def _simular_nba(
     if 120.0 < pin_total < 280.0:
         pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) >= 40.0:
-            # Si no viene spread, conserva la diferencia relativa de tu base estadística
             pin_spread = pts_esp_vis - pts_esp_loc
-        pts_esp_loc = (pin_total - pin_spread) / 2.0
-        pts_esp_vis = (pin_total + pin_spread) / 2.0
+        pts_esp_loc = ((pin_total - pin_spread) / 2.0) * ajuste_ataque_local * ajuste_defensa_visita
+        pts_esp_vis = ((pin_total + pin_spread) / 2.0) * ajuste_ataque_visita * ajuste_defensa_local
         avisos_datos.append(f"Anclado 100% a Pinnacle (Total={pin_total:.1f}, Spread_Loc={pin_spread:+.1f})")
 
     sigma_loc = sigma_base * (1.0 + inc_loc)
@@ -586,7 +558,7 @@ def _simular_nba(
         })
 
     meta = {
-        "motor": "EuroLiga_Normal_Bivariada_v2.3" if es_euro else "NBA_Normal_Bivariada_Pace_v2.3",
+        "motor": "EuroLiga_Normal_Bivariada_v2.4" if es_euro else "NBA_Normal_Bivariada_Pace_v2.4",
         "pts_esperados_local": round(pts_esp_loc, 1),
         "pts_esperados_visita": round(pts_esp_vis, 1),
         "total_proyectado": round(pts_esp_loc + pts_esp_vis, 1),
@@ -619,6 +591,7 @@ def _simular_futbol(
     ajuste_defensa_visita: float = 1.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     rng = np.random.default_rng(42)
+    avisos_datos: List[str] = []
 
     gf_l = _num_seguro(
         datos_local.get("gf_prom")
@@ -664,6 +637,22 @@ def _simular_futbol(
         tipo_mercado="total",
         deporte="futbol",
     )
+
+    # Anclaje Pinnacle Top-Down para Fútbol (Poisson)
+    pin_total = _num_seguro(inteligencia.get("pinnacle_total"), 0.0) if isinstance(inteligencia, dict) else 0.0
+    if 0.8 <= pin_total <= 6.5:
+        pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
+        if abs(pin_spread) < 4.5:
+            # pin_spread < 0 implica local favorito (ej. -0.5 => lambda_l > lambda_v)
+            lambda_l = max(0.20, ((pin_total - pin_spread) / 2.0) * ajuste_ataque_local * ajuste_defensa_visita)
+            lambda_v = max(0.20, ((pin_total + pin_spread) / 2.0) * ajuste_ataque_visita * ajuste_defensa_local)
+            avisos_datos.append(f"Anclado 100% a Pinnacle Fútbol (Total={pin_total:.2f}, Spread_Loc={pin_spread:+.2f})")
+        else:
+            suma_base = max(0.20, lambda_l + lambda_v)
+            escala = pin_total / suma_base
+            lambda_l = max(0.20, lambda_l * escala)
+            lambda_v = max(0.20, lambda_v * escala)
+            avisos_datos.append(f"Total anclado a Pinnacle Fútbol (Total={pin_total:.2f})")
 
     forma_gamma = 14.0
     ritmo_l = rng.gamma(forma_gamma, lambda_l / forma_gamma, size=n_simulaciones)
@@ -747,13 +736,14 @@ def _simular_futbol(
         })
 
     meta = {
-        "motor": "Fútbol_Gamma_Poisson_70_30_v2.3",
+        "motor": "Fútbol_Gamma_Poisson_Pinnacle_v2.4",
         "goles_esperados_local": round(lambda_l, 2),
         "goles_esperados_visita": round(lambda_v, 2),
         "goles_esperados_totales": round(lambda_l + lambda_v, 2),
         "ajuste_defensa_loc_mult": round(ajuste_defensa_local, 4),
         "ajuste_defensa_vis_mult": round(ajuste_defensa_visita, 4),
         "factor_ritmo_instancia": 1.0,
+        "avisos_datos": avisos_datos,
     }
     return tabla, meta
 
@@ -794,10 +784,6 @@ def cargar_matriz(ruta_csv: str = "") -> pd.DataFrame:
 
 
 def ejecutar_simulacion_montecarlo(*args, **kwargs):
-    """
-    Wrapper único. Contrato explícito:
-    ajuste_ataque_* y ajuste_defensa_* SIEMPRE en PORCENTAJE (0.0 = sin cambio, -5.0 = -5%, tope ±15%).
-    """
     if kwargs:
         competicion = kwargs.get("competicion") or kwargs.get("liga") or ""
         datos_local = kwargs.get("datos_local") or kwargs.get("local") or {}
@@ -955,10 +941,6 @@ def evaluar_todos_los_mercados(
     *args,
     **kwargs,
 ):
-    """
-    Evalúa y calibra siempre desde Prob_Cruda_% (si existe) para evitar doble shrinkage.
-    Pasa eq_local y eq_visita a _buscar_cuota_flexible para mantener tokens únicos.
-    """
     cuotas_betplay = cuotas_betplay or {}
     movimientos = movimientos or {}
     deporte_norm = "nba" if es_baloncesto(deporte) else "futbol"
