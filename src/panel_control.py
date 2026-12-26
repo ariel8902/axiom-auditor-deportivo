@@ -1608,13 +1608,15 @@ with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matem√
         if _es_nba(comp_sel) and intel is not None:
             try:
                 consenso_pin = obtener_consenso_pinnacle_odds_api(comp_sel, eq_loc, eq_vis)
-                if isinstance(consenso_pin, dict):
-                    if consenso_pin.get("total_linea"):
-                        intel["pinnacle_total"] = float(consenso_pin["total_linea"])
-                    if consenso_pin.get("spread_local") is not None:
-                        intel["pinnacle_spread_local"] = float(consenso_pin["spread_local"])
-            except Exception:
-                pass
+                if isinstance(consenso_pin, dict) and consenso_pin.get("ok"):
+                    ou = consenso_pin.get("over_under") or {}
+                    hc = consenso_pin.get("handicap") or {}
+                    if ou.get("linea") is not None:
+                        intel["pinnacle_total"] = float(ou["linea"])
+                    if hc.get("linea_home") is not None:
+                        intel["pinnacle_spread_local"] = float(hc["linea_home"])
+            except Exception as e:
+                st.warning(f"No se pudo anclar a Pinnacle: {e}")
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
             aj_atq_loc = _a_float_seguro(intel.get("ajuste_ataque_local"), 0.0)
