@@ -46,7 +46,7 @@ from ingesta_deportiva import (
     LIGAS_SOPORTADAS,
     sincronizar_todas_las_ligas,
     obtener_inteligencia_completa_partido,
-    obtener_consenso_pinnacle,
+    obtener_consenso_pinnacle_odds_api,
     calcular_proyeccion_equilibrada_sombra,
 )
 from nucleo_montecarlo import (
@@ -90,72 +90,15 @@ def _norm_tokens_equipo(nombre: str) -> set[str]:
     return {t for t in s.split() if len(t) >= 3}
 
 
-def _resolver_game_id_apisports(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str) -> str | None:
-    """
-    Resuelve el game_id de API-Sports para NBA (league=12) o Euroliga (league=120)
-    usando caché por (league_id, fecha) en st.session_state (1 llamada por jornada).
-    """
-    api_key = os.getenv("API_SPORTS_KEY", "").strip()
-    if not api_key:
-        return None
-
+def _es_nba(competicion: str) -> bool:
     comp_low = str(competicion or "").lower()
-    if "nba" in comp_low:
-        league_id = "12"
-    elif "euroliga" in comp_low or "euroleague" in comp_low:
-        league_id = "120"
-    else:
-        return None
-
-    cache_games = st.session_state.setdefault("cache_games_apisports", {})
-    cache_key = f"{league_id}|{fecha_str}"
-    juegos = cache_games.get(cache_key)
-
-    if juegos is None:
-        juegos = []
-        try:
-            r = requests.get(
-                "https://v1.basketball.api-sports.io/games",
-                params={"league": league_id, "date": fecha_str},
-                headers={"x-apisports-key": api_key},
-                timeout=10,
-            )
-            if r.status_code == 200:
-                juegos = r.json().get("response") or []
-        except Exception:
-            juegos = []
-        cache_games[cache_key] = juegos
-
-    if not juegos:
-        return None
-
-    tk_loc = _norm_tokens_equipo(eq_loc)
-    tk_vis = _norm_tokens_equipo(eq_vis)
-    mejor_id = None
-    mejor_score = 0
-
-    for j in juegos:
-        teams = j.get("teams") or {}
-        home_nom = (teams.get("home") or {}).get("name", "")
-        away_nom = (teams.get("away") or {}).get("name", "")
-        tk_h = _norm_tokens_equipo(home_nom)
-        tk_a = _norm_tokens_equipo(away_nom)
-
-        sc_loc = len(tk_loc & tk_h)
-        sc_vis = len(tk_vis & tk_a)
-        if sc_loc >= 1 and sc_vis >= 1:
-            score = sc_loc + sc_vis
-            if score > mejor_score:
-                mejor_score = score
-                mejor_id = str(j.get("id", "")).strip()
-
-    return mejor_id or None
+    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb"))
 
 
-def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str, meta: dict, clave_parte_fecha: str) -> None:
-    """Muestra la referencia de Pinnacle (v2.5 modo sombra) sin alterar los filtros de v2.4."""
+def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str, meta: dict, clave_parte_fecha: str) -> dict | None:
+    """Muestra la referencia de Pinnacle desde The Odds API y devuelve el dict de sombra."""
     if not _es_nba(competicion):
-        return
+        return None
 
     sombra_map = st.session_state.setdefault("sombra_pinnacle_map", {})
     sombra = sombra_map.get(clave_parte_fecha)
@@ -171,27 +114,30 @@ def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, f
             pts_vis = (total_ax - margen_ax) / 2.0
 
         if pts_loc is None or pts_vis is None:
-            return
+            return None
 
-        game_id = _resolver_game_id_apisports(competicion, eq_loc, eq_vis, fecha_str)
-        consenso = obtener_consenso_pinnacle(game_id) if game_id else {"ok": False, "motivo": "game_id_no_encontrado"}
+        consenso = obtener_consenso_pinnacle_odds_api(
+            competicion=competicion,
+            equipo_local=eq_loc,
+            equipo_visita=eq_vis,
+        )
         sombra = calcular_proyeccion_equilibrada_sombra(
             axiom_local=pts_loc,
             axiom_visita=pts_vis,
             consenso_pinnacle=consenso,
             competicion=competicion,
         )
-        sombra["game_id_apisports"] = game_id
+        sombra["game_id_odds_api"] = consenso.get("game_id") if isinstance(consenso, dict) else None
+        sombra["motivo_error"] = consenso.get("motivo") if isinstance(consenso, dict) else None
         sombra_map[clave_parte_fecha] = sombra
 
-    with st.expander("👁️ Referencia de Mercado Pinnacle (v2.5 Modo Sombra — No altera filtros v2.4)", expanded=True):
+    with st.expander("👁️ Referencia de Mercado Pinnacle (The Odds API — Live)", expanded=True):
         if not sombra.get("ok"):
-            st.caption("Sin consenso de mercado disponible para este partido (AXIOM v2.4 opera al 100%).")
-            return
+            motivo = sombra.get("motivo_error") or "sin_datos"
+            st.error(f"⛔ Sin consenso de Pinnacle en The Odds API (`{motivo}`). El Paso 2 queda bloqueado para evitar operar a ciegas.")
+            return sombra
 
-        fuente_txt = sombra.get("fuente") or "Mercado"
-        if sombra.get("es_fallback_bet365"):
-            fuente_txt += " (fallback)"
+        fuente_txt = sombra.get("fuente") or "Pinnacle"
 
         c_s1, c_s2, c_s3, c_s4 = st.columns(4)
         c_s1.metric("AXIOM pura (Total)", f"{sombra['axiom_total']:.1f} pts")
@@ -227,13 +173,9 @@ def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, f
             f"Reconstrucción coherente (sombra): **{eq_loc} {sombra['equilibrada_local']:.1f}** vs "
             f"**{eq_vis} {sombra['equilibrada_visita']:.1f}** | "
             f"Captura UTC: `{sombra.get('timestamp_captura') or 'N/D'}` | "
-            f"game_id API-Sports: `{sombra.get('game_id_apisports') or 'N/D'}`"
+            f"event_id Odds API: `{sombra.get('game_id_odds_api') or 'N/D'}`"
         )
-
-
-def _es_nba(competicion: str) -> bool:
-    comp_low = str(competicion or "").lower()
-    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb"))
+    return sombra
 
 
 def _es_mercado_over(mercado: str) -> bool:
@@ -1398,10 +1340,18 @@ resim_atq_vis = 0.0
 resim_def_vis = 0.0
 ejecutar_auditoria = False
 
+sombra_actual = st.session_state.get("sombra_pinnacle_map", {}).get(clave_parte_fecha)
+falta_pinnacle_nba = _es_nba(comp_sel) and (not sombra_actual or not sombra_actual.get("ok"))
+
 if not filtro_res:
     st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático frente a Pinnacle.")
 elif not picks_candidatos_activos:
     st.caption("Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en el modo activo.")
+elif falta_pinnacle_nba:
+    st.error(
+        "⛔ **CANDADO PINNACLE ACTIVO:** No hay línea real de Pinnacle en The Odds API para este partido. "
+        "Paso 2 bloqueado para no emitir veredictos a ciegas ni contaminar la bitácora."
+    )
 else:
     st.caption(
         "Las bajas conocidas ya están descontadas en Pinnacle. "
