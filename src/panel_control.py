@@ -1,70 +1,14 @@
-import csv
 from datetime import datetime, timezone, timedelta
 import json
 import os
 from pathlib import Path
 import re
-import time
 import unicodedata
 import pandas as pd
 import requests
 import streamlit as st
 
 ZONA_CO = timezone(timedelta(hours=-5))
-ARCHIVO_BITACORA_SOMBRA = Path(__file__).resolve().parent.parent / "datos" / "bitacora_sombra_pinnacle.csv"
-
-COLUMNAS_BITACORA_SOMBRA = [
-    "timestamp_registro_utc",
-    "fecha_partido_cot",
-    "liga",
-    "equipo_local",
-    "equipo_visita",
-    "game_id_apisports",
-    "fuente_mercado",
-    "es_fallback_bet365",
-    "timestamp_captura_utc",
-    "hubo_resimulacion",
-    "axiom_local_puro",
-    "axiom_visita_puro",
-    "axiom_total_puro",
-    "axiom_margen_local_puro",
-    "pinnacle_linea_total",
-    "pinnacle_cuota_over",
-    "pinnacle_cuota_under",
-    "prob_sin_vig_over",
-    "prob_sin_vig_under",
-    "vig_total",
-    "mercado_media_total_estimada",
-    "delta_total",
-    "estado_total",
-    "w_total_aplicado",
-    "ajuste_total",
-    "equilibrada_total_sombra",
-    "pinnacle_linea_home",
-    "pinnacle_cuota_home_ah",
-    "pinnacle_cuota_away_ah",
-    "prob_sin_vig_home_ah",
-    "prob_sin_vig_away_ah",
-    "vig_handicap",
-    "pinnacle_linea_margen_local",
-    "mercado_media_margen_estimada",
-    "delta_margen",
-    "estado_margen",
-    "w_margen_aplicado",
-    "ajuste_margen",
-    "equilibrada_margen_local_sombra",
-    "equilibrada_local_sombra",
-    "equilibrada_visita_sombra",
-    "sigma_total",
-    "sigma_margen",
-    "alerta_auditoria",
-    "motivo_sin_consenso",
-    "dictamen_final",
-    "total_real",
-    "margen_local_real",
-    "pinnacle_linea_cierre_total",
-    "pinnacle_linea_cierre_home",
-]
 
 
 def _cargar_env_local() -> None:
@@ -103,9 +47,7 @@ from ingesta_deportiva import (
     sincronizar_todas_las_ligas,
     obtener_inteligencia_completa_partido,
     obtener_consenso_pinnacle,
-    obtener_consenso_pinnacle_odds_api,
     calcular_proyeccion_equilibrada_sombra,
-    _obtener_api_sports_key,
 )
 from nucleo_montecarlo import (
     cargar_matriz,
@@ -148,29 +90,12 @@ def _norm_tokens_equipo(nombre: str) -> set[str]:
     return {t for t in s.split() if len(t) >= 3}
 
 
-def _token_apodo_equipo(nombre: str) -> str:
-    """Devuelve el último token distintivo (apodo) normalizado, ej. 'lakers', 'clippers', 'suns'."""
-    s = unicodedata.normalize("NFKD", str(nombre or "").lower())
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"[^a-z0-9\s]", " ", s)
-    tokens = [t for t in s.split() if len(t) >= 3]
-    return tokens[-1] if tokens else ""
-
-
-def _resolver_game_id_apisports(
-    competicion: str,
-    eq_loc: str,
-    eq_vis: str,
-    fecha_str: str,
-    ttl_ok_seg: int = 21600,
-    ttl_error_seg: int = 120,
-) -> str | None:
+def _resolver_game_id_apisports(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str) -> str | None:
     """
-    Resuelve el game_id de API-Sports en ventana de 3 fechas (ayer, hoy, mañana)
-    para cubrir desfase UTC vs. COT. Exige coincidencia del apodo (último token)
-    y desempata por cercanía temporal al mediodía COT de `fecha_base`.
+    Resuelve el game_id de API-Sports para NBA (league=12) o Euroliga (league=120)
+    usando caché por (league_id, fecha) en st.session_state (1 llamada por jornada).
     """
-    api_key = _obtener_api_sports_key()
+    api_key = os.getenv("API_SPORTS_KEY", "").strip()
     if not api_key:
         return None
 
@@ -182,298 +107,52 @@ def _resolver_game_id_apisports(
     else:
         return None
 
-    try:
-        fecha_base = datetime.strptime(fecha_str, "%Y-%m-%d").date()
-    except ValueError:
-        fecha_base = datetime.now(ZONA_CO).date()
-
-    ancla = datetime(fecha_base.year, fecha_base.month, fecha_base.day, 12, 0, tzinfo=ZONA_CO).timestamp()
-
-    fechas_ventana = [
-        (fecha_base + timedelta(days=d)).strftime("%Y-%m-%d")
-        for d in (-1, 0, 1)
-    ]
-
     cache_games = st.session_state.setdefault("cache_games_apisports", {})
-    ahora = time.time()
-    juegos_ventana: list[dict] = []
-    ids_vistos: set[str] = set()
+    cache_key = f"{league_id}|{fecha_str}"
+    juegos = cache_games.get(cache_key)
 
-    for f_txt in fechas_ventana:
-        cache_key = f"{league_id}|{f_txt}"
-        entry = cache_games.get(cache_key)
-        juegos_dia = None
+    if juegos is None:
+        juegos = []
+        try:
+            r = requests.get(
+                "https://v1.basketball.api-sports.io/games",
+                params={"league": league_id, "date": fecha_str},
+                headers={"x-apisports-key": api_key},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                juegos = r.json().get("response") or []
+        except Exception:
+            juegos = []
+        cache_games[cache_key] = juegos
 
-        if isinstance(entry, dict) and "_ts" in entry:
-            ttl_activo = ttl_ok_seg if entry.get("ok") else ttl_error_seg
-            if (ahora - entry["_ts"]) < ttl_activo:
-                juegos_dia = entry.get("juegos") or []
-
-        if juegos_dia is None:
-            ok_req = False
-            juegos_dia = []
-            try:
-                r = requests.get(
-                    "https://v1.basketball.api-sports.io/games",
-                    params={"league": league_id, "date": f_txt},
-                    headers={"x-apisports-key": api_key},
-                    timeout=10,
-                )
-                if r.status_code == 200:
-                    juegos_dia = r.json().get("response") or []
-                    ok_req = True
-            except Exception:
-                juegos_dia = []
-                ok_req = False
-            cache_games[cache_key] = {"_ts": ahora, "ok": ok_req and bool(juegos_dia), "juegos": juegos_dia}
-
-        for j in juegos_dia:
-            jid = str(j.get("id", "")).strip()
-            if jid and jid not in ids_vistos:
-                ids_vistos.add(jid)
-                juegos_ventana.append(j)
-
-    if not juegos_ventana:
+    if not juegos:
         return None
 
-    apodo_loc = _token_apodo_equipo(eq_loc)
-    apodo_vis = _token_apodo_equipo(eq_vis)
     tk_loc = _norm_tokens_equipo(eq_loc)
     tk_vis = _norm_tokens_equipo(eq_vis)
-    if not apodo_loc or not apodo_vis:
-        return None
+    mejor_id = None
+    mejor_score = 0
 
-    candidatos: list[tuple[int, float, str]] = []
-    for j in juegos_ventana:
+    for j in juegos:
         teams = j.get("teams") or {}
         home_nom = (teams.get("home") or {}).get("name", "")
         away_nom = (teams.get("away") or {}).get("name", "")
+        tk_h = _norm_tokens_equipo(home_nom)
+        tk_a = _norm_tokens_equipo(away_nom)
 
-        apodo_h = _token_apodo_equipo(home_nom)
-        apodo_a = _token_apodo_equipo(away_nom)
+        sc_loc = len(tk_loc & tk_h)
+        sc_vis = len(tk_vis & tk_a)
+        if sc_loc >= 1 and sc_vis >= 1:
+            score = sc_loc + sc_vis
+            if score > mejor_score:
+                mejor_score = score
+                mejor_id = str(j.get("id", "")).strip()
 
-        if apodo_loc == apodo_h and apodo_vis == apodo_a:
-            tk_h = _norm_tokens_equipo(home_nom)
-            tk_a = _norm_tokens_equipo(away_nom)
-            score = len(tk_loc & tk_h) + len(tk_vis & tk_a)
-            ts_juego = _a_float_seguro(j.get("timestamp"))
-            diff_ts = abs(ts_juego - ancla) if ts_juego is not None else float("inf")
-            candidatos.append((score, -diff_ts, str(j.get("id", "")).strip()))
-
-    if not candidatos:
-        return None
-
-    candidatos.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    if len(candidatos) > 1 and candidatos[0][0] == candidatos[1][0] and candidatos[0][1] == candidatos[1][1]:
-        return None
-    return candidatos[0][2]
+    return mejor_id or None
 
 
-def _calcular_sombra_desde_meta(
-    competicion: str,
-    eq_loc: str,
-    eq_vis: str,
-    fecha_str: str,
-    meta: dict,
-) -> dict | None:
-    """Calcula la proyección en sombra desde `meta`, aplana el consenso y no inventa margen 0.0."""
-    if not _es_nba(competicion) or not isinstance(meta, dict):
-        return None
-
-    total_ax = _a_float_seguro(meta.get("total_proyectado"))
-    pts_loc = _a_float_seguro(meta.get("pts_local", meta.get("local_proyectado")))
-    pts_vis = _a_float_seguro(meta.get("pts_visita", meta.get("visita_proyectado")))
-    margen_ax = _a_float_seguro(meta.get("margen_local", meta.get("spread_local")))
-
-    tiene_margen_real = (pts_loc is not None and pts_vis is not None) or (margen_ax is not None)
-    if pts_loc is None or pts_vis is None:
-        if total_ax is None:
-            return None
-        m_ref = margen_ax if margen_ax is not None else 0.0
-        pts_loc = (total_ax + m_ref) / 2.0
-        pts_vis = (total_ax - m_ref) / 2.0
-
-    # Primario: The Odds API (temporada 2026-2027 en vivo, cuotas Pinnacle)
-    consenso = obtener_consenso_pinnacle_odds_api(competicion, eq_loc, eq_vis)
-    game_id = str(consenso.get("game_id") or "") if consenso.get("ok") else None
-
-    # Respaldo: API-Sports solo si The Odds API no encontró el partido
-    if not consenso.get("ok"):
-        gid_ap = _resolver_game_id_apisports(competicion, eq_loc, eq_vis, fecha_str)
-        if gid_ap:
-            consenso_ap = obtener_consenso_pinnacle(gid_ap)
-            if consenso_ap.get("ok"):
-                consenso = consenso_ap
-                game_id = gid_ap
-
-    sombra = calcular_proyeccion_equilibrada_sombra(
-        axiom_local=pts_loc,
-        axiom_visita=pts_vis,
-        consenso_pinnacle=consenso,
-        competicion=competicion,
-    )
-
-    # Guardar valores puros originales de AXIOM (evita reconstrucciones frágiles)
-    sombra["axiom_local_puro"] = round(float(pts_loc), 2) if tiene_margen_real else None
-    sombra["axiom_visita_puro"] = round(float(pts_vis), 2) if tiene_margen_real else None
-
-    # Aplanado de trazabilidad y datos crudos del consenso para la bitácora
-    ou = consenso.get("over_under") or {}
-    ah = consenso.get("handicap") or {}
-    sombra["game_id_apisports"] = game_id
-    sombra["es_fallback_bet365"] = bool(consenso.get("es_fallback_bet365", sombra.get("es_fallback_bet365", False)))
-    sombra["timestamp_captura"] = consenso.get("timestamp_captura") or sombra.get("timestamp_captura")
-    sombra["pinnacle_cuota_over"] = ou.get("over")
-    sombra["pinnacle_cuota_under"] = ou.get("under")
-    sombra["prob_sin_vig_over"] = ou.get("prob_sin_vig_over")
-    sombra["prob_sin_vig_under"] = ou.get("prob_sin_vig_under")
-    sombra["vig_total"] = ou.get("vig")
-    sombra["pinnacle_linea_home"] = ah.get("linea_home")
-    sombra["pinnacle_cuota_home_ah"] = ah.get("home")
-    sombra["pinnacle_cuota_away_ah"] = ah.get("away")
-    sombra["prob_sin_vig_home_ah"] = ah.get("prob_sin_vig_home")
-    sombra["prob_sin_vig_away_ah"] = ah.get("prob_sin_vig_away")
-    sombra["vig_handicap"] = ah.get("vig")
-    sombra["motivo_sin_consenso"] = consenso.get("motivo") if not consenso.get("ok") else None
-
-    # Si no hubo margen real del modelo, anular toda la reconstrucción dependiente del margen
-    if not tiene_margen_real:
-        sombra["axiom_margen_local"] = None
-        sombra["mercado_media_margen_estimada"] = None
-        sombra["estado_margen"] = "SIN_MARGEN_MODELO"
-        sombra["ajuste_margen"] = 0.0
-        sombra["delta_margen"] = None
-        sombra["equilibrada_margen_local"] = None
-        sombra["equilibrada_local"] = None
-        sombra["equilibrada_visita"] = None
-
-    return sombra
-
-
-def _registrar_fila_bitacora_sombra_csv(
-    competicion: str,
-    eq_loc: str,
-    eq_vis: str,
-    fecha_partido_cot: str,
-    sombra: dict | None,
-    hubo_resimulacion: bool,
-    dictamen_final: str,
-) -> tuple[bool, str]:
-    """
-    Registra una fila en datos/bitacora_sombra_pinnacle.csv (separador ';')
-    solo en el Paso 3, con deduplicación tanto con consenso como sin consenso.
-    """
-    if not sombra or not isinstance(sombra, dict):
-        return False, "Sin objeto sombra para registrar."
-
-    ARCHIVO_BITACORA_SOMBRA.parent.mkdir(parents=True, exist_ok=True)
-    gid = str(sombra.get("game_id_apisports") or "")
-    ts_cap = str(sombra.get("timestamp_captura") or "")
-    ax_tot = str(sombra.get("axiom_total") or "")
-    motivo_sc = str(sombra.get("motivo_sin_consenso") or "")
-
-    if gid or ts_cap:
-        clave_nueva = (gid, ts_cap, ax_tot)
-    else:
-        clave_nueva = (fecha_partido_cot, eq_loc, eq_vis, ax_tot, motivo_sc)
-
-    archivo_existe = ARCHIVO_BITACORA_SOMBRA.exists() and ARCHIVO_BITACORA_SOMBRA.stat().st_size > 0
-    if archivo_existe:
-        try:
-            with ARCHIVO_BITACORA_SOMBRA.open("r", encoding="utf-8-sig", newline="") as f:
-                reader = csv.DictReader(f, delimiter=";")
-                if reader.fieldnames != COLUMNAS_BITACORA_SOMBRA:
-                    return False, "Encabezado de bitacora_sombra_pinnacle.csv no coincide; no se escribió fila."
-                for row in reader:
-                    r_gid = str(row.get("game_id_apisports") or "")
-                    r_ts = str(row.get("timestamp_captura_utc") or "")
-                    r_tot = str(row.get("axiom_total_puro") or "")
-                    if r_gid or r_ts:
-                        clave_existente = (r_gid, r_ts, r_tot)
-                    else:
-                        clave_existente = (
-                            str(row.get("fecha_partido_cot") or ""),
-                            str(row.get("equipo_local") or ""),
-                            str(row.get("equipo_visita") or ""),
-                            r_tot,
-                            str(row.get("motivo_sin_consenso") or ""),
-                        )
-                    if clave_existente == clave_nueva:
-                        return False, "Duplicado omitido en bitácora sombra."
-        except Exception as exc:
-            return False, f"Error leyendo bitácora sombra: {exc}"
-
-    fila = {
-        "timestamp_registro_utc": datetime.now(timezone.utc).isoformat(),
-        "fecha_partido_cot": fecha_partido_cot,
-        "liga": competicion,
-        "equipo_local": eq_loc,
-        "equipo_visita": eq_vis,
-        "game_id_apisports": gid,
-        "fuente_mercado": sombra.get("fuente") or "",
-        "es_fallback_bet365": bool(sombra.get("es_fallback_bet365", False)) if sombra.get("ok") else "",
-        "timestamp_captura_utc": ts_cap,
-        "hubo_resimulacion": bool(hubo_resimulacion),
-        "axiom_local_puro": sombra.get("axiom_local_puro") if sombra.get("axiom_local_puro") is not None else "",
-        "axiom_visita_puro": sombra.get("axiom_visita_puro") if sombra.get("axiom_visita_puro") is not None else "",
-        "axiom_total_puro": sombra.get("axiom_total") if sombra.get("axiom_total") is not None else "",
-        "axiom_margen_local_puro": sombra.get("axiom_margen_local") if sombra.get("axiom_margen_local") is not None else "",
-        "pinnacle_linea_total": sombra.get("pinnacle_linea_total") if sombra.get("pinnacle_linea_total") is not None else "",
-        "pinnacle_cuota_over": sombra.get("pinnacle_cuota_over") if sombra.get("pinnacle_cuota_over") is not None else "",
-        "pinnacle_cuota_under": sombra.get("pinnacle_cuota_under") if sombra.get("pinnacle_cuota_under") is not None else "",
-        "prob_sin_vig_over": sombra.get("prob_sin_vig_over") if sombra.get("prob_sin_vig_over") is not None else "",
-        "prob_sin_vig_under": sombra.get("prob_sin_vig_under") if sombra.get("prob_sin_vig_under") is not None else "",
-        "vig_total": sombra.get("vig_total") if sombra.get("vig_total") is not None else "",
-        "mercado_media_total_estimada": sombra.get("mercado_media_total_estimada") if sombra.get("mercado_media_total_estimada") is not None else "",
-        "delta_total": sombra.get("delta_total") if sombra.get("delta_total") is not None else "",
-        "estado_total": sombra.get("estado_total") or "",
-        "w_total_aplicado": sombra.get("w_total_aplicado") if sombra.get("w_total_aplicado") is not None else "",
-        "ajuste_total": sombra.get("ajuste_total") if sombra.get("ajuste_total") is not None else "",
-        "equilibrada_total_sombra": sombra.get("equilibrada_total") if sombra.get("equilibrada_total") is not None else "",
-        "pinnacle_linea_home": sombra.get("pinnacle_linea_home") if sombra.get("pinnacle_linea_home") is not None else "",
-        "pinnacle_cuota_home_ah": sombra.get("pinnacle_cuota_home_ah") if sombra.get("pinnacle_cuota_home_ah") is not None else "",
-        "pinnacle_cuota_away_ah": sombra.get("pinnacle_cuota_away_ah") if sombra.get("pinnacle_cuota_away_ah") is not None else "",
-        "prob_sin_vig_home_ah": sombra.get("prob_sin_vig_home_ah") if sombra.get("prob_sin_vig_home_ah") is not None else "",
-        "prob_sin_vig_away_ah": sombra.get("prob_sin_vig_away_ah") if sombra.get("prob_sin_vig_away_ah") is not None else "",
-        "vig_handicap": sombra.get("vig_handicap") if sombra.get("vig_handicap") is not None else "",
-        "pinnacle_linea_margen_local": sombra.get("pinnacle_linea_margen_local") if sombra.get("pinnacle_linea_margen_local") is not None else "",
-        "mercado_media_margen_estimada": sombra.get("mercado_media_margen_estimada") if sombra.get("mercado_media_margen_estimada") is not None else "",
-        "delta_margen": sombra.get("delta_margen") if sombra.get("delta_margen") is not None else "",
-        "estado_margen": sombra.get("estado_margen") or "",
-        "w_margen_aplicado": sombra.get("w_margen_aplicado") if sombra.get("w_margen_aplicado") is not None else "",
-        "ajuste_margen": sombra.get("ajuste_margen") if sombra.get("ajuste_margen") is not None else "",
-        "equilibrada_margen_local_sombra": sombra.get("equilibrada_margen_local") if sombra.get("equilibrada_margen_local") is not None else "",
-        "equilibrada_local_sombra": sombra.get("equilibrada_local") if sombra.get("equilibrada_local") is not None else "",
-        "equilibrada_visita_sombra": sombra.get("equilibrada_visita") if sombra.get("equilibrada_visita") is not None else "",
-        "sigma_total": sombra.get("sigma_total") if sombra.get("sigma_total") is not None else "",
-        "sigma_margen": sombra.get("sigma_margen") if sombra.get("sigma_margen") is not None else "",
-        "alerta_auditoria": bool(sombra.get("alerta_auditoria", False)),
-        "motivo_sin_consenso": motivo_sc,
-        "dictamen_final": dictamen_final,
-        "total_real": "",
-        "margen_local_real": "",
-        "pinnacle_linea_cierre_total": "",
-        "pinnacle_linea_cierre_home": "",
-    }
-
-    with ARCHIVO_BITACORA_SOMBRA.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNAS_BITACORA_SOMBRA, delimiter=";")
-        if not archivo_existe:
-            writer.writeheader()
-        writer.writerow(fila)
-
-    return True, "Registrado en bitacora_sombra_pinnacle.csv"
-
-
-def _render_bloque_sombra_pinnacle(
-    competicion: str,
-    eq_loc: str,
-    eq_vis: str,
-    fecha_str: str,
-    meta: dict,
-    clave_parte_fecha: str,
-    forzar_recalculo: bool = False,
-) -> None:
+def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str, meta: dict, clave_parte_fecha: str) -> None:
     """Muestra la referencia de Pinnacle (v2.5 modo sombra) sin alterar los filtros de v2.4."""
     if not _es_nba(competicion):
         return
@@ -481,10 +160,28 @@ def _render_bloque_sombra_pinnacle(
     sombra_map = st.session_state.setdefault("sombra_pinnacle_map", {})
     sombra = sombra_map.get(clave_parte_fecha)
 
-    if forzar_recalculo or sombra is None or not sombra.get("ok"):
-        sombra = _calcular_sombra_desde_meta(competicion, eq_loc, eq_vis, fecha_str, meta)
-        if sombra is None:
+    if sombra is None:
+        total_ax = _a_float_seguro(meta.get("total_proyectado"))
+        pts_loc = _a_float_seguro(meta.get("pts_local", meta.get("local_proyectado")))
+        pts_vis = _a_float_seguro(meta.get("pts_visita", meta.get("visita_proyectado")))
+
+        if (pts_loc is None or pts_vis is None) and total_ax is not None:
+            margen_ax = _a_float_seguro(meta.get("margen_local", meta.get("spread_local")), 0.0)
+            pts_loc = (total_ax + margen_ax) / 2.0
+            pts_vis = (total_ax - margen_ax) / 2.0
+
+        if pts_loc is None or pts_vis is None:
             return
+
+        game_id = _resolver_game_id_apisports(competicion, eq_loc, eq_vis, fecha_str)
+        consenso = obtener_consenso_pinnacle(game_id) if game_id else {"ok": False, "motivo": "game_id_no_encontrado"}
+        sombra = calcular_proyeccion_equilibrada_sombra(
+            axiom_local=pts_loc,
+            axiom_visita=pts_vis,
+            consenso_pinnacle=consenso,
+            competicion=competicion,
+        )
+        sombra["game_id_apisports"] = game_id
         sombra_map[clave_parte_fecha] = sombra
 
     with st.expander("👁️ Referencia de Mercado Pinnacle (v2.5 Modo Sombra — No altera filtros v2.4)", expanded=True):
@@ -511,11 +208,10 @@ def _render_bloque_sombra_pinnacle(
             f"{sombra['equilibrada_total']:.1f} pts",
             delta=f"{sombra['ajuste_total']:+.1f} pts ({sombra['estado_total']})",
         )
-        eq_m = sombra.get("equilibrada_margen_local")
         med_m = sombra.get("mercado_media_margen_estimada")
         c_s4.metric(
             "Margen Local (Sombra)",
-            f"{eq_m:+.1f}" if eq_m is not None else "N/D",
+            f"{sombra['equilibrada_margen_local']:+.1f}",
             delta=f"{fuente_txt}: {med_m:+.1f} ({sombra['estado_margen']})" if med_m is not None else sombra["estado_margen"],
             delta_color="off",
         )
@@ -527,11 +223,9 @@ def _render_bloque_sombra_pinnacle(
                 "Auditar posible baja no modelada o error de ingesta."
             )
 
-        eq_loc_txt = f"{sombra['equilibrada_local']:.1f}" if sombra.get("equilibrada_local") is not None else "N/D"
-        eq_vis_txt = f"{sombra['equilibrada_visita']:.1f}" if sombra.get("equilibrada_visita") is not None else "N/D"
         st.caption(
-            f"Reconstrucción coherente (sombra): **{eq_loc} {eq_loc_txt}** vs "
-            f"**{eq_vis} {eq_vis_txt}** | "
+            f"Reconstrucción coherente (sombra): **{eq_loc} {sombra['equilibrada_local']:.1f}** vs "
+            f"**{eq_vis} {sombra['equilibrada_visita']:.1f}** | "
             f"Captura UTC: `{sombra.get('timestamp_captura') or 'N/D'}` | "
             f"game_id API-Sports: `{sombra.get('game_id_apisports') or 'N/D'}`"
         )
@@ -1378,17 +1072,17 @@ def _enriquecer_tabla_con_kelly(
     es_b2i = "AXIOM_Quant" in str(modo_perfil)
 
     if es_b2i:
-        cuota_minima = 1.60
+        cuota_minima = 1.65
         cuota_maxima = 999.0
         prob_minima = 52.0
-        ev_minimo = 2.0
-        ev_maximo = 18.0
+        ev_minimo = 1.5
+        ev_maximo = 20.0
         div_maxima = 20.0
     else:
         cuota_minima = 1.45 if es_nba else 1.50
         cuota_maxima = 999.0
-        prob_minima = 55.0
-        ev_minimo = 1.5
+        prob_minima = 55.0 if es_nba else 52.0
+        ev_minimo = 2.0
         ev_maximo = 20.0
         div_maxima = 25.0
 
@@ -1454,14 +1148,13 @@ def _enriquecer_tabla_con_kelly(
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
         else:
-            op_ev = ">="
             if apto_filtro:
                 motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
             else:
                 rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
                 motivo_rechazo = (
                     f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, "
-                    f"EV{op_ev}{ev_minimo}% y <={ev_maximo}%, Div<={div_maxima})"
+                    f"EV>={ev_minimo}% y <={ev_maximo}%, Div<={div_maxima})"
                 )
             fila_out["stake"] = {
                 "ejecutable": False,
@@ -1507,7 +1200,7 @@ with st.sidebar:
         value=100000,
         step=10000,
     )
-    st.caption("AXIOM v2.4 | Anclado a Pinnacle | Bitácora: máx 1 pick/partido (Prob>=55%, EV 1.5-20%, Fútbol >=1.50 | NBA >=1.45 sin techo).")
+    st.caption("AXIOM v2.4 Pinnacle | Bitácora: NBA >=55%, Fútbol >=52%, EV 2%-20%, sin techo de cuota.")
 
     st.divider()
     modo_perfil = st.radio(
@@ -1518,11 +1211,11 @@ with st.sidebar:
     )
     if "AXIOM_Quant" in modo_perfil:
         st.caption(
-            "Pinnacle/Bet2Invest: Cuota>=1.60 | Prob>=52.0% | 2.0%<=EV<=18.0% | Div<=20 pts | "
-            "Máx 2 picks indep. en NBA / 1 en Fútbol (Se registra en Google Sheets etiquetado como AXIOM Quant)."
+            "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=52% | 1.5%<=EV<=20.0% | Div<=20 pts | "
+            "Máx 2 picks indep. en NBA / 1 en Fútbol."
         )
     else:
-        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA >=1.45 (sin techo ni bloqueo Over) | Prob>=55.0% | EV 1.5-20.0% | Máx 1 pick/partido | Stake redondeado a $500.")
+        st.caption("Bitácora BetPlay: Fútbol >=1.50 (52%) | NBA >=1.45 (55%) | EV 2.0%-20.0% | Stake redondeado a $500.")
 
     st.divider()
     st.header("Base de Datos ESPN")
@@ -1573,17 +1266,17 @@ clave_parte_fecha = f"{clave_partido}|{fecha_partido_txt}"
 # ==============================================================================
 st.divider()
 st.subheader("1️⃣ Filtro Cuantitativo Rápido (Cuotas BetPlay + Monte Carlo)")
-st.caption("Primero filtramos los números. Si ningún mercado supera tus reglas, descartamos el partido sin perder tiempo buscando bajas en Aleia.")
+st.caption("Primero filtramos los números frente a Pinnacle. Si ningún mercado supera tus reglas, descartamos el partido.")
 
 texto_cuotas_pegadas = st.text_area(
     "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
     height=130,
-    placeholder="",
+    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85",
 )
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
 intel = st.session_state["intel"].get(clave_partido)
-with st.expander("Ajustes Tácticos Opcionales (si deseas mover ataque/defensa antes de simular)", expanded=False):
+with st.expander("Ajustes Tácticos Opcionales (solo si deseas mover ataque/defensa antes de simular)", expanded=False):
     a1, a2, a3, a4 = st.columns(4)
     aj_atq_loc = a1.number_input("Ataque Local %", value=_a_float_seguro(intel.get("ajuste_ataque_local") if intel else None, 0.0), step=1.0)
     aj_def_loc = a2.number_input("Defensa Local %", value=_a_float_seguro(intel.get("ajuste_defensa_local") if intel else None, 0.0), step=1.0)
@@ -1601,20 +1294,6 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
         if not intel:
             intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
-
-        # Anclaje en vivo a Pinnacle (The Odds API) antes de correr Monte Carlo
-        if _es_nba(comp_sel) and intel is not None:
-            try:
-                consenso_pin = obtener_consenso_pinnacle_odds_api(comp_sel, eq_loc, eq_vis)
-                if isinstance(consenso_pin, dict) and consenso_pin.get("ok"):
-                    ou = consenso_pin.get("over_under") or {}
-                    hc = consenso_pin.get("handicap") or {}
-                    if ou.get("linea") is not None:
-                        intel["pinnacle_total"] = float(ou["linea"])
-                    if hc.get("linea_home") is not None:
-                        intel["pinnacle_spread_local"] = float(hc["linea_home"])
-            except Exception as e:
-                st.warning(f"No se pudo anclar a Pinnacle: {e}")
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
             aj_atq_loc = _a_float_seguro(intel.get("ajuste_ataque_local"), 0.0)
@@ -1683,161 +1362,118 @@ if filtro_res:
     )
     picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
-    if len(filtro_res["cuotas_leidas"]) > 0:
+    st.success(
+        f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
+        f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
+        f"Filtro activo: **{modo_perfil}**"
+    )
+    st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
+
+    _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
+
+    if picks_candidatos_activos:
+        cand = picks_candidatos_activos[0]
         st.success(
-            f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
-            f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
-            f"Filtro activo: **{modo_perfil}**"
+            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
+            f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
+            "Avanza al **Paso 2** para confirmar y enviar a Bitácora / Telegram."
         )
-        st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
-
-        # v2.5 Modo Sombra: referencia visual de Pinnacle
-        _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
-
-        if picks_candidatos_activos:
-            cand = picks_candidatos_activos[0]
-            st.success(
-                f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
-                f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%)."
-            )
-        else:
-            st.error(
-                f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
-                "Ningún mercado superó los filtros de Prob/Cuota/EV. No es necesario consultar a Aleia."
-            )
     else:
-        st.info("Pega las cuotas reales de BetPlay arriba y presiona '1. Evaluar Cuotas y Correr Monte Carlo' para ver la tabla.")
+        st.error(
+            f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
+            "Ningún mercado superó los filtros de Prob/Cuota/EV."
+        )
 
 # ==============================================================================
-# PASO 2: PARTE OFICIAL EN ALEIA (SOLO SI HAY VALOR MATEMÁTICO)
+# PASO 2: CONFIRMACIÓN RÁPIDA, REGISTRO Y TELEGRAM (FLUJO PINNACLE TOP-DOWN)
 # ==============================================================================
 st.divider()
-st.subheader("2️⃣ Parte Oficial en Aleia (Solo para partidos con valor)")
+st.subheader("2️⃣ Confirmación Rápida y Registro (Juez + Bitácora + Telegram)")
 
-parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
 parte_editado = ""
 contexto_manual = ""
 resim_atq_loc = 0.0
 resim_def_loc = 0.0
 resim_atq_vis = 0.0
 resim_def_vis = 0.0
+ejecutar_auditoria = False
 
 if not filtro_res:
-    st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático antes de consultar a Aleia.")
+    st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático frente a Pinnacle.")
 elif not picks_candidatos_activos:
-    st.caption("Paso 2 omitido automáticamente porque ningún mercado aprobó el filtro cuantitativo en el modo activo.")
+    st.caption("Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en el modo activo.")
 else:
-    forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
-    if st.button("🔍 2. Consultar Parte Oficial en Aleia", type="primary", width="stretch"):
-        with st.spinner("Aleia verificando calendario oficial, sede y parte médico por equipo..."):
-            deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
-            res_parte = consultar_parte_oficial_aleia(
-                deporte=deporte_txt,
-                competicion=comp_sel,
-                equipo_local=eq_loc,
-                equipo_visitante=eq_vis,
-                fecha_partido=fecha_partido_txt,
-                forzar_actualizacion=forzar_aleia,
-            )
-            st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
-            parte = res_parte
+    st.caption(
+        "Las bajas conocidas ya están descontadas en Pinnacle. "
+        "Solo usa el desplegable de Aleia si confirmas una noticia de última hora (<30 min) que el mercado aún no haya movido."
+    )
 
-    if parte:
-        if not parte.get("ok"):
-            st.error(parte.get("mensaje_estado", "Error en el puente con Aleia."))
-        else:
-            if parte.get("alerta_critica"):
-                st.warning(
-                    f"⚠️ AVISO ALEIA (revisa o pega el parte real abajo antes del Paso 3):\n\n{parte.get('reporte_tactico', '')[:400]}"
+    with st.expander("Ajuste manual excepcional / Consulta Aleia (<30 min sin reflejar en Pinnacle)", expanded=False):
+        forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
+        if st.button("🔍 Consultar Parte Oficial en Aleia", width="stretch"):
+            with st.spinner("Aleia verificando bajas de última hora..."):
+                deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
+                res_parte = consultar_parte_oficial_aleia(
+                    deporte=deporte_txt,
+                    competicion=comp_sel,
+                    equipo_local=eq_loc,
+                    equipo_visitante=eq_vis,
+                    fecha_partido=fecha_partido_txt,
+                    forzar_actualizacion=forzar_aleia,
                 )
-            elif parte.get("desde_cache"):
-                st.caption(f"⚡ Reporte desde caché compartida (válido 2h) | {parte.get('timestamp', '')} | Ruta: {parte.get('ruta_usada', '')}")
-            else:
-                st.caption(f"🌐 Reporte verificado en vivo | Ruta: {parte.get('ruta_usada', '')}")
+                st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
 
-            parte_editado = st.text_area(
-                "Reporte oficial verificado (puedes pegar aquí bajas/alineaciones confirmadas antes de auditar):",
-                value=parte.get("reporte_tactico", ""),
-                height=210,
-                key=f"txt_parte_{clave_parte_fecha}",
-            )
-    else:
+        parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
         parte_editado = st.text_area(
-            "¿Tienes ya el parte oficial de la web? Pégalo aquí directo o pulsa '2. Consultar Parte Oficial en Aleia':",
+            "Parte oficial / bajas de última hora (opcional):",
+            value=parte.get("reporte_tactico", "") if (parte and parte.get("ok")) else "",
+            height=150,
+            key=f"txt_parte_{clave_parte_fecha}",
+        )
+
+        c_rj1, c_rj2 = st.columns(2)
+        with c_rj1:
+            resim_atq_loc = st.number_input(
+                f"Ajuste extra ataque {eq_loc} % (0 = respetar Pinnacle)",
+                value=0.0,
+                step=1.0,
+                key=f"resim_loc_{clave_parte_fecha}",
+            )
+            resim_def_loc = st.number_input(
+                f"Ajuste extra defensa {eq_loc} % (0 = respetar Pinnacle)",
+                value=0.0,
+                step=1.0,
+                key=f"resim_def_loc_{clave_parte_fecha}",
+            )
+        with c_rj2:
+            resim_atq_vis = st.number_input(
+                f"Ajuste extra ataque {eq_vis} % (0 = respetar Pinnacle)",
+                value=0.0,
+                step=1.0,
+                key=f"resim_vis_{clave_parte_fecha}",
+            )
+            resim_def_vis = st.number_input(
+                f"Ajuste extra defensa {eq_vis} % (0 = respetar Pinnacle)",
+                value=0.0,
+                step=1.0,
+                key=f"resim_def_vis_{clave_parte_fecha}",
+            )
+
+        contexto_manual = st.text_input(
+            "Nota táctica puntual (opcional):",
             value="",
-            height=140,
-            key=f"txt_parte_manual_{clave_parte_fecha}",
         )
 
     bajas_nuevas_aleia = _extraer_bajas_nuevas_aleia(parte_editado, filtro_res.get("intel"))
     sincronizar_estado_aleia_partido(clave_parte_fecha, bajas_nuevas_aleia)
 
-    if intel:
-        st.info(f"**Tipo de Partido Detectado:** {intel['tipo_partido']} | **Sede ESPN:** {intel['sede']}")
-        tiene_respaldo_web = any(
-            k in (parte_editado or "").upper()
-            for k in ("RESPALDO WEB FILTRADO POR ALEIA", "FUENTES DE RESPALDO WEB VERIFICADAS")
-        )
-        txt_sin_bajas = "Sin bajas en ESPN (ver respaldo web de Aleia arriba)" if tiene_respaldo_web else "Sin bajas reportadas"
-        col_l, col_v = st.columns(2)
-        with col_l:
-            st.markdown(f"**Últimos 5 {eq_loc}:** {', '.join(intel['local']['ultimos_5']) or 'Sin registro'}")
-            st.markdown(f"**Bajas ESPN {eq_loc}:** {', '.join(intel['local']['bajas']) or txt_sin_bajas}")
-        with col_v:
-            st.markdown(f"**Últimos 5 {eq_vis}:** {', '.join(intel['visita']['ultimos_5']) or 'Sin registro'}")
-            st.markdown(f"**Bajas ESPN {eq_vis}:** {', '.join(intel['visita']['bajas']) or txt_sin_bajas}")
-
-    c_rj1, c_rj2 = st.columns(2)
-    with c_rj1:
-        resim_atq_loc = st.number_input(
-            f"Ajuste extra ataque {eq_loc} % por bajas nuevas de Aleia (0 = sin cambios)",
-            value=0.0,
-            step=1.0,
-            key=f"resim_loc_{clave_parte_fecha}",
-        )
-        resim_def_loc = st.number_input(
-            f"Ajuste extra defensa {eq_loc} % por bajas nuevas de Aleia (0 = sin cambios)",
-            value=0.0,
-            step=1.0,
-            key=f"resim_def_loc_{clave_parte_fecha}",
-        )
-    with c_rj2:
-        resim_atq_vis = st.number_input(
-            f"Ajuste extra ataque {eq_vis} % por bajas nuevas de Aleia (0 = sin cambios)",
-            value=0.0,
-            step=1.0,
-            key=f"resim_vis_{clave_parte_fecha}",
-        )
-        resim_def_vis = st.number_input(
-            f"Ajuste extra defensa {eq_vis} % por bajas nuevas de Aleia (0 = sin cambios)",
-            value=0.0,
-            step=1.0,
-            key=f"resim_def_vis_{clave_parte_fecha}",
-        )
-
-    contexto_manual = st.text_input(
-        "Dato Táctico Adicional del Operador (opcional, ej: 'Visita con rotación' o 'Final de vuelta')",
-        value="",
-    )
-
-# ==============================================================================
-# PASO 3: AUDITORÍA CONTEXTUAL FINAL (JUEZ + BITÁCORA + TELEGRAM)
-# ==============================================================================
-ejecutar_auditoria = False
-if filtro_res and picks_candidatos_activos:
-    st.divider()
-    st.subheader("3️⃣ Auditoría Contextual Final (Juez Cuantitativo)")
     ejecutar_auditoria = st.button(
-        "⚖️ 3. Emitir Veredicto Final (Auditar con Parte Oficial)",
+        "✅ 2. Confirmar, Auditar y Enviar a Bitácora / Telegram",
         type="primary",
         width="stretch",
     )
 
     if ejecutar_auditoria:
-        if not (parte_editado or "").strip() and not (contexto_manual or "").strip():
-            st.error("Primero consulta a Aleia o pega el parte oficial/bajas en el cuadro del **Paso 2** antes de auditar.")
-            st.stop()
-
         tabla_para_auditar = filtro_res["tabla_completa"]
         meta_para_auditar = filtro_res["meta"]
 
@@ -1845,7 +1481,7 @@ if filtro_res and picks_candidatos_activos:
             v != 0.0 for v in (resim_atq_loc, resim_def_loc, resim_atq_vis, resim_def_vis)
         )
         if hubo_resimulacion:
-            with st.spinner("Re-simulando Monte Carlo con el ajuste de bajas de Aleia..."):
+            with st.spinner("Re-simulando Monte Carlo con el ajuste excepcional de última hora..."):
                 row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
                 row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
                 row_loc["nombre"] = eq_loc
@@ -1884,12 +1520,16 @@ if filtro_res and picks_candidatos_activos:
                 marcar_bajas_aleia_simuladas(clave_parte_fecha)
 
         contexto_consolidado = (
-            f"PARTE OFICIAL VERIFICADO POR ALEIA Y APROBADO POR OPERADOR ({fecha_partido_txt}):\n"
-            f"{parte_editado.strip()}\n\n"
-            f"NOTA TÁCTICA ADICIONAL DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
+            f"MODO PINNACLE TOP-DOWN ({fecha_partido_txt}): Sin ajustes manuales (bajas ya descontadas por el mercado)."
+            if not (parte_editado.strip() or contexto_manual.strip())
+            else (
+                f"NOVEDAD DE ÚLTIMA HORA (<30 MIN) ({fecha_partido_txt}):\n"
+                f"{parte_editado.strip()}\n\n"
+                f"NOTA DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
+            )
         ).strip()
 
-        with st.spinner("Auditando tabla completa con contexto real y emitiendo veredicto..."):
+        with st.spinner("Emitiendo dictamen final y sincronizando Bitácora..."):
             auditoria, veredicto = consultar_consejo_ia(
                 comp_sel,
                 eq_loc,
@@ -1929,27 +1569,6 @@ if filtro_res and picks_candidatos_activos:
             )
 
             msg_sync = ""
-            # Registro único en bitácora sombra CSV (solo en Paso 3, con dictamen_post ya resuelto)
-            if _es_nba(comp_sel):
-                sombra_map = st.session_state.setdefault("sombra_pinnacle_map", {})
-                sombra_final = sombra_map.get(clave_parte_fecha)
-                if hubo_resimulacion or sombra_final is None or not sombra_final.get("ok"):
-                    sombra_final = _calcular_sombra_desde_meta(
-                        comp_sel, eq_loc, eq_vis, fecha_partido_txt, meta_para_auditar
-                    )
-                    if sombra_final is not None:
-                        sombra_map[clave_parte_fecha] = sombra_final
-                _, msg_sombra = _registrar_fila_bitacora_sombra_csv(
-                    competicion=comp_sel,
-                    eq_loc=eq_loc,
-                    eq_vis=eq_vis,
-                    fecha_partido_cot=fecha_partido_txt,
-                    sombra=sombra_final,
-                    hubo_resimulacion=hubo_resimulacion,
-                    dictamen_final=dictamen_post,
-                )
-                msg_sync += f"Sombra CSV: {msg_sombra}. "
-
             try:
                 from bitacora import registrar_picks_aprobados
                 n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto)
@@ -2014,7 +1633,7 @@ if res_sim:
     if es_vista_previa:
         st.warning(
             f"⚠️ Vista previa en **{modo_perfil}**: el Juez auditó originalmente **{modo_auditado}**. "
-            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 3 en el modo que vas a registrar."
+            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 2 en el modo que vas a registrar."
         )
 
     if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
@@ -2036,51 +1655,40 @@ if res_sim:
             st.caption(res_sim["msg_sync"])
 
     stakes_activos = [
-        f"📍 - {r['Mercado']} @ {r['Cuota_BetPlay']}\n"
-        f"Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}% | Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
+        f"• {r['Mercado']}\n"
+        f"  Cuota BetPlay: {r['Cuota_BetPlay']} (Justa: {r['Cuota_Justa']})\n"
+        f"  Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}%\n"
+        f"  Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
         for r in tabla_final
         if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
     ]
     hay_aprobadas = len(stakes_activos) > 0
     icono_estado = "✅" if hay_aprobadas else "⛔"
     etiqueta_modo = f"{modo_auditado} [VISTA PREVIA -> {modo_perfil}]" if es_vista_previa else modo_perfil
-    estado_titulo = f"APROBADO [{etiqueta_modo}]" if hay_aprobadas else f"NO OPERAR [{etiqueta_modo}]"
-    titulo_seccion = "APUESTA SUGERIDA" if hay_aprobadas else "PRONOSTICO"
+    estado_titulo = f"APROBADO | {etiqueta_modo}" if hay_aprobadas else f"NO OPERAR | {etiqueta_modo}"
     bloque_stakes = (
         "\n".join(stakes_activos)
         if hay_aprobadas
-        else "📍 - Sin ejecucion (ningun mercado supero filtros de riesgo)."
+        else "• Sin ejecución (ningún mercado superó filtros)."
     )
 
     veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
-    m_conf = re.search(r"\*{0,2}Confianza:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
     m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
-
-    confianza_linea = m_conf.group(1).strip() if m_conf else confianza_ctx.capitalize()
-    riesgo_linea = (
-        m_riesgo.group(1).strip()
-        if m_riesgo
-        else "Sin riesgos criticos adicionales."
-    )
+    riesgo_linea = m_riesgo.group(1).strip() if m_riesgo else "Sin riesgos críticos adicionales."
 
     proy_val = meta.get("goles_esperados_totales", meta.get("total_proyectado"))
     unidad_proy = " pts" if _es_nba(comp_sel) else " goles"
     proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
 
-    encabezado_limpio = sanitizar_texto_plano(
-        f"Partido: {eq_loc} vs {eq_vis}\n"
-        f"Liga: {comp_sel} | Dictamen: {dictamen_efectivo}\n"
-        f"Proyeccion: {proy_txt}\n\n"
-        f"{titulo_seccion} (Banca ${int(banca_cop):,} COP):".replace(",", ".")
-    )
-    pie_limpio = sanitizar_texto_plano(
-        f"- Confianza: {confianza_linea}\n"
-        f"- Riesgo: {riesgo_linea}"
+    msg_tg = sanitizar_texto_plano(
+        f"{icono_estado} {estado_titulo}\n"
+        f"{eq_loc} vs {eq_vis} ({comp_sel})\n"
+        f"Proyección: {proy_txt} | Dictamen: {dictamen_efectivo}\n\n"
+        f"{bloque_stakes}\n\n"
+        f"Nota: {riesgo_linea}"
     )
 
-    msg_tg = f"{icono_estado} {estado_titulo}\n{encabezado_limpio}\n{bloque_stakes}\n\n{pie_limpio}"
-
-    st.subheader("Reporte Limpio para Telegram / WhatsApp (Copiar / Pegar)")
+    st.subheader("Dictamen Final (Telegram / WhatsApp)")
     st.code(msg_tg, language="text")
 
     if ejecutar_auditoria:
