@@ -1685,12 +1685,15 @@ if filtro_res:
     )
     picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
-    st.success(
-        f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
-        f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
-        f"Filtro activo: **{modo_perfil}**"
-    )
-    st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
+    if len(filtro_res["cuotas_leidas"]) > 0:
+        st.success(
+            f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
+            f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
+            f"Filtro activo: **{modo_perfil}**"
+        )
+        st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
+    else:
+        st.info("Pega las cuotas reales de BetPlay arriba y presiona '1. Evaluar Cuotas y Correr Monte Carlo' para ver la tabla.")
 
     # v2.5 Modo Sombra: referencia visual de Pinnacle (no registra CSV en Paso 1 ni altera v2.4)
     _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
