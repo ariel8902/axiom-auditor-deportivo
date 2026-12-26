@@ -486,6 +486,29 @@ def _detectar_contexto_partido_espn(
     return ctx
 
 
+def _aplicar_penalizacion_bajas_nba(info_equipo: Dict[str, Any], es_local: bool) -> float:
+    """Aplica descuento estructurado por bajas OUT/DOUBTFUL en NBA si no hay ajuste previo."""
+    bajas = info_equipo.get("bajas") or []
+    if not bajas:
+        return 0.0
+
+    pen_pts = 0.0
+    for item in bajas:
+        txt = str(item).lower()
+        if "out" in txt:
+            pen_pts += 3.5 if ("alto" in txt or "star" in txt or "questionable" not in txt) else 2.5
+        elif "doubtful" in txt:
+            pen_pts += 1.5
+        elif "questionable" in txt or "day-to-day" in txt:
+            pen_pts += 0.5
+
+    pen_pts = min(12.0, pen_pts)
+    if pen_pts > 0:
+        info_equipo["ajuste_atq"] = max(-18.0, round(float(info_equipo.get("ajuste_atq", 0.0)) - pen_pts, 1))
+        info_equipo["penalizacion_bajas_pts"] = round(pen_pts, 1)
+    return pen_pts
+
+
 def obtener_inteligencia_completa_partido(
     competicion: str, equipo_local: str, equipo_visita: str
 ) -> Dict[str, Any]:
@@ -501,6 +524,8 @@ def obtener_inteligencia_completa_partido(
         "ajuste_defensa_local": 0.0,
         "ajuste_ataque_visita": 0.0,
         "ajuste_defensa_visita": 0.0,
+        "penalizacion_bajas_local_pts": 0.0,
+        "penalizacion_bajas_visita_pts": 0.0,
     }
     if not ARCHIVO_MATRIZ.exists():
         return vacio
@@ -578,6 +603,14 @@ def obtener_inteligencia_completa_partido(
         aj_atq_loc -= 6.0
         aj_atq_vis -= 6.0
 
+    pen_bajas_loc = 0.0
+    pen_bajas_vis = 0.0
+    if es_basket:
+        pen_bajas_loc = _aplicar_penalizacion_bajas_nba(info_loc, es_local=True)
+        pen_bajas_vis = _aplicar_penalizacion_bajas_nba(info_vis, es_local=False)
+        aj_atq_loc = round(aj_atq_loc - pen_bajas_loc, 1)
+        aj_atq_vis = round(aj_atq_vis - pen_bajas_vis, 1)
+
     return {
         "tipo_partido": contexto["tipo_partido"],
         "es_instancia_decisiva": contexto["es_instancia_decisiva"],
@@ -590,6 +623,8 @@ def obtener_inteligencia_completa_partido(
         "ajuste_defensa_local": round(aj_def_loc, 1),
         "ajuste_ataque_visita": round(aj_atq_vis, 1),
         "ajuste_defensa_visita": round(aj_def_vis, 1),
+        "penalizacion_bajas_local_pts": round(pen_bajas_loc, 1),
+        "penalizacion_bajas_visita_pts": round(pen_bajas_vis, 1),
     }
 
 
