@@ -190,12 +190,12 @@ def _extraer_lineas_referencia_nba(
     vis_tokens = vis_tokens or []
 
     for k in (cuotas_betplay or {}).keys():
-        kl = str(k).lower()
+        kl = str(k).lower().replace(",", ".")
         es_tot = any(w in kl for w in ("más de", "mas de", "menos de", "over", "under"))
         es_hcp = ("handicap" in kl or "hándicap" in kl or "spread" in kl)
 
         if es_tot:
-            nums = re.findall(r"\d{2,3}(?:[.,]\d+)?", kl)
+            nums = re.findall(r"\d{2,3}(?:\.\d+)?", kl)
             if nums:
                 val = _num_seguro(nums[-1], -1.0)
                 if 120.0 < val < 280.0:
@@ -204,7 +204,7 @@ def _extraer_lineas_referencia_nba(
             es_loc = "local" in kl or _contiene_token(kl, loc_tokens)
             es_vis = "visita" in kl or _contiene_token(kl, vis_tokens)
             if es_loc and not es_vis:
-                nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", kl)
+                nums = re.findall(r"[+-]?\d+(?:\.\d+)?", kl)
                 if nums:
                     val = _num_seguro(nums[-1], 999.0)
                     if abs(val) < 40.0:
@@ -418,7 +418,6 @@ def _simular_nba(
     def _es_visita(s: str) -> bool:
         return "visita" in s or _contiene_token(s, vis_tokens)
 
-    # 1. Penalización acotada de bajas desde inteligencia (sin duplicar anclaje de mercado)
     pen_bajas_loc = max(0.0, min(6.0, _num_seguro(intel_dict.get("penalizacion_bajas_local_pts"), 0.0)))
     pen_bajas_vis = max(0.0, min(6.0, _num_seguro(intel_dict.get("penalizacion_bajas_visita_pts"), 0.0)))
     pen_ataque_loc = round(pen_bajas_loc / max(base_pts_default, 1.0), 4)
@@ -428,27 +427,23 @@ def _simular_nba(
     inc_loc = min(0.20, pen_ataque_loc * 1.5)
     inc_vis = min(0.20, pen_ataque_vis * 1.5)
 
-    # 2. Base estadística pura (multiplicadores *, acotados para evitar explosión)
     mult_atq_l = max(0.80, min(1.20, ajuste_ataque_local))
     mult_def_v = max(0.80, min(1.20, ajuste_defensa_visita))
     mult_atq_v = max(0.80, min(1.20, ajuste_ataque_visita))
     mult_def_l = max(0.80, min(1.20, ajuste_defensa_local))
 
-    pts_esp_loc = max(
-        50.0,
-        ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts) * mult_atq_l * mult_def_v - pen_bajas_loc,
-    )
-    pts_esp_vis = max(
-        50.0,
-        ((pf_vis + pc_loc) / 2.0 - ventaja_local_pts) * mult_atq_v * mult_def_l - pen_bajas_vis,
-    )
+    pts_esp_loc_base = max(50.0, (pf_loc + pc_vis) / 2.0 + ventaja_local_pts)
+    pts_esp_vis_base = max(50.0, (pf_vis + pc_loc) / 2.0 - ventaja_local_pts)
 
-    # 3. Anclaje 100% Pinnacle (si viene disponible desde The Odds API)
+    pts_esp_loc = max(50.0, pts_esp_loc_base * mult_atq_l * mult_def_v - pen_bajas_loc)
+    pts_esp_vis = max(50.0, pts_esp_vis_base * mult_atq_v * mult_def_l - pen_bajas_vis)
+
+    # Anclaje 100% Pinnacle (si viene disponible desde The Odds API)
     pin_total = _num_seguro(intel_dict.get("pinnacle_total"), 0.0)
     if 120.0 < pin_total < 280.0:
         pin_spread = _num_seguro(intel_dict.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) >= 40.0:
-            pin_spread = pts_esp_vis - pts_esp_loc
+            pin_spread = pts_esp_vis_base - pts_esp_loc_base
         pts_esp_loc = max(50.0, ((pin_total - pin_spread) / 2.0) * mult_atq_l * mult_def_v)
         pts_esp_vis = max(50.0, ((pin_total + pin_spread) / 2.0) * mult_atq_v * mult_def_l)
         avisos_datos.append(f"Anclado 100% a Pinnacle (Total={pin_total:.1f}, Spread_Loc={pin_spread:+.1f})")
@@ -477,10 +472,10 @@ def _simular_nba(
     for nombre_m in (cuotas_betplay or {}).keys():
         if nombre_m in ("Ganador Local (Incl. Prórroga)", "Ganador Visita (Incl. Prórroga)"):
             continue
-        nl = str(nombre_m).lower()
+        nl = str(nombre_m).lower().replace(",", ".")
 
         if "handicap" in nl or "hándicap" in nl or "spread" in nl:
-            nums_h = re.findall(r"[+-]?\d+(?:[.,]\d+)?", nl)
+            nums_h = re.findall(r"[+-]?\d+(?:\.\d+)?", nl)
             if nums_h:
                 linea = _num_seguro(nums_h[-1], 0.0)
                 es_l = _es_local(nl)
@@ -518,7 +513,7 @@ def _simular_nba(
         es_over = any(k in nl for k in ("más de", "mas de", "over"))
         es_under = any(k in nl for k in ("menos de", "under"))
         if es_over or es_under:
-            nums = re.findall(r"\d{2,3}(?:[.,]\d+)?", nombre_m)
+            nums = re.findall(r"\d{2,3}(?:\.\d+)?", nl)
             if nums:
                 linea_pts = _num_seguro(nums[-1], -1.0)
                 es_l = _es_local(nl)
@@ -541,7 +536,6 @@ def _simular_nba(
         mercados_prob.append((f"Total Más de {total_justo} Pts", float(np.mean(totales > total_justo))))
         mercados_prob.append((f"Total Menos de {total_justo} Pts", float(np.mean(totales < total_justo))))
 
-    # Hándicaps alternativos por defecto cuando no se ingresaron cuotas de spread manualmente
     if not any(any(k in m.lower() for k in ("handicap", "hándicap", "spread")) for m, _ in mercados_prob):
         spread_loc_justo = round((pts_esp_vis - pts_esp_loc) * 2) / 2.0
         for delta in (-2.5, 0.0, 2.5):
@@ -659,7 +653,6 @@ def _simular_futbol(
         deporte="futbol",
     )
 
-    # Anclaje Pinnacle Top-Down para Fútbol (Poisson)
     pin_total = _num_seguro(inteligencia.get("pinnacle_total"), 0.0) if isinstance(inteligencia, dict) else 0.0
     if 0.8 <= pin_total <= 6.5:
         pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
@@ -783,6 +776,9 @@ def cargar_matriz(ruta_csv: str = "") -> pd.DataFrame:
     if "media_recibida" in df.columns and "gc_prom" not in df.columns:
         df = df.rename(columns={"media_recibida": "gc_prom"})
 
+    if df.empty or "deporte" not in df.columns:
+        return df
+
     mask_bk = df["deporte"].astype(str).str.contains("BALONCESTO|BASKET|NBA|EUROLIGA|FIBA|ACB", case=False, na=False)
     for col_pts in (
         "media_anotada",
@@ -884,7 +880,11 @@ def _buscar_cuota_flexible(
         return re.sub(r"\s+", " ", s).strip()
 
     nm = _norm(nombre_mercado)
-    norm_map = {_norm(k): v for k, v in cuotas_betplay.items()}
+    norm_map: Dict[str, Any] = {}
+    for k, v in cuotas_betplay.items():
+        nk = _norm(k)
+        if nk not in norm_map:
+            norm_map[nk] = v
     if nm in norm_map:
         return norm_map[nm]
 
@@ -996,7 +996,7 @@ def evaluar_todos_los_mercados(
     if isinstance(probs_o_sim, dict):
         tabla = []
         for nombre, p in probs_o_sim.items():
-            if not isinstance(p, (int, float)):
+            if not isinstance(p, (int, float, np.number)):
                 continue
             p_num = _num_seguro(p, -1.0)
             if p_num <= 0.0:
