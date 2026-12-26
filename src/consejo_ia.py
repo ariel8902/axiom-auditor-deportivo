@@ -151,7 +151,12 @@ def _base_puntos_por_liga(liga: str | None, base_puntos: float | None = None) ->
 
 
 def _parsear_baja_item(item: Any) -> Dict[str, Any] | None:
-    """Acepta dicts estructurados o strings tipo 'Nombre - OUT (medio, defensivo)'."""
+    """Acepta dicts estructurados, strings tipo 'Nombre - OUT (medio, defensivo)' o fallback libre."""
+    nombre = ""
+    estado_raw = ""
+    impacto = ""
+    perfil = None
+
     if isinstance(item, dict):
         nombre = str(item.get("jugador") or item.get("nombre") or "").strip()
         estado_raw = _normalizar_texto_sin_tildes(item.get("estado", ""))
@@ -159,12 +164,14 @@ def _parsear_baja_item(item: Any) -> Dict[str, Any] | None:
         perfil = _normalizar_perfil_baja(item.get("perfil", ""))
     elif isinstance(item, str):
         m = _RE_BAJA_STR.search(item)
-        if not m:
-            return None
-        nombre = m.group("nombre").strip()
-        estado_raw = _normalizar_texto_sin_tildes(m.group("estado"))
-        impacto = _normalizar_texto_sin_tildes(m.group("impacto"))
-        perfil = _normalizar_perfil_baja(m.group("perfil"))
+        if m:
+            nombre = m.group("nombre").strip()
+            estado_raw = _normalizar_texto_sin_tildes(m.group("estado"))
+            impacto = _normalizar_texto_sin_tildes(m.group("impacto"))
+            perfil = _normalizar_perfil_baja(m.group("perfil"))
+        else:
+            nombre = item.split(" - ", 1)[0].split("(", 1)[0].strip()
+            estado_raw = _normalizar_texto_sin_tildes(item)
     else:
         return None
 
@@ -173,7 +180,27 @@ def _parsear_baja_item(item: Any) -> Dict[str, Any] | None:
         if estado_raw == clave or estado_raw.startswith(clave):
             factor_disp = factor
             break
+
     if factor_disp is None or perfil is None:
+        raw_norm = _normalizar_texto_sin_tildes(
+            json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item)
+        )
+        tiene_senal_baja = bool(
+            _PAT_BAJA_CONFIRMADA.search(raw_norm)
+            or _PAT_BAJA_DUDA.search(raw_norm)
+            or _PAT_BAJA_PROBABLE.search(raw_norm)
+            or any(k in raw_norm for k in ("dtd", "gtd", "lesion", "baja", "out"))
+        )
+        if tiene_senal_baja:
+            return {
+                "nombre": nombre or str(item).strip(),
+                "tokens": extraer_tokens_nombre_baja(nombre or str(item)),
+                "factor_disp": 0.0,
+                "impacto": "sin_clasificar",
+                "perfil": "neutro",
+                "sin_clasificar": True,
+                "raw": item,
+            }
         return None
 
     return {
@@ -182,6 +209,7 @@ def _parsear_baja_item(item: Any) -> Dict[str, Any] | None:
         "factor_disp": factor_disp,
         "impacto": impacto,
         "perfil": perfil,
+        "sin_clasificar": False,
     }
 
 
@@ -198,7 +226,7 @@ def _empuje_neto_bajas_no_modeladas(
 
     for raw in bajas_no_modeladas:
         parsed = _parsear_baja_item(raw)
-        if not parsed:
+        if not parsed or parsed.get("sin_clasificar"):
             continue
         peso = PESOS_BAJAS_MOTOR.get(parsed["impacto"], PESO_IMPACTO_DEFAULT)
         factor_perfil = FACTOR_NETO_PERFIL[parsed["perfil"]]
@@ -221,6 +249,12 @@ def evaluar_candado_under_residual(
     Evalúa el candado Under solo ante bajas nuevas confirmadas fuera de la simulación.
     No muta el texto del Auditor ni toca colchones <= 0 (eso corresponde al filtro base).
     """
+    sin_clasificar: List[str] = []
+    for raw in bajas_no_modeladas or []:
+        parsed = _parsear_baja_item(raw)
+        if parsed and parsed.get("sin_clasificar"):
+            sin_clasificar.append(str(raw).strip())
+
     m_norm = _normalizar_texto_sin_tildes(mercado or "")
     es_under = ("menos" in m_norm) or ("under" in m_norm)
 
@@ -231,6 +265,7 @@ def evaluar_candado_under_residual(
             "empuje_neto": 0.0,
             "colchon_puntos": 0.0,
             "motivo": "",
+            "bajas_sin_clasificar": sin_clasificar,
         }
 
     colchon = float(linea) - float(proyeccion_total)
@@ -241,6 +276,7 @@ def evaluar_candado_under_residual(
             "empuje_neto": 0.0,
             "colchon_puntos": colchon,
             "motivo": "",
+            "bajas_sin_clasificar": sin_clasificar,
         }
 
     empuje_neto = _empuje_neto_bajas_no_modeladas(
@@ -256,12 +292,16 @@ def evaluar_candado_under_residual(
         if veto
         else f"AVISO POST-AUDITORÍA: empuje neto {empuje_neto:+.2f} pts dentro del colchón ({colchon:.2f} pts)."
     )
+    if sin_clasificar:
+        motivo += f" [Bajas sin clasificar: {', '.join(sin_clasificar)}]"
+
     return {
         "veto_activo": veto,
         "aplico_evaluacion": True,
         "empuje_neto": empuje_neto,
         "colchon_puntos": colchon,
         "motivo": motivo,
+        "bajas_sin_clasificar": sin_clasificar,
     }
 
 
@@ -278,6 +318,8 @@ def evaluar_candado_under_picks(
     """Evalúa el candado Under residual sobre todos los picks aprobados (soporte multi-pick NBA)."""
     resultados: List[Dict[str, Any]] = []
     vetos: List[str] = []
+    sin_clasificar_global: List[str] = []
+
     for pick in picks or []:
         mercado = str(pick.get("Mercado") or pick.get("mercado") or "")
         res = evaluar_candado_under_residual(
@@ -293,10 +335,15 @@ def evaluar_candado_under_picks(
         resultados.append({"mercado": mercado, **res})
         if res.get("veto_activo"):
             vetos.append(res.get("motivo", ""))
+        for item in res.get("bajas_sin_clasificar") or []:
+            if item not in sin_clasificar_global:
+                sin_clasificar_global.append(item)
+
     return {
         "veto_activo": bool(vetos),
         "vetos": vetos,
         "resultados": resultados,
+        "bajas_sin_clasificar": sin_clasificar_global,
     }
 # --- FIN BLOQUE TRASPLANTADO ---
 
