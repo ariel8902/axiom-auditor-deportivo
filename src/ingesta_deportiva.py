@@ -1,3 +1,4 @@
+import copy
 import datetime as dt
 import json
 import os
@@ -9,6 +10,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any, Dict, List
 
 import pandas as pd
@@ -41,6 +43,9 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 # Caché en memoria de modelos Gemini (evita consultar /v1beta/models en cada partido)
 _CACHE_MODELOS_GEMINI: Dict[str, Any] = {"ts": 0.0, "modelos": []}
+
+# Caché en memoria de consenso Pinnacle (TTL 10 min positivos, 120 s negativos)
+_CACHE_CONSENSO_PINNACLE: Dict[str, Dict[str, Any]] = {}
 
 
 def _es_baloncesto(texto: str) -> bool:
@@ -758,3 +763,354 @@ def _enriquecer_con_fuentes_oficiales(competicion, equipo_local, equipo_visita, 
             aplicar_pen_futbol_loc=False,
             aplicar_pen_futbol_vis=False,
         )
+
+
+def _probabilidades_sin_vig(cuota_a: float, cuota_b: float) -> Dict[str, float] | None:
+    """Elimina el margen (vig) de una pareja de cuotas decimales."""
+    if cuota_a <= 1.0 or cuota_b <= 1.0:
+        return None
+    p_a_raw = 1.0 / cuota_a
+    p_b_raw = 1.0 / cuota_b
+    suma = p_a_raw + p_b_raw
+    if suma <= 0:
+        return None
+    return {
+        "prob_a": round(p_a_raw / suma, 4),
+        "prob_b": round(p_b_raw / suma, 4),
+        "vig": round(suma - 1.0, 4),
+    }
+
+
+def _media_implicita(linea: float, prob_sin_vig_over_o_home: float, sigma: float = 12.0) -> float:
+    """Estima la media implícita de mercado a partir de la línea y la probabilidad sin vig."""
+    p = min(max(float(prob_sin_vig_over_o_home), 0.01), 0.99)
+    return float(linea) + float(sigma) * NormalDist().inv_cdf(p)
+
+
+def _obtener_sigmas_por_liga(competicion: str) -> Dict[str, float]:
+    """Devuelve desviaciones estándar aproximadas de total y margen por liga."""
+    c = str(competicion or "").lower()
+    if "euroliga" in c or "euroleague" in c or "acb" in c:
+        return {"sigma_total": 10.5, "sigma_margen": 10.0}
+    # Default NBA / baloncesto general
+    return {"sigma_total": 12.0, "sigma_margen": 12.0}
+
+
+def obtener_consenso_pinnacle(
+    game_id: int | str,
+    ttl_segundos: int = 600,
+    ttl_negativo_segundos: int = 120,
+) -> Dict[str, Any]:
+    """
+    Consulta /odds en API-Sports y extrae la línea de consenso más equilibrada
+    de Pinnacle (con Bet365 como respaldo) usando claves numéricas y prob. sin vig.
+    """
+    k = _obtener_api_sports_key()
+    gid = str(game_id or "").strip()
+    if not k or not gid:
+        return {"ok": False, "motivo": "sin_key_o_game_id"}
+
+    ahora = time.time()
+    cached = _CACHE_CONSENSO_PINNACLE.get(gid)
+    if cached:
+        ttl_activo = ttl_segundos if cached["data"].get("ok") else ttl_negativo_segundos
+        if (ahora - cached.get("_ts", 0.0)) < ttl_activo:
+            return copy.deepcopy(cached["data"])
+
+    def _guardar_cache(payload: Dict[str, Any]) -> Dict[str, Any]:
+        _CACHE_CONSENSO_PINNACLE[gid] = {"_ts": ahora, "data": payload}
+        return copy.deepcopy(payload)
+
+    try:
+        r = requests.get(
+            "https://v1.basketball.api-sports.io/odds",
+            params={"game": gid},
+            headers={"x-apisports-key": k},
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return _guardar_cache({"ok": False, "motivo": f"http_{r.status_code}"})
+
+        data = r.json()
+        resp = data.get("response") or []
+        if not resp:
+            return _guardar_cache({"ok": False, "motivo": "sin_cuotas"})
+
+        bookmakers = resp[0].get("bookmakers") or []
+        casa = next(
+            (b for b in bookmakers if str(b.get("name", "")).strip().lower() == "pinnacle"),
+            None,
+        )
+        fuente = "Pinnacle"
+        es_fallback_bet365 = False
+        if not casa:
+            casa = next(
+                (b for b in bookmakers if str(b.get("name", "")).strip().lower() == "bet365"),
+                None,
+            )
+            fuente = "Bet365"
+            es_fallback_bet365 = True
+        if not casa:
+            return _guardar_cache({"ok": False, "motivo": "sin_pinnacle_ni_bet365"})
+
+        bets = casa.get("bets") or []
+
+        def _home_away(lista_bets: List[Dict[str, Any]]) -> Dict[str, Any] | None:
+            ha = next((b for b in lista_bets if str(b.get("name", "")).strip().lower() == "home/away"), None)
+            if not ha:
+                return None
+            out: Dict[str, float] = {}
+            for v in ha.get("values") or []:
+                lbl = str(v.get("value", "")).strip().lower()
+                try:
+                    odd = float(v.get("odd", 0) or 0)
+                except (ValueError, TypeError):
+                    continue
+                if lbl == "home":
+                    out["home"] = odd
+                elif lbl == "away":
+                    out["away"] = odd
+            if "home" in out and "away" in out:
+                sv = _probabilidades_sin_vig(out["home"], out["away"])
+                return {
+                    "home": out["home"],
+                    "away": out["away"],
+                    "prob_sin_vig_home": sv["prob_a"] if sv else None,
+                    "prob_sin_vig_away": sv["prob_b"] if sv else None,
+                    "vig": sv["vig"] if sv else None,
+                }
+            return None
+
+        def _mejor_linea_ou(lista_bets: List[Dict[str, Any]]) -> Dict[str, Any] | None:
+            ou = next((b for b in lista_bets if str(b.get("name", "")).strip().lower() == "over/under"), None)
+            if not ou:
+                return None
+            pares: Dict[float, Dict[str, float]] = {}
+            for v in ou.get("values") or []:
+                lbl = str(v.get("value", "")).strip()
+                try:
+                    odd = float(v.get("odd", 0) or 0)
+                except (ValueError, TypeError):
+                    continue
+                if lbl.startswith("Over "):
+                    try:
+                        linea_num = float(lbl.replace("Over ", "", 1).strip())
+                        pares.setdefault(linea_num, {})["over"] = odd
+                    except ValueError:
+                        continue
+                elif lbl.startswith("Under "):
+                    try:
+                        linea_num = float(lbl.replace("Under ", "", 1).strip())
+                        pares.setdefault(linea_num, {})["under"] = odd
+                    except ValueError:
+                        continue
+            candidatos = []
+            for linea_val, p in pares.items():
+                if "over" in p and "under" in p:
+                    sv = _probabilidades_sin_vig(p["over"], p["under"])
+                    if not sv:
+                        continue
+                    es_media = abs((linea_val % 1) - 0.5) < 0.01
+                    criterio = abs(sv["prob_a"] - 0.5) + (0.0 if es_media else 0.03)
+                    candidatos.append((criterio, linea_val, p["over"], p["under"], sv))
+            if not candidatos:
+                return None
+            _, linea_val, ov, un, sv = min(candidatos, key=lambda x: x[0])
+            return {
+                "linea": linea_val,
+                "over": ov,
+                "under": un,
+                "prob_sin_vig_over": sv["prob_a"],
+                "prob_sin_vig_under": sv["prob_b"],
+                "vig": sv["vig"],
+            }
+
+        def _mejor_linea_ah(lista_bets: List[Dict[str, Any]]) -> Dict[str, Any] | None:
+            ah = next((b for b in lista_bets if str(b.get("name", "")).strip().lower() == "asian handicap"), None)
+            if not ah:
+                return None
+            pares: Dict[float, Dict[str, float]] = {}
+            for v in ah.get("values") or []:
+                lbl = str(v.get("value", "")).strip()
+                try:
+                    odd = float(v.get("odd", 0) or 0)
+                except (ValueError, TypeError):
+                    continue
+                if lbl.startswith("Home "):
+                    try:
+                        h = float(lbl.replace("Home ", "", 1).strip())
+                        h = 0.0 if h == 0.0 else h
+                        pares.setdefault(h, {})["home"] = odd
+                    except ValueError:
+                        continue
+                elif lbl.startswith("Away "):
+                    try:
+                        a = float(lbl.replace("Away ", "", 1).strip())
+                        h = -a
+                        h = 0.0 if h == 0.0 else h
+                        pares.setdefault(h, {})["away"] = odd
+                    except ValueError:
+                        continue
+            candidatos = []
+            for linea_h, p in pares.items():
+                if "home" in p and "away" in p:
+                    sv = _probabilidades_sin_vig(p["home"], p["away"])
+                    if not sv:
+                        continue
+                    es_media = abs((abs(linea_h) % 1) - 0.5) < 0.01
+                    criterio = abs(sv["prob_a"] - 0.5) + (0.0 if es_media else 0.03)
+                    candidatos.append((criterio, linea_h, p["home"], p["away"], sv))
+            if not candidatos:
+                return None
+            _, linea_h, hm, aw, sv = min(candidatos, key=lambda x: x[0])
+            return {
+                "linea_home": linea_h,
+                "home": hm,
+                "away": aw,
+                "prob_sin_vig_home": sv["prob_a"],
+                "prob_sin_vig_away": sv["prob_b"],
+                "vig": sv["vig"],
+            }
+
+        home_away = _home_away(bets)
+        over_under = _mejor_linea_ou(bets)
+        handicap = _mejor_linea_ah(bets)
+
+        if not over_under and not handicap:
+            return _guardar_cache({"ok": False, "motivo": "sin_mercados_ou_ni_ah", "fuente": fuente})
+
+        resultado = {
+            "ok": True,
+            "game_id": gid,
+            "fuente": fuente,
+            "es_fallback_bet365": es_fallback_bet365,
+            "timestamp_captura": datetime.now(timezone.utc).isoformat(),
+            "home_away": home_away,
+            "over_under": over_under,
+            "handicap": handicap,
+        }
+        return _guardar_cache(resultado)
+    except Exception as e:
+        return _guardar_cache({"ok": False, "motivo": str(e)})
+
+
+def calcular_proyeccion_equilibrada_sombra(
+    axiom_local: float,
+    axiom_visita: float,
+    consenso_pinnacle: Dict[str, Any] | None,
+    competicion: str = "EE.UU. - NBA",
+    w_total: float = 0.25,
+    tope_total: float = 3.0,
+    zona_muerta_total: float = 1.5,
+    alerta_extrema_total: float = 8.0,
+    w_margen: float = 0.18,
+    tope_margen: float = 2.0,
+    zona_muerta_margen: float = 1.0,
+    alerta_extrema_margen: float = 6.0,
+) -> Dict[str, Any]:
+    """
+    Calcula la proyección equilibrada v2.5 en MODO SOMBRA usando la media implícita
+    de mercado (línea + sigma * inv_cdf(prob_sin_vig)), zona muerta, tope máximo,
+    alerta por divergencia extrema y reconstrucción coherente de Local/Visita.
+    """
+    axiom_total = round(float(axiom_local) + float(axiom_visita), 2)
+    axiom_margen_local = round(float(axiom_local) - float(axiom_visita), 2)
+    sigmas = _obtener_sigmas_por_liga(competicion)
+    sigma_total = sigmas["sigma_total"]
+    sigma_margen = sigmas["sigma_margen"]
+
+    salida: Dict[str, Any] = {
+        "ok": False,
+        "fuente": None,
+        "es_fallback_bet365": False,
+        "timestamp_captura": None,
+        "competicion": competicion,
+        "sigma_total": sigma_total,
+        "sigma_margen": sigma_margen,
+        "axiom_total": axiom_total,
+        "axiom_margen_local": axiom_margen_local,
+        "pinnacle_linea_total": None,
+        "mercado_media_total_estimada": None,
+        "pinnacle_linea_margen_local": None,
+        "mercado_media_margen_estimada": None,
+        "delta_total": None,
+        "delta_margen": None,
+        "w_total_aplicado": 0.0,
+        "ajuste_total": 0.0,
+        "estado_total": "SIN_DATO_PINNACLE",
+        "w_margen_aplicado": 0.0,
+        "ajuste_margen": 0.0,
+        "estado_margen": "SIN_DATO_PINNACLE",
+        "equilibrada_total": axiom_total,
+        "equilibrada_margen_local": axiom_margen_local,
+        "equilibrada_local": round(float(axiom_local), 2),
+        "equilibrada_visita": round(float(axiom_visita), 2),
+        "alerta_auditoria": False,
+    }
+
+    if not consenso_pinnacle or not consenso_pinnacle.get("ok"):
+        return salida
+
+    salida["ok"] = True
+    salida["fuente"] = consenso_pinnacle.get("fuente")
+    salida["es_fallback_bet365"] = bool(consenso_pinnacle.get("es_fallback_bet365", False))
+    salida["timestamp_captura"] = consenso_pinnacle.get("timestamp_captura")
+
+    # 1) Total (Over/Under) contra media implícita sin vig
+    ou = consenso_pinnacle.get("over_under")
+    if ou and ou.get("linea") is not None:
+        linea_total = float(ou["linea"])
+        prob_over = float(ou.get("prob_sin_vig_over") or 0.5)
+        media_total = round(_media_implicita(linea_total, prob_over, sigma_total), 2)
+        delta_t = round(axiom_total - media_total, 2)
+
+        salida["pinnacle_linea_total"] = linea_total
+        salida["mercado_media_total_estimada"] = media_total
+        salida["delta_total"] = delta_t
+
+        if abs(delta_t) <= zona_muerta_total:
+            salida["estado_total"] = "ZONA_MUERTA"
+        elif abs(delta_t) > alerta_extrema_total:
+            salida["estado_total"] = "ALERTA_DIVERGENCIA_EXTREMA"
+            salida["alerta_auditoria"] = True
+        else:
+            raw_aj = w_total * (media_total - axiom_total)
+            aj_t = round(max(-tope_total, min(tope_total, raw_aj)), 2)
+            salida["w_total_aplicado"] = w_total
+            salida["ajuste_total"] = aj_t
+            salida["estado_total"] = "AJUSTE_SUAVE"
+            salida["equilibrada_total"] = round(axiom_total + aj_t, 2)
+
+    # 2) Margen / Hándicap contra media implícita sin vig
+    ah = consenso_pinnacle.get("handicap")
+    if ah and ah.get("linea_home") is not None:
+        linea_home = float(ah["linea_home"])
+        prob_home = float(ah.get("prob_sin_vig_home") or 0.5)
+        linea_margen_local = round(-linea_home, 2)
+        media_margen = round(_media_implicita(linea_margen_local, prob_home, sigma_margen), 2)
+        delta_m = round(axiom_margen_local - media_margen, 2)
+
+        salida["pinnacle_linea_margen_local"] = linea_margen_local
+        salida["mercado_media_margen_estimada"] = media_margen
+        salida["delta_margen"] = delta_m
+
+        if abs(delta_m) <= zona_muerta_margen:
+            salida["estado_margen"] = "ZONA_MUERTA"
+        elif abs(delta_m) > alerta_extrema_margen:
+            salida["estado_margen"] = "ALERTA_DIVERGENCIA_EXTREMA"
+            salida["alerta_auditoria"] = True
+        else:
+            raw_aj_m = w_margen * (media_margen - axiom_margen_local)
+            aj_m = round(max(-tope_margen, min(tope_margen, raw_aj_m)), 2)
+            salida["w_margen_aplicado"] = w_margen
+            salida["ajuste_margen"] = aj_m
+            salida["estado_margen"] = "AJUSTE_SUAVE"
+            salida["equilibrada_margen_local"] = round(axiom_margen_local + aj_m, 2)
+
+    # 3) Reconstrucción coherente Local/Visita
+    eq_tot = salida["equilibrada_total"]
+    eq_mar = salida["equilibrada_margen_local"]
+    salida["equilibrada_local"] = round((eq_tot + eq_mar) / 2.0, 2)
+    salida["equilibrada_visita"] = round((eq_tot - eq_mar) / 2.0, 2)
+
+    return salida
