@@ -115,6 +115,15 @@ def _extraer_stat(stats: List[Dict[str, Any]], nombres: List[str], default: floa
     return default
 
 
+def _aplicar_regresion_media(media_equipo: float, pj: float, media_liga: float, k_prior: float) -> float:
+    """
+    Aplica shrinkage / regresión a la media de la liga para evitar distorsiones
+    al inicio de temporada o torneo cuando hay pocos partidos jugados (pj).
+    """
+    pj_pos = max(float(pj or 0.0), 0.0)
+    return ((pj_pos * float(media_equipo)) + (float(k_prior) * float(media_liga))) / (pj_pos + float(k_prior))
+
+
 def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Dict[str, Any]]:
     api_key = _obtener_api_sports_key()
     if not api_key:
@@ -155,8 +164,12 @@ def _sincronizar_euroliga_apisports(nombre_liga: str, league_id: str) -> List[Di
                     pf_total = float(points.get("for", 0) or 0)
                     pa_total = float(points.get("against", 0) or 0)
 
-                    media_anotada = (pf_total / pj) if pf_total > 0 else 82.0
-                    media_recibida = (pa_total / pj) if pa_total > 0 else 82.0
+                    media_anotada_cruda = (pf_total / pj) if pf_total > 0 else 82.0
+                    media_recibida_cruda = (pa_total / pj) if pa_total > 0 else 82.0
+
+                    # Regresión a la media de Euroliga (82.0 pts, k=6 juegos fantasma)
+                    media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 82.0, 6.0)
+                    media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 82.0, 6.0)
 
                     # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
                     filas.append({
@@ -222,25 +235,33 @@ def sincronizar_todas_las_ligas() -> pd.DataFrame:
                     avg_pf = _extraer_stat(stats, ["avgPointsFor", "PPG"], 0.0)
                     avg_pa = _extraer_stat(stats, ["avgPointsAgainst", "OPPG"], 0.0)
                     if avg_pf > 70:
-                        media_anotada = avg_pf
+                        media_anotada_cruda = avg_pf
                     elif gf > 250:
-                        media_anotada = gf / pj
+                        media_anotada_cruda = gf / pj
                     elif gf > 70:
-                        media_anotada = gf
+                        media_anotada_cruda = gf
                     else:
-                        media_anotada = 112.0
+                        media_anotada_cruda = 112.0
 
                     if avg_pa > 70:
-                        media_recibida = avg_pa
+                        media_recibida_cruda = avg_pa
                     elif gc > 250:
-                        media_recibida = gc / pj
+                        media_recibida_cruda = gc / pj
                     elif gc > 70:
-                        media_recibida = gc
+                        media_recibida_cruda = gc
                     else:
-                        media_recibida = 112.0
+                        media_recibida_cruda = 112.0
+
+                    # Regresión a la media NBA (112.0 pts, k=8 juegos fantasma)
+                    media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 112.0, 8.0)
+                    media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 112.0, 8.0)
                 else:
-                    media_anotada = gf / pj if gf > 0 else 1.35
-                    media_recibida = gc / pj if gc > 0 else 1.35
+                    media_anotada_cruda = gf / pj if gf > 0 else 1.35
+                    media_recibida_cruda = gc / pj if gc > 0 else 1.35
+
+                    # Regresión a la media Fútbol (1.35 goles, k=5 juegos fantasma)
+                    media_anotada = _aplicar_regresion_media(media_anotada_cruda, pj, 1.35, 5.0)
+                    media_recibida = _aplicar_regresion_media(media_recibida_cruda, pj, 1.35, 5.0)
 
                 # Medias NEUTRAS: la localía la aplica únicamente nucleo_montecarlo.py
                 decimales = 3 if deporte_norm == "FUTBOL" else 2
@@ -271,6 +292,8 @@ def _consultar_forma_apisports(league_id: str, season: str, equipo_id: str) -> D
         "gf_5": 0.0,
         "gc_5": 0.0,
         "pj_5": 0,
+        "dias_descanso": None,
+        "es_back_to_back": False,
         "bajas": [],
         "ajuste_atq": 0.0,
         "ajuste_def": 0.0,
@@ -304,15 +327,23 @@ def _consultar_forma_apisports(league_id: str, season: str, equipo_id: str) -> D
                 g_riv = float(sc_a if es_home else sc_h)
                 rival_nom = teams.get("away" if es_home else "home", {}).get("name", "")
                 marca = "G" if g_pro > g_riv else "P"
-                finalizados.append((j.get("timestamp", 0), marca, g_pro, g_riv, rival_nom))
+                ts = j.get("timestamp", 0) or 0
+                finalizados.append((ts, marca, g_pro, g_riv, rival_nom))
 
             finalizados.sort(key=lambda x: x[0])
-            ult5 = finalizados[-5:]
-            res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5]
-            res["pj_5"] = len(ult5)
-            if ult5:
-                res["gf_5"] = round(sum(x[2] for x in ult5) / len(ult5), 3)
-                res["gc_5"] = round(sum(x[3] for x in ult5) / len(ult5), 3)
+            # Ventana de hasta 10 partidos para suavizar ruido manteniendo compatibilidad con clave *_5
+            ult10 = finalizados[-10:]
+            ult5_visual = finalizados[-5:]
+            res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5_visual]
+            res["pj_5"] = len(ult10)
+            if ult10:
+                res["gf_5"] = round(sum(x[2] for x in ult10) / len(ult10), 3)
+                res["gc_5"] = round(sum(x[3] for x in ult10) / len(ult10), 3)
+                ultimo_ts = ult10[-1][0]
+                if ultimo_ts:
+                    dias = (datetime.now(timezone.utc) - datetime.fromtimestamp(ultimo_ts, tz=timezone.utc)).days
+                    res["dias_descanso"] = max(0, dias)
+                    res["es_back_to_back"] = (dias <= 1)
     except Exception:
         pass
 
@@ -325,6 +356,8 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
         "gf_5": 0.0,
         "gc_5": 0.0,
         "pj_5": 0,
+        "dias_descanso": None,
+        "es_back_to_back": False,
         "bajas": [],
         "ajuste_atq": 0.0,
         "ajuste_def": 0.0,
@@ -341,6 +374,13 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                 comp = (ev.get("competitions") or [{}])[0]
                 if not comp.get("status", {}).get("type", {}).get("completed", False):
                     continue
+                fecha_str = ev.get("date") or comp.get("date") or ""
+                dt_ev = None
+                if fecha_str:
+                    try:
+                        dt_ev = datetime.fromisoformat(fecha_str.replace("Z", "+00:00"))
+                    except Exception:
+                        dt_ev = None
                 competitors = comp.get("competitors", [])
                 propio = next((c for c in competitors if str(c.get("id")) == str(equipo_id)), None)
                 rival = next((c for c in competitors if str(c.get("id")) != str(equipo_id)), None)
@@ -348,13 +388,22 @@ def _consultar_forma_y_bajas_equipo(deporte_api: str, slug: str, equipo_id: str)
                     g_pro = float(propio.get("score", {}).get("value", 0))
                     g_riv = float(rival.get("score", {}).get("value", 0))
                     marca = "G" if g_pro > g_riv else ("E" if g_pro == g_riv else "P")
-                    finalizados.append((marca, g_pro, g_riv, rival.get("team", {}).get("shortDisplayName", "")))
-            ult5 = finalizados[-5:]
-            res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for m, gp, gr, rv in ult5]
-            res["pj_5"] = len(ult5)
-            if ult5:
-                res["gf_5"] = round(sum(x[1] for x in ult5) / len(ult5), 3)
-                res["gc_5"] = round(sum(x[2] for x in ult5) / len(ult5), 3)
+                    finalizados.append((dt_ev, marca, g_pro, g_riv, rival.get("team", {}).get("shortDisplayName", "")))
+
+            # Ventana de hasta 10 juegos para reducir ruido estadístico frente a Pinnacle
+            ult10 = finalizados[-10:]
+            ult5_visual = finalizados[-5:]
+            res["ultimos_5"] = [f"{m} ({int(gp)}-{int(gr)} vs {rv})" for _, m, gp, gr, rv in ult5_visual]
+            res["pj_5"] = len(ult10)
+            if ult10:
+                res["gf_5"] = round(sum(x[2] for x in ult10) / len(ult10), 3)
+                res["gc_5"] = round(sum(x[3] for x in ult10) / len(ult10), 3)
+                ultima_fecha = ult10[-1][0]
+                if ultima_fecha:
+                    dias = (datetime.now(timezone.utc) - ultima_fecha).days
+                    res["dias_descanso"] = max(0, dias)
+                    # En NBA/baloncesto jugar con <= 1 día calendario desde el último juego suele ser back-to-back
+                    res["es_back_to_back"] = es_basket and (dias <= 1)
     except Exception:
         pass
 
@@ -446,8 +495,8 @@ def obtener_inteligencia_completa_partido(
         "detalle_ronda": "No especificada",
         "sede": "Estadio / Pabellón Local",
         "titulares_previa": [],
-        "local": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
-        "visita": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+        "local": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "dias_descanso": None, "es_back_to_back": False, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
+        "visita": {"ultimos_5": [], "gf_5": 0.0, "gc_5": 0.0, "pj_5": 0, "dias_descanso": None, "es_back_to_back": False, "bajas": [], "ajuste_atq": 0.0, "ajuste_def": 0.0},
         "ajuste_ataque_local": 0.0,
         "ajuste_defensa_local": 0.0,
         "ajuste_ataque_visita": 0.0,
@@ -456,6 +505,7 @@ def obtener_inteligencia_completa_partido(
     if not ARCHIVO_MATRIZ.exists():
         return vacio
 
+    es_basket = _es_baloncesto(competicion)
     deporte_api, slug = LIGAS_SOPORTADAS.get(competicion, ("soccer", "col.1"))
     df = pd.read_csv(ARCHIVO_MATRIZ, sep=";", encoding="utf-8-sig")
     df_liga = df[df["competicion"] == competicion]
@@ -498,17 +548,31 @@ def obtener_inteligencia_completa_partido(
     aj_atq_vis = info_vis["ajuste_atq"]
     aj_def_vis = info_vis["ajuste_def"]
 
+    # Peso suavizado de forma reciente (ventana hasta 10 juegos, tope ±8.0) escalado por muestra
     if info_loc["pj_5"] >= 3 and float(fila_loc["media_anotada"]) > 0:
+        peso_muestra_l = min(1.0, info_loc["pj_5"] / 10.0)
         ratio_atq_l = (info_loc["gf_5"] / float(fila_loc["media_anotada"])) - 1.0
         ratio_def_l = (info_loc["gc_5"] / max(float(fila_loc["media_recibida"]), 0.4)) - 1.0
-        aj_atq_loc += max(-15.0, min(15.0, ratio_atq_l * 70.0))
-        aj_def_loc += max(-15.0, min(15.0, ratio_def_l * 70.0))
+        aj_atq_loc += max(-8.0, min(8.0, ratio_atq_l * 35.0 * peso_muestra_l))
+        aj_def_loc += max(-8.0, min(8.0, ratio_def_l * 35.0 * peso_muestra_l))
 
     if info_vis["pj_5"] >= 3 and float(fila_vis["media_anotada"]) > 0:
+        peso_muestra_v = min(1.0, info_vis["pj_5"] / 10.0)
         ratio_atq_v = (info_vis["gf_5"] / float(fila_vis["media_anotada"])) - 1.0
         ratio_def_v = (info_vis["gc_5"] / max(float(fila_vis["media_recibida"]), 0.4)) - 1.0
-        aj_atq_vis += max(-15.0, min(15.0, ratio_atq_v * 70.0))
-        aj_def_vis += max(-15.0, min(15.0, ratio_def_v * 70.0))
+        aj_atq_vis += max(-8.0, min(8.0, ratio_atq_v * 35.0 * peso_muestra_v))
+        aj_def_vis += max(-8.0, min(8.0, ratio_def_v * 35.0 * peso_muestra_v))
+
+    # Ajuste por fatiga (Back-to-Back) en baloncesto
+    if es_basket:
+        if info_loc.get("es_back_to_back"):
+            aj_atq_loc -= 2.5
+            aj_def_loc += 1.5
+            contexto["titulares_previa"].insert(0, f"[Fatiga Calendario] {equipo_local} juega en Back-to-Back (sin descanso).")
+        if info_vis.get("es_back_to_back"):
+            aj_atq_vis -= 2.5
+            aj_def_vis += 1.5
+            contexto["titulares_previa"].insert(0, f"[Fatiga Calendario] {equipo_visita} juega en Back-to-Back (sin descanso).")
 
     if contexto["es_instancia_decisiva"]:
         aj_atq_loc -= 6.0
