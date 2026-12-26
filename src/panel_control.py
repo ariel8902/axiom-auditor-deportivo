@@ -1578,10 +1578,10 @@ st.subheader("1️⃣ Filtro Cuantitativo Rápido (Cuotas BetPlay + Monte Carlo)
 st.caption("Primero filtramos los números. Si ningún mercado supera tus reglas, descartamos el partido sin perder tiempo buscando bajas en Aleia.")
 
 texto_cuotas_pegadas = st.text_area(
-    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
-    height=130,
-    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85",
-)
+        "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
+        height=130,
+        placeholder="",
+    )
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
 intel = st.session_state["intel"].get(clave_partido)
