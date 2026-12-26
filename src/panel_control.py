@@ -1378,18 +1378,18 @@ def _enriquecer_tabla_con_kelly(
     es_b2i = "AXIOM_Quant" in str(modo_perfil)
 
     if es_b2i:
-        cuota_minima = 1.65
+        cuota_minima = 1.60
         cuota_maxima = 999.0
-        prob_minima = 62.5
-        ev_minimo = 3.0
-        ev_maximo = 16.0
+        prob_minima = 52.0
+        ev_minimo = 2.0
+        ev_maximo = 18.0
         div_maxima = 20.0
     else:
         cuota_minima = 1.45 if es_nba else 1.50
-        cuota_maxima = 1.64 if es_nba else 999.0
-        prob_minima = 66.5 if es_nba else 65.0
-        ev_minimo = 0.0
-        ev_maximo = 18.0
+        cuota_maxima = 999.0
+        prob_minima = 55.0
+        ev_minimo = 1.5
+        ev_maximo = 20.0
         div_maxima = 25.0
 
     max_picks_partido = 2 if (es_b2i and es_nba) else 1
@@ -1427,8 +1427,8 @@ def _enriquecer_tabla_con_kelly(
 
         div = abs(prob_mod - prob_imp)
 
-        es_over_nba_bloqueado = (not es_b2i) and es_nba and _es_mercado_over(mercado_txt) and cuota_val >= 1.65
-        cond_ev = (ev_minimo <= ev_val <= ev_maximo) if es_b2i else (0.0 < ev_val <= ev_maximo)
+        es_over_nba_bloqueado = False
+        cond_ev = ev_minimo <= ev_val <= ev_maximo
 
         apto_filtro = (
             cuota_minima <= cuota_val <= cuota_maxima
@@ -1454,10 +1454,8 @@ def _enriquecer_tabla_con_kelly(
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
         else:
-            op_ev = ">=" if es_b2i else ">"
-            if es_over_nba_bloqueado:
-                motivo_rechazo = "Bloqueo Bitácora: Over/Más de en NBA con cuota >= 1.65"
-            elif apto_filtro:
+            op_ev = ">="
+            if apto_filtro:
                 motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
             else:
                 rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
@@ -1509,7 +1507,7 @@ with st.sidebar:
         value=100000,
         step=10000,
     )
-    st.caption("AXIOM v2.4 | Bitácora: máx 1 pick/partido (Fútbol >=65%, Cuota>=1.50 | NBA >=66.5%, Cuota 1.45-1.64 sin Over>=1.65).")
+    st.caption("AXIOM v2.4 | Anclado a Pinnacle | Bitácora: máx 1 pick/partido (Prob>=55%, EV 1.5-20%, Fútbol >=1.50 | NBA >=1.45 sin techo).")
 
     st.divider()
     modo_perfil = st.radio(
@@ -1520,11 +1518,11 @@ with st.sidebar:
     )
     if "AXIOM_Quant" in modo_perfil:
         st.caption(
-            "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=62.5% | 3.0%<=EV<=16.0% | Div<=20 pts | "
+            "Pinnacle/Bet2Invest: Cuota>=1.60 | Prob>=52.0% | 2.0%<=EV<=18.0% | Div<=20 pts | "
             "Máx 2 picks indep. en NBA / 1 en Fútbol (Se registra en Google Sheets etiquetado como AXIOM Quant)."
         )
     else:
-        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA 1.45-1.64 (sin Over>=1.65) | Máx 1 pick/partido | Stake redondeado a $500.")
+        st.caption("Bitácora BetPlay: Fútbol >=1.50 | NBA >=1.45 (sin techo ni bloqueo Over) | Prob>=55.0% | EV 1.5-20.0% | Máx 1 pick/partido | Stake redondeado a $500.")
 
     st.divider()
     st.header("Base de Datos ESPN")
