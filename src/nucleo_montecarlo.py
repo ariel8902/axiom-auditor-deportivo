@@ -531,6 +531,17 @@ def _simular_nba(
         mercados_prob.append((f"Total Más de {total_justo} Pts", float(np.mean(totales > total_justo))))
         mercados_prob.append((f"Total Menos de {total_justo} Pts", float(np.mean(totales < total_justo))))
 
+    # Hándicaps alternativos por defecto cuando no se ingresaron cuotas de spread manualmente
+    if not any(any(k in m.lower() for k in ("handicap", "hándicap", "spread")) for m, _ in mercados_prob):
+        spread_loc_justo = round((pts_esp_vis - pts_esp_loc) * 2) / 2.0
+        for delta in (-2.5, 0.0, 2.5):
+            linea_l = spread_loc_justo + delta
+            if abs((linea_l % 1.0) - 0.5) > 0.01:
+                linea_l = round(linea_l) + 0.5
+            linea_v = -linea_l
+            mercados_prob.append((f"Local Hándicap {linea_l:+.1f}", float(np.mean((diff + linea_l) > 0))))
+            mercados_prob.append((f"Visita Hándicap {linea_v:+.1f}", float(np.mean((-diff + linea_v) > 0))))
+
     tabla = []
     for nombre, prob in mercados_prob:
         prob_cruda_pct = round(min(97.0, max(3.0, float(prob) * 100.0)), 2)
