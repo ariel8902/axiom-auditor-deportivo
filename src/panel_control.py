@@ -105,11 +105,19 @@ def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, f
 
     if sombra is None:
         total_ax = _a_float_seguro(meta.get("total_proyectado"))
-        pts_loc = _a_float_seguro(meta.get("pts_local", meta.get("local_proyectado")))
-        pts_vis = _a_float_seguro(meta.get("pts_visita", meta.get("visita_proyectado")))
+        pts_loc = _a_float_seguro(
+            meta.get("pts_esperados_local", meta.get("pts_local", meta.get("local_proyectado")))
+        )
+        pts_vis = _a_float_seguro(
+            meta.get("pts_esperados_visita", meta.get("pts_visita", meta.get("visita_proyectado")))
+        )
 
         if (pts_loc is None or pts_vis is None) and total_ax is not None:
-            margen_ax = _a_float_seguro(meta.get("margen_local", meta.get("spread_local")), 0.0)
+            spread_ax = _a_float_seguro(meta.get("spread_proyectado_local"))
+            if spread_ax is not None:
+                margen_ax = -spread_ax
+            else:
+                margen_ax = _a_float_seguro(meta.get("margen_local", meta.get("spread_local")), 0.0)
             pts_loc = (total_ax + margen_ax) / 2.0
             pts_vis = (total_ax - margen_ax) / 2.0
 
@@ -1234,7 +1242,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 
     with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
-            intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
+            intel = obtener_intelencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
