@@ -58,7 +58,7 @@ from consejo_ia import (
     REGLA_AUDITORIA_DISCIPLINA,
     consultar_consejo_ia,
     enviar_alerta_telegram,
-    evaluar_candado_under_residual,
+    evaluar_candado_under_picks,
     extraer_tokens_nombre_baja,
 )
 
@@ -1328,6 +1328,10 @@ if filtro_res:
     )
     st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
 
+    avisos_meta = (filtro_res.get("meta") or {}).get("avisos_datos") or []
+    if avisos_meta:
+        st.caption("ℹ️ **Motor:** " + " | ".join(str(a) for a in avisos_meta))
+
     _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
 
     if picks_candidatos_activos:
@@ -1521,16 +1525,32 @@ else:
             bajas_nuevas_sin_simular = bool(bajas_pendientes_actuales) and (not bool(bajas_incorporadas))
 
             if picks_candidatos_activos:
-                cand_principal = picks_candidatos_activos[0]
                 proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
-                resultado_candado = evaluar_candado_under_residual(
-                    mercado=cand_principal.get("Mercado", ""),
-                    linea=_extraer_linea_limpia(cand_principal.get("Mercado", "")),
+                res_multi = evaluar_candado_under_picks(
+                    picks=picks_candidatos_activos,
+                    linea=_extraer_linea_limpia(picks_candidatos_activos[0].get("Mercado", "")),
                     proyeccion_total=_a_float_seguro(proy_candado),
                     bajas_nuevas_sin_simular=bajas_nuevas_sin_simular,
                     bajas_no_modeladas=bajas_pendientes_actuales,
                     liga=comp_sel,
                 )
+                if res_multi.get("veto_activo"):
+                    resultado_candado = {
+                        "aplico_evaluacion": True,
+                        "veto_activo": True,
+                        "motivo": " | ".join(v for v in res_multi.get("vetos", []) if v),
+                    }
+                else:
+                    con_eval = [r for r in res_multi.get("resultados", []) if r.get("aplico_evaluacion")]
+                    resultado_candado = (
+                        {
+                            "aplico_evaluacion": True,
+                            "veto_activo": False,
+                            "motivo": " | ".join(r.get("motivo", "") for r in con_eval if r.get("motivo")),
+                        }
+                        if con_eval
+                        else {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
+                    )
             else:
                 resultado_candado = {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
 
