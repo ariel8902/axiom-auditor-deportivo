@@ -1578,10 +1578,10 @@ st.subheader("1️⃣ Filtro Cuantitativo Rápido (Cuotas BetPlay + Monte Carlo)
 st.caption("Primero filtramos los números. Si ningún mercado supera tus reglas, descartamos el partido sin perder tiempo buscando bajas en Aleia.")
 
 texto_cuotas_pegadas = st.text_area(
-        "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
-        height=130,
-        placeholder="",
-    )
+    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
+    height=130,
+    placeholder="",
+)
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
 intel = st.session_state["intel"].get(clave_partido)
@@ -1599,7 +1599,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 
     _axiom_reset_partido(clave_partido, clave_parte_fecha)
 
-with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
+    with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
             intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
@@ -1685,7 +1685,7 @@ if filtro_res:
     )
     picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
-if len(filtro_res["cuotas_leidas"]) > 0:
+    if len(filtro_res["cuotas_leidas"]) > 0:
         st.success(
             f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
             f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
