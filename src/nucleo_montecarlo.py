@@ -444,26 +444,32 @@ def _simular_nba(
     def _es_visita(s: str) -> bool:
         return "visita" in s or _contiene_token(s, vis_tokens)
 
-    bajas_loc = intel_loc.get("bajas", [])
-    bajas_vis = intel_vis.get("bajas", [])
-    pen_ataque_loc, boost_rival_desde_loc, inc_loc = _calcular_impacto_bajas_nba(bajas_loc)
-    pen_ataque_vis, boost_rival_desde_vis, inc_vis = _calcular_impacto_bajas_nba(bajas_vis)
+    # 1. Desactivado el doble castigo automático de bajas en Paso 1 (Pinnacle ya lo descuenta)
+    pen_ataque_loc, boost_rival_desde_loc, inc_loc = 0.0, 0.0, 0.0
+    pen_ataque_vis, boost_rival_desde_vis, inc_vis = 0.0, 0.0, 0.0
 
-    # Multiplicadores corregidos (antes restaban por error de transcripción)
+    # 2. Base estadística pura (respaldo si no hay línea de Pinnacle)
     pts_esp_loc = (
         ((pf_loc + pc_vis) / 2.0 + ventaja_local_pts)
         * ajuste_ataque_local
         * ajuste_defensa_visita
-        * (1.0 - pen_ataque_loc)
-        * (1.0 + boost_rival_desde_vis)
     )
     pts_esp_vis = (
         ((pf_vis + pc_loc) / 2.0 - ventaja_local_pts)
         * ajuste_ataque_visita
         * ajuste_defensa_local
-        * (1.0 - pen_ataque_vis)
-        * (1.0 + boost_rival_desde_loc)
     )
+
+    # 3. Anclaje 100% Pinnacle (si viene disponible desde The Odds API)
+    pin_total = _num_seguro(inteligencia.get("pinnacle_total"), 0.0) if isinstance(inteligencia, dict) else 0.0
+    if 120.0 < pin_total < 280.0:
+        pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
+        if abs(pin_spread) >= 40.0:
+            # Si no viene spread, conserva la diferencia relativa de tu base estadística
+            pin_spread = pts_esp_vis - pts_esp_loc
+        pts_esp_loc = (pin_total - pin_spread) / 2.0
+        pts_esp_vis = (pin_total + pin_spread) / 2.0
+        avisos_datos.append(f"Anclado 100% a Pinnacle (Total={pin_total:.1f}, Spread_Loc={pin_spread:+.1f})")
 
     sigma_loc = sigma_base * (1.0 + inc_loc)
     sigma_vis = sigma_base * (1.0 + inc_vis)
