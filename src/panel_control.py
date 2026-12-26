@@ -1005,7 +1005,11 @@ def _construir_tabla_calibrada(
     return tabla
 
 
-def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -> tuple[str, str]:
+def _detectar_dictamen_y_confianza(
+    texto_auditoria: str,
+    texto_veredicto: str,
+    permitir_bloqueo: bool = True,
+) -> tuple[str, str]:
     aud_up = (texto_auditoria or "").upper()
     ver_up = (texto_veredicto or "").upper()
 
@@ -1033,6 +1037,10 @@ def _detectar_dictamen_y_confianza(texto_auditoria: str, texto_veredicto: str) -
 
     if re.search(r"\bNO\s+OPERAR\b", ver_up):
         dictamen = "BLOQUEA"
+
+    # Si ya hay picks aprobados en Paso 1, Aleia/Juez no pueden forzar BLOQUEA.
+    if not permitir_bloqueo and dictamen == "BLOQUEA":
+        dictamen = "RESPALDA CON RIESGO"
 
     m_conf = re.search(
         r"\*{0,2}CONFIANZA\s*:\*{0,2}\s*\*{0,2}(MEDIA[-\s]ALTA|ALTA|MEDIA|BAJA)\*{0,2}",
@@ -1519,18 +1527,26 @@ else:
         ).strip()
 
         with st.spinner("Emitiendo dictamen final y sincronizando Bitácora..."):
+            meta_envio_ia = {
+                **dict(meta_para_auditar or {}),
+                "picks_preaprobados": picks_candidatos_activos,
+            }
             auditoria, veredicto = consultar_consejo_ia(
                 comp_sel,
                 eq_loc,
                 eq_vis,
-                meta_para_auditar,
+                meta_envio_ia,
                 filtro_res["intel"],
                 tabla_pre_kelly,
                 contexto_consolidado,
                 regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
                 modo_perfil=modo_perfil,
             )
-            dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(auditoria, veredicto)
+            dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(
+                auditoria,
+                veredicto,
+                permitir_bloqueo=not bool(picks_candidatos_activos),
+            )
 
             # Aleia es solo informativa: no disparamos veto automático por bajas ya reflejadas en el mercado.
             if picks_candidatos_activos:
@@ -1563,7 +1579,13 @@ else:
             else:
                 resultado_candado = {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
 
-            dictamen_post = "BLOQUEA" if resultado_candado.get("veto_activo") else dictamen_ctx
+            if resultado_candado.get("veto_activo"):
+                dictamen_post = "BLOQUEA"
+            elif picks_candidatos_activos and dictamen_ctx == "BLOQUEA":
+                dictamen_post = "RESPALDA CON RIESGO"
+            else:
+                dictamen_post = dictamen_ctx
+
             tabla_final_aud = _enriquecer_tabla_con_kelly(
                 tabla_completa=tabla_para_auditar,
                 banca_cop=banca_cop,
@@ -1627,7 +1649,12 @@ if res_sim:
     dictamen_ctx = res_sim["dictamen_ctx"]
     dictamen_post = res_sim.get("dictamen_post", dictamen_ctx)
     resultado_candado = res_sim.get("resultado_candado")
-    dictamen_efectivo = "BLOQUEA" if (resultado_candado and resultado_candado.get("veto_activo")) else dictamen_post
+    if resultado_candado and resultado_candado.get("veto_activo"):
+        dictamen_efectivo = "BLOQUEA"
+    elif picks_candidatos_activos and dictamen_post == "BLOQUEA":
+        dictamen_efectivo = "RESPALDA CON RIESGO"
+    else:
+        dictamen_efectivo = dictamen_post
 
     tabla_final = _enriquecer_tabla_con_kelly(
         tabla_completa=res_sim["tabla_completa"],

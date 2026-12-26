@@ -21,15 +21,10 @@ _CACHE_MODELO_GROQ = {"modelo": None, "ts": 0.0}
 # Única fuente de verdad para AXIOM v2.4 (importada directamente por panel_control.py)
 REGLA_AUDITORIA_DISCIPLINA = (
     "En Baloncesto (NBA) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
-    "En Bitácora (BetPlay) aprueba MÁXIMO 1 OPCIÓN ÚNICA por partido (la de mayor probabilidad y estabilidad) "
-    "ÚNICAMENTE si supera Probabilidad >= 66.5% en NBA (o >= 65.0% en Fútbol), "
-    "Cuota >= 1.50 en Fútbol (sin techo) o Cuota entre 1.45 y 1.64 en NBA, "
-    "0% < EV <= 18% y Divergencia <= 25 pts; "
-    "PROHIBIDO aprobar 'Más de / Over' (ni total partido ni total equipo) en NBA si la cuota es >= 1.65. "
-    "En modo AXIOM_Quant | Bet2Invest se permite MÁXIMO 2 PICKS INDEPENDIENTES por partido en NBA "
-    "(1 por familia de mercado: ej. Resultado/Hándicap + Total de puntos) y MÁXIMO 1 PICK en Fútbol, "
-    "con Probabilidad >= 62.5%, Cuota >= 1.65, 3.0% <= EV <= 16.0% y Divergencia <= 20 pts. "
-    "Si ninguna cumple, dicta NO OPERAR. "
+    "El filtro cuantitativo oficial lo define _obtener_umbrales_filtro en panel_control.py; "
+    "NO re-rechaces ni dictes NO OPERAR sobre picks ya aprobados por el Paso 1. "
+    "Usa el parte de Aleia y las noticias solo como contexto informativo o modificador de confianza/riesgo, "
+    "nunca como veto automático por bajas ya descontadas en el mercado. "
     "No inventes bajas, lesiones ni noticias no verificadas."
 )
 
@@ -615,14 +610,14 @@ def _evaluar_riesgo_cruzado_under(
         if es_under_visita:
             ok_v, det_v = _tiene_baja_defensiva_ancla_confirmada(bajas_loc, fuente_local)
             if ok_v:
-                return True, "VETO", f"Riesgo cruzado en '{nom_m}': {equipo_local} tiene baja defensiva ancla OUT ({', '.join(det_v)})."
-            if _PAT_BAJA_DUDA.search(fuente_local) or _PAT_DEFENSIVO.search(fuente_local):
+                advertencias.append(f"Nota cruzada en '{nom_m}': {equipo_local} reporta baja defensiva ancla ({', '.join(det_v)}).")
+            elif _PAT_BAJA_DUDA.search(fuente_local) or _PAT_DEFENSIVO.search(fuente_local):
                 advertencias.append(f"Revisar dudas/rotación defensiva en {equipo_local} para '{nom_m}'.")
         elif es_under_local:
             ok_l, det_l = _tiene_baja_defensiva_ancla_confirmada(bajas_vis, fuente_visita)
             if ok_l:
-                return True, "VETO", f"Riesgo cruzado en '{nom_m}': {equipo_visita} tiene baja defensiva ancla OUT ({', '.join(det_l)})."
-            if _PAT_BAJA_DUDA.search(fuente_visita) or _PAT_DEFENSIVO.search(fuente_visita):
+                advertencias.append(f"Nota cruzada en '{nom_m}': {equipo_visita} reporta baja defensiva ancla ({', '.join(det_l)}).")
+            elif _PAT_BAJA_DUDA.search(fuente_visita) or _PAT_DEFENSIVO.search(fuente_visita):
                 advertencias.append(f"Revisar dudas/rotación defensiva en {equipo_visita} para '{nom_m}'.")
         else:
             ok_l, det_l = _tiene_baja_defensiva_ancla_confirmada(bajas_loc, fuente_local)
@@ -633,9 +628,9 @@ def _evaluar_riesgo_cruzado_under(
                     quienes.append(f"{equipo_local} ({', '.join(det_l)})")
                 if ok_v:
                     quienes.append(f"{equipo_visita} ({', '.join(det_v)})")
-                return True, "VETO", f"Riesgo cruzado en '{nom_m}' (total partido): baja defensiva ancla OUT en {', '.join(quienes)}."
-            if _PAT_BAJA_DUDA.search(f"{fuente_local} | {fuente_visita}"):
-                advertencias.append(f"Revisar jugadores day-to-day/dudas antes de ejecutar '{nom_m}' (sin veto automático).")
+                advertencias.append(f"Nota cruzada en '{nom_m}' (total partido): baja defensiva ancla en {', '.join(quienes)}.")
+            elif _PAT_BAJA_DUDA.search(f"{fuente_local} | {fuente_visita}"):
+                advertencias.append(f"Revisar jugadores day-to-day/dudas en '{nom_m}' (informativo, sin veto).")
 
     if advertencias:
         return False, "ADVERTENCIA", " | ".join(dict.fromkeys(advertencias))
@@ -650,11 +645,9 @@ def _evaluar_direccion_bajas_equipo(
     b_vis: List[Any],
     ctx_usuario: str,
 ) -> Tuple[str, str]:
-    ctx_loc = _extraer_lineas_equipo(ctx_usuario, eq_loc, rival=eq_vis)
-    ctx_vis = _extraer_lineas_equipo(ctx_usuario, eq_vis, rival=eq_loc)
-
-    res_loc = _resumir_bajas_equipo(b_loc, ctx_loc)
-    res_vis = _resumir_bajas_equipo(b_vis, ctx_vis)
+    # Aleia / contexto narrativo se mantiene estrictamente informativo; solo bajas estructuradas generan nota de riesgo.
+    res_loc = _resumir_bajas_equipo(b_loc, [])
+    res_vis = _resumir_bajas_equipo(b_vis, [])
 
     el_low = (eq_loc or "").strip().lower()
     ev_low = (eq_vis or "").strip().lower()
@@ -680,17 +673,17 @@ def _evaluar_direccion_bajas_equipo(
                     detalles.append(f"{eq_loc} (altas={res_loc['altas_out']}, out={res_loc['medias_out']})")
                 if res_vis["nivel"] == "alto":
                     detalles.append(f"{eq_vis} (altas={res_vis['altas_out']}, out={res_vis['medias_out']})")
-                return "RIESGO", f"'{nom_m}' es total de partido y hay bajas relevantes en {', '.join(detalles)}."
+                return "RIESGO", f"'{nom_m}' es total de partido y hay bajas reportadas en {', '.join(detalles)}."
             continue
 
         if es_over and es_loc and res_loc["es_relevante"]:
-            return "RIESGO", f"'{nom_m}' es Over de {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']})."
+            return "RIESGO", f"'{nom_m}' es Over de {eq_loc} y reporta bajas propias ({res_loc['nivel']})."
         if es_over and es_vis and res_vis["es_relevante"]:
-            return "RIESGO", f"'{nom_m}' es Over de {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']})."
+            return "RIESGO", f"'{nom_m}' es Over de {eq_vis} y reporta bajas propias ({res_vis['nivel']})."
         if es_ml_o_hcp and es_loc and res_loc["es_relevante"]:
-            return "RIESGO", f"'{nom_m}' respalda a {eq_loc} y reporta bajas propias de impacto ({res_loc['nivel']})."
+            return "RIESGO", f"'{nom_m}' respalda a {eq_loc} y reporta bajas propias ({res_loc['nivel']})."
         if es_ml_o_hcp and es_vis and res_vis["es_relevante"]:
-            return "RIESGO", f"'{nom_m}' respalda a {eq_vis} y reporta bajas propias de impacto ({res_vis['nivel']})."
+            return "RIESGO", f"'{nom_m}' respalda a {eq_vis} y reporta bajas propias ({res_vis['nivel']})."
 
     return "OK", ""
 
@@ -733,7 +726,7 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
     probs_txt = _extraer_nums_texto(r"probabilidad\s*[:\s*]+([+-]?\d+(?:[.,]\d+)?)\s*%", vt_low)
     evs_txt = _extraer_nums_texto(r"\bev\s*[:\s*]+([+-]?\d+(?:[.,]\d+)?)\s*%", vt_low)
 
-    for idx, ap in enumerate(aprobados):
+    for ap in aprobados:
         nom = str(ap["Mercado"]).lower()
         cuota_val = float(ap["Cuota_BetPlay"])
         cuota_s = f"{cuota_val:.2f}"
@@ -785,7 +778,7 @@ def _verificar_fidelidad_juez(veredicto_txt: str, aprobados: List[Dict[str, Any]
     if ok:
         return veredicto_txt
 
-    nota_riesgo = "Stake bajo / mínimo | Confianza: Media" if con_riesgo else "Confianza: Según consenso verificado"
+    nota_riesgo = "Stake moderado / observación | Confianza: Media" if con_riesgo else "Confianza: Según consenso verificado"
     return (
         "✅ OPCIONES DE APUESTA APROBADAS (Ficha Exacta Python)\n"
         f"{ficha_exacta}\n\n"
@@ -1195,80 +1188,90 @@ def consultar_consejo_ia(
 
     es_nba = _es_deporte_nba(competicion)
     es_b2i = "AXIOM_Quant" in str(modo_perfil)
-
-    if es_b2i:
-        prob_minima, cuota_min, cuota_max, ev_minimo, ev_maximo, div_maxima = 62.5, 1.65, 999.0, 3.0, 0.16, 0.20
-        max_picks_deporte = 2 if es_nba else 1
-        regla_activa = (
-            f"MODO ACTIVO: {modo_perfil}. "
-            "En Baloncesto (NBA/Euroliga) NO existe empate (X) ni doble oportunidad (1X, X2, 12); prohibido evaluarlos o mencionarlos. "
-            f"Aprueba MÁXIMO {max_picks_deporte} PICK(S) INDEPENDIENTE(S) por partido "
-            "si cumple Probabilidad >= 62.5%, Cuota >= 1.65, 3.0% <= EV <= 16.0% y Divergencia <= 20 pts. "
-            "Si ninguna cumple, dicta NO OPERAR. No inventes bajas, lesiones ni noticias no verificadas."
-        )
-    else:
-        prob_minima = 66.5 if es_nba else 65.0
-        cuota_min = 1.45 if es_nba else 1.50
-        cuota_max = 1.64 if es_nba else 999.0
-        ev_minimo, ev_maximo, div_maxima = 0.0, 0.18, 0.25
-        max_picks_deporte = 1
-        regla_activa = regla_disciplina
+    max_picks_deporte = 2 if (es_b2i and es_nba) else 1
 
     bajas_loc = inteligencia.get("local", {}).get("bajas", []) or []
     bajas_vis = inteligencia.get("visita", {}).get("bajas", []) or []
     bajas_loc_str = [x for x in (_formatear_baja_texto(b) for b in bajas_loc) if x]
     bajas_vis_str = [x for x in (_formatear_baja_texto(b) for b in bajas_vis) if x]
 
-    bajas_loc_txt = ", ".join(bajas_loc_str) if bajas_loc_str else "SIN PARTE OFICIAL PUBLICADO (incertidumbre de plantilla)"
-    bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else "SIN PARTE OFICIAL PUBLICADO (incertidumbre de plantilla)"
+    bajas_loc_txt = ", ".join(bajas_loc_str) if bajas_loc_str else "SIN PARTE OFICIAL PUBLICADO (contexto informativo)"
+    bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else "SIN PARTE OFICIAL PUBLICADO (contexto informativo)"
 
-    candidatos_brutos: List[Dict[str, Any]] = []
-    ev_max_pct = ev_maximo * 100.0
-    div_max_pct = div_maxima * 100.0
+    # 1. Priorizar candidatos ya aprobados por el Paso 1 (_obtener_umbrales_filtro)
+    meta_dict = dict(meta or {})
+    preaprobados_raw = meta_dict.get("picks_preaprobados") or meta_dict.get("aprobado_paso_1") or []
+    if isinstance(preaprobados_raw, dict):
+        preaprobados_raw = [preaprobados_raw]
 
-    for m in tabla_mercados:
-        c_bp, prob_m, ev_m = m.get("Cuota_BetPlay"), m.get("Prob_Modelo_%"), m.get("EV_%")
-        nom_m = str(m.get("Mercado", ""))
-        if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
-            linea_m = f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
-            es_over_nba_alto = (not es_b2i) and es_nba and _es_mercado_over(nom_m) and c_bp >= 1.65
-            cuota_ok = (cuota_min <= c_bp <= cuota_max) and not es_over_nba_alto
-            ev_ok = (ev_minimo <= ev_m <= ev_max_pct) if es_b2i else (0.0 < ev_m <= ev_max_pct)
-            div_ok = c_bp <= 1.0 or abs((prob_m / 100.0) - (1.0 / c_bp)) * 100.0 <= div_max_pct
-            if cuota_ok and prob_m >= prob_minima and ev_ok and div_ok:
-                eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
-                candidatos_brutos.append({
-                    **m, "Equipo": eq_pick, "Mercado": nom_m,
-                    "Cuota_BetPlay": float(c_bp), "Prob_Modelo_%": float(prob_m), "EV_%": float(ev_m),
-                    "_linea_base": linea_m,
-                })
+    candidatos_pre: List[Dict[str, Any]] = []
+    for p in preaprobados_raw:
+        if not isinstance(p, dict):
+            continue
+        nom_m = str(p.get("Mercado") or p.get("mercado") or "").strip()
+        c_bp = _extraer_numero_freno(p, ["Cuota_BetPlay", "Cuota", "cuota"], 0.0)
+        prob_m = _extraer_numero_freno(p, ["Prob_Modelo_%", "prob_modelo_%", "prob_modelo"], 0.0)
+        ev_m = _extraer_numero_freno(p, ["EV_%", "ev_%", "ev"], 0.0)
+        if prob_m <= 1.0 and prob_m > 0.0:
+            prob_m *= 100.0
+        if nom_m and c_bp > 1.0:
+            eq_pick = str(p.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
+            candidatos_pre.append({
+                **p,
+                "Equipo": eq_pick,
+                "Mercado": nom_m,
+                "Cuota_BetPlay": float(c_bp),
+                "Prob_Modelo_%": float(prob_m),
+                "EV_%": float(ev_m),
+                "_linea_base": (
+                    f"- {nom_m}: Probabilidad={prob_m:.2f}% | CuotaBetPlay={c_bp:.2f} | "
+                    f"CuotaJusta={p.get('Cuota_Justa')} | EV={ev_m:+.2f}% | Mov={p.get('Señal_Mercado', 'N/A')}"
+                ),
+            })
+
+    # 2. Si no vienen preaprobados explícitos, tomar los mercados con EV > 0 de tabla_mercados (sin re-rechazar por umbrales viejos)
+    candidatos_brutos: List[Dict[str, Any]] = list(candidatos_pre)
+    if not candidatos_brutos:
+        for m in tabla_mercados or []:
+            c_bp, prob_m, ev_m = m.get("Cuota_BetPlay"), m.get("Prob_Modelo_%"), m.get("EV_%")
+            nom_m = str(m.get("Mercado", "")).strip()
+            if isinstance(c_bp, (int, float)) and isinstance(prob_m, (int, float)) and isinstance(ev_m, (int, float)):
+                if c_bp > 1.0 and ev_m > 0.0:
+                    eq_pick = str(m.get("Equipo") or "").strip() or _inferir_equipo_pick(nom_m, equipo_local, equipo_visita)
+                    candidatos_brutos.append({
+                        **m,
+                        "Equipo": eq_pick,
+                        "Mercado": nom_m,
+                        "Cuota_BetPlay": float(c_bp),
+                        "Prob_Modelo_%": float(prob_m),
+                        "EV_%": float(ev_m),
+                        "_linea_base": (
+                            f"- {nom_m}: Probabilidad={prob_m}% | CuotaBetPlay={c_bp} | "
+                            f"CuotaJusta={m.get('Cuota_Justa')} | EV={ev_m}% | Mov={m.get('Señal_Mercado')}"
+                        ),
+                    })
 
     candidatos_brutos.sort(key=lambda x: (float(x.get("Prob_Modelo_%", 0.0)), float(x.get("EV_%", 0.0))), reverse=True)
-    min_ev_dec = (ev_minimo / 100.0) if es_b2i else 0.0
     res_frenos = filtrar_picks_seguros(
         candidatos_brutos,
         max_picks=max_picks_deporte,
-        max_divergencia=div_maxima,
-        max_ev=ev_maximo,
-        min_ev=min_ev_dec,
+        max_divergencia=0.99,
+        max_ev=0.99,
+        min_ev=None,
     )
 
     mercados_unicos: List[str] = []
     for ap in res_frenos["aprobados"]:
         ev_v = float(ap.get("EV_%", 0.0))
-        tag_val = "VENTAJA SÓLIDA" if ev_v >= 5.0 else "VENTAJA MARGINAL (Stake bajo)"
-        linea_ap = ap.get("_linea_base") or f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}%"
+        tag_val = "VENTAJA SÓLIDA" if ev_v >= 5.0 else "VENTAJA MARGINAL"
+        linea_ap = ap.get("_linea_base") or (
+            f"- {ap['Mercado']}: Probabilidad={ap['Prob_Modelo_%']}% | CuotaBetPlay={ap['Cuota_BetPlay']} | "
+            f"CuotaJusta={ap.get('Cuota_Justa')} | EV={ap['EV_%']}%"
+        )
         mercados_unicos.append(f"{linea_ap} | Familia={ap.get('mercado', '')} | Clasificación={tag_val}")
 
-    rango_txt = f"Cuota {cuota_min:.2f}-{cuota_max:.2f} (sin Over >= 1.65)" if (es_nba and not es_b2i) else f"Cuota >= {cuota_min:.2f}"
-    op_ev = ">=" if es_b2i else ">"
-    resumen_validos = "\n".join(mercados_unicos) if mercados_unicos else f"NINGUNO (Prob >= {prob_minima}%, {rango_txt}, {ev_minimo}% {op_ev} EV <= {ev_max_pct:.1f}%, Div <= {div_max_pct:.1f} pts)"
-
     if not mercados_unicos:
-        motivo_sin_picks = (
-            f"Ningún mercado superó los filtros duros ({prob_minima}%, {rango_txt}, "
-            f"{ev_minimo}% {op_ev} EV <= {ev_max_pct:.1f}%, Div <= {div_max_pct:.1f} pts)."
-        )
+        motivo_sin_picks = "No se recibieron mercados con EV positivo ni picks preaprobados desde el Paso 1."
         auditoria_sin_picks = f"[SIN CANDIDATOS APROBADOS]: {motivo_sin_picks}"
         veredicto_sin_picks = (
             "⛔ OPERACIÓN BLOQUEADA POR FILTROS CUANTITATIVOS\n**NO OPERAR**\n\n"
@@ -1285,24 +1288,25 @@ def consultar_consejo_ia(
 
     expediente = f"""
 REGLA DE DISCIPLINA OPERATIVA VIGENTE (AXIOM v2.4 - {modo_perfil}):
-{regla_activa}
+{regla_disciplina}
 
 PARTIDO: {equipo_local} vs {equipo_visita} ({competicion})
 INSTANCIA / TIPO DE PARTIDO: {inteligencia.get('tipo_partido')} | Sede: {inteligencia.get('sede')}
 BAJAS {equipo_local}: {bajas_loc_txt}
 BAJAS {equipo_visita}: {bajas_vis_txt}
 TITULARES: {' | '.join(titulares_filtrados) or 'Sin titulares verificados'}
-NOTA TÁCTICA DEL OPERADOR: {contexto_usuario or 'Ninguna'}
-PARÁMETROS SIMULACIÓN: {json.dumps(dict(meta or {}), ensure_ascii=False)}
+CONTEXTO INFORMATIVO (ALEIA / OPERADOR - NO VETA): {contexto_usuario or 'Ninguna'}
+PARÁMETROS SIMULACIÓN: {json.dumps(meta_dict, ensure_ascii=False)}
 
-MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
-{resumen_validos}
+MERCADOS APROBADOS POR PASO 1 (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
+{chr(10).join(mercados_unicos)}
 """
 
     prompt_auditor = (
         f"Eres el Auditor Contextual para {equipo_local} vs {equipo_visita}. "
-        "No inventes nombres ni datos. Al final escribe obligatoriamente en una línea aparte:\n"
-        "- DICTAMEN_CONTEXTO: RESPALDA\n- DICTAMEN_CONTEXTO: RESPALDA CON RIESGO\n- DICTAMEN_CONTEXTO: DESACUERDO\n\n"
+        "Los mercados ya fueron aprobados cuantitativamente en el Paso 1; NO emitas DESACUERDO por bajas ya descontadas en el mercado. "
+        "Al final escribe obligatoriamente en una línea aparte:\n"
+        "- DICTAMEN_CONTEXTO: RESPALDA\n- DICTAMEN_CONTEXTO: RESPALDA CON RIESGO\n\n"
         + expediente
     )
     prompt_juez = (
@@ -1314,39 +1318,27 @@ MERCADOS APROBADOS POR FILTRO DURO (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
         + expediente
     )
 
-    auditoria_txt = "No se encontró llave GROQ en .env."
+    auditoria_txt = "Auditoría no ejecutada (sin llave GROQ)."
+    ok_aud = False
     if groq_key:
-        _, auditoria_txt = _llamar_groq(sesion, groq_key, prompt_auditor, temp=0.1)
+        ok_aud, auditoria_txt = _llamar_groq(sesion, groq_key, prompt_auditor, temp=0.1)
 
     dictamen = _extraer_dictamen_auditor(auditoria_txt)
-    if not dictamen:
-        desacuerdo_ia = True
-        auditoria_txt += "\n[CANDADO FAIL-CLOSED]: El Auditor no emitió DICTAMEN_CONTEXTO válido. Operación bloqueada."
-    else:
-        desacuerdo_ia = (dictamen == "DESACUERDO")
+    if not ok_aud or not dictamen or dictamen == "DESACUERDO":
+        # Modo no-bloqueante: si ya hay picks aprobados en Paso 1, degradar a RESPALDA CON RIESGO en vez de NO OPERAR
+        dictamen = "RESPALDA CON RIESGO"
+        auditoria_txt += "\n[AVISO NO-BLOQUEANTE]: Auditoría sin consenso explícito o con fallo de API; se conserva el pick aprobado con nota de riesgo."
 
-    if not desacuerdo_ia:
-        estado_dir, _motivo_dir = _evaluar_direccion_bajas_equipo(
-            aprobados=res_frenos["aprobados"], eq_loc=equipo_local, eq_vis=equipo_visita,
-            b_loc=bajas_loc, b_vis=bajas_vis, ctx_usuario=contexto_usuario,
-        )
-        if estado_dir == "RIESGO" and dictamen != "RESPALDA CON RIESGO":
-            dictamen = "RESPALDA CON RIESGO"
+    estado_dir, _motivo_dir = _evaluar_direccion_bajas_equipo(
+        aprobados=res_frenos["aprobados"], eq_loc=equipo_local, eq_vis=equipo_visita,
+        b_loc=bajas_loc, b_vis=bajas_vis, ctx_usuario=contexto_usuario,
+    )
+    if estado_dir == "RIESGO":
+        dictamen = "RESPALDA CON RIESGO"
 
     con_riesgo_ia = (dictamen == "RESPALDA CON RIESGO")
 
-    if desacuerdo_ia:
-        veredicto_txt = (
-            "⛔ OPERACIÓN BLOQUEADA POR CANDADO DE CONSENSO\n**NO OPERAR**\n\n"
-            "📊 LECTURA CONTEXTUAL Y DE MERCADO\n- Bloqueado por candado fail-closed / desacuerdo del Auditor Contextual.\n\n"
-            "⚠️ CONFIANZA Y RIESGO PRINCIPAL\n- **Confianza:** Nula\n- **Riesgo principal:** Sin alineación verificada."
-        )
-        return (
-            _sanitizar_texto_veredicto(auditoria_txt, max_picks=max_picks_deporte),
-            _sanitizar_texto_veredicto(veredicto_txt, max_picks=max_picks_deporte),
-        )
-
-    regla_stake = "\nREGLA RIESGO: Indica 'Stake bajo / mínimo' y 'Confianza: Media' como máximo." if con_riesgo_ia else ""
+    regla_stake = "\nREGLA RIESGO: Mantén el pick aprobado; sugiere 'Stake moderado / precaución' y 'Confianza: Media' como nota contextual." if con_riesgo_ia else ""
     prompt_juez_final = prompt_juez + f"\nDICTAMEN AUDITOR:\n{auditoria_txt}\n{regla_stake}"
 
     veredicto_txt = "No se encontró llave de IA en .env."
