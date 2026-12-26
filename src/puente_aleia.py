@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 import sys
 
 # 1) Intenta importar cerebro_aleia desde la misma carpeta src (ideal para Streamlit Cloud)
@@ -73,6 +74,85 @@ def _guardar_cache(data: dict) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def extraer_bajas_estructuradas_aleia(
+    texto_reporte: str,
+    equipo_local: str,
+    equipo_visitante: str,
+) -> dict:
+    """
+    Extrae listas estructuradas de bajas (OUT, DOUBTFUL, QUESTIONABLE, DAY-TO-DAY)
+    a partir del reporte táctico de Aleia y estima un ajuste de puntos sugerido.
+    """
+    loc_low = (equipo_local or "").strip().lower()
+    vis_low = (equipo_visitante or "").strip().lower()
+    tok_loc = [t for t in re.findall(r"[a-z0-9]+", loc_low) if len(t) > 3]
+    tok_vis = [t for t in re.findall(r"[a-z0-9]+", vis_low) if len(t) > 3]
+
+    bajas_local: list[str] = []
+    bajas_visita: list[str] = []
+    bajas_sin_asignar: list[str] = []
+
+    patron_estado = re.compile(
+        r"\b(out|doubtful|questionable|day[-\s]?to[-\s]?day)\b",
+        flags=re.IGNORECASE,
+    )
+
+    equipo_actual = None  # "local" | "visita" | None
+    for linea_raw in (texto_reporte or "").splitlines():
+        linea = linea_raw.strip()
+        if not linea:
+            continue
+        low = linea.lower()
+
+        match_loc = any(re.search(rf"\b{re.escape(t)}\b", low) for t in tok_loc)
+        match_vis = any(re.search(rf"\b{re.escape(t)}\b", low) for t in tok_vis)
+        if match_loc and not match_vis:
+            equipo_actual = "local"
+        elif match_vis and not match_loc:
+            equipo_actual = "visita"
+
+        m_est = patron_estado.search(linea)
+        if not m_est:
+            continue
+
+        estado = m_est.group(1).upper().replace(" ", "-")
+        limpia = re.sub(r"^[\-\*\•\d\.\)\s]+", "", linea).strip()
+        item = limpia if estado in limpia.upper() else f"{limpia} ({estado})"
+
+        if equipo_actual == "local":
+            if item not in bajas_local:
+                bajas_local.append(item)
+        elif equipo_actual == "visita":
+            if item not in bajas_visita:
+                bajas_visita.append(item)
+        else:
+            if item not in bajas_sin_asignar:
+                bajas_sin_asignar.append(item)
+
+    def _penalizacion(lista: list[str]) -> float:
+        pts = 0.0
+        for it in lista:
+            l = it.lower()
+            if "out" in l:
+                pts += 3.0
+            elif "doubtful" in l:
+                pts += 1.5
+            elif "questionable" in l or "day-to-day" in l or "day to day" in l:
+                pts += 0.5
+        return round(min(12.0, pts), 1)
+
+    pen_loc = _penalizacion(bajas_local)
+    pen_vis = _penalizacion(bajas_visita)
+
+    return {
+        "bajas_local": bajas_local,
+        "bajas_visita": bajas_visita,
+        "bajas_sin_asignar": bajas_sin_asignar,
+        "ajuste_ataque_local_sugerido": -pen_loc,
+        "ajuste_ataque_visita_sugerido": -pen_vis,
+    }
 
 
 def _buscar_web_tavily(
@@ -219,6 +299,12 @@ def consultar_parte_oficial_aleia(
             ts_guardado = datetime.fromisoformat(registro.get("timestamp", ""))
             if (ahora - ts_guardado) <= timedelta(minutes=TTL_CACHE_MINUTOS):
                 registro["desde_cache"] = True
+                if "bajas_estructuradas" not in registro:
+                    registro["bajas_estructuradas"] = extraer_bajas_estructuradas_aleia(
+                        registro.get("reporte_tactico", ""),
+                        equipo_local,
+                        equipo_visitante,
+                    )
                 return registro
         except Exception:
             pass
@@ -229,6 +315,7 @@ def consultar_parte_oficial_aleia(
             "alerta_critica": True,
             "mensaje_estado": f"No se pudo importar cerebro_aleia.py ({ERROR_IMPORT_ALEIA})",
             "reporte_tactico": "",
+            "bajas_estructuradas": extraer_bajas_estructuradas_aleia("", equipo_local, equipo_visitante),
             "ruta_usada": "Error de importación",
             "timestamp": ahora.isoformat(),
             "desde_cache": False,
@@ -371,6 +458,11 @@ def consultar_parte_oficial_aleia(
         "no está programado",
     ]
     alerta_critica = any(m in veredicto_low for m in marcadores_alerta)
+    bajas_estructuradas = extraer_bajas_estructuradas_aleia(
+        veredicto,
+        equipo_local,
+        equipo_visitante,
+    )
 
     registro_salida = {
         "ok": True,
@@ -380,6 +472,7 @@ def consultar_parte_oficial_aleia(
         "competicion": competicion,
         "fecha_partido": fecha_ref,
         "reporte_tactico": veredicto,
+        "bajas_estructuradas": bajas_estructuradas,
         "ruta_usada": resultado_aleia.get("ruta_usada", ORIGEN_ALEIA),
         "datos_crudos_espn": (resultado_aleia.get("datos_vivos") or "")[:3000],
         "timestamp": ahora.isoformat(),
