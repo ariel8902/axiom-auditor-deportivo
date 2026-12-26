@@ -1692,24 +1692,23 @@ if filtro_res:
             f"Filtro activo: **{modo_perfil}**"
         )
         st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
-    else:
+
+        # v2.5 Modo Sombra: referencia visual de Pinnacle
+        _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
+
+        if picks_candidatos_activos:
+            cand = picks_candidatos_activos[0]
+            st.success(
+                f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
+                f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%)."
+            )
+        else:
+            st.error(
+                f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
+                "Ningún mercado superó los filtros de Prob/Cuota/EV. No es necesario consultar a Aleia."
+            )
+        else:
         st.info("Pega las cuotas reales de BetPlay arriba y presiona '1. Evaluar Cuotas y Correr Monte Carlo' para ver la tabla.")
-
-    # v2.5 Modo Sombra: referencia visual de Pinnacle (no registra CSV en Paso 1 ni altera v2.4)
-    _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
-
-    if picks_candidatos_activos:
-        cand = picks_candidatos_activos[0]
-        st.success(
-            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)):** `{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
-            f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
-            "Ya puedes avanzar al **Paso 2 (Parte Oficial en Aleia)** para verificar bajas."
-        )
-    else:
-        st.error(
-            f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
-            "Ningún mercado superó los filtros de Prob/Cuota/EV. No es necesario consultar a Aleia."
-        )
 
 # ==============================================================================
 # PASO 2: PARTE OFICIAL EN ALEIA (SOLO SI HAY VALOR MATEMÁTICO)
