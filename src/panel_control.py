@@ -1599,10 +1599,22 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 
     _axiom_reset_partido(clave_partido, clave_parte_fecha)
 
-    with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
+with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
             intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
             st.session_state["intel"][clave_partido] = intel
+
+        # Anclaje en vivo a Pinnacle (The Odds API) antes de correr Monte Carlo
+        if _es_nba(comp_sel) and intel is not None:
+            try:
+                consenso_pin = obtener_consenso_pinnacle_odds_api(comp_sel, eq_loc, eq_vis)
+                if isinstance(consenso_pin, dict):
+                    if consenso_pin.get("total_linea"):
+                        intel["pinnacle_total"] = float(consenso_pin["total_linea"])
+                    if consenso_pin.get("spread_local") is not None:
+                        intel["pinnacle_spread_local"] = float(consenso_pin["spread_local"])
+            except Exception:
+                pass
 
         if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
             aj_atq_loc = _a_float_seguro(intel.get("ajuste_ataque_local"), 0.0)
