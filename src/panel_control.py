@@ -1629,7 +1629,7 @@ else:
                 )
 
             bajas_no_mod = log_juez.get("bajas_confirmadas_no_modeladas") or []
-            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
+            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else meta_para_auditar.get("goles_esperados_totales")
             res_multi = evaluar_candado_under_picks(
                 picks=picks_candidatos_activos,
                 linea=_extraer_linea_limpia(pick_unico.get("Mercado", "")),
