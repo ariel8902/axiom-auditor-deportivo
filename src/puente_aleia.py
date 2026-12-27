@@ -649,7 +649,7 @@ def _buscar_web_tavily(
     import requests
 
     query = f"{equipo_local} vs {equipo_visitante} confirmed lineups injuries team news {competicion}".strip()
-    url = "[https://api.tavily.com/search](https://api.tavily.com/search)"
+    url = "https://api.tavily.com/search"
     payload = {
         "api_key": api_key,
         "query": query,
