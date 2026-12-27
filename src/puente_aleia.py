@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 import hashlib
 import json
@@ -194,9 +195,17 @@ def _parsear_fecha_publicacion(valor: str | None) -> datetime | None:
     if not s:
         return None
     try:
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
+        s_iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(s_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt is None:
+            return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
@@ -555,6 +564,21 @@ def _extraer_hechos_json_del_texto(texto: str) -> tuple[str, dict | None, str | 
     return texto_limpio, normalizado, None
 
 
+def _hechos_json_es_util(hechos_obj: dict | None) -> bool:
+    if not isinstance(hechos_obj, dict):
+        return False
+    if bool(hechos_obj.get("partido_verificado", False)):
+        return True
+    if hechos_obj.get("hechos"):
+        return True
+    alin = hechos_obj.get("alineacion_confirmada")
+    if isinstance(alin, dict) and (alin.get("local") or alin.get("visita")):
+        return True
+    if isinstance(alin, list) and len(alin) > 0:
+        return True
+    return False
+
+
 def extraer_bajas_estructuradas_aleia(
     texto_reporte: str,
     equipo_local: str,
@@ -641,7 +665,7 @@ def _buscar_web_tavily(
     fecha_ref: str,
     max_resultados: int = 8,
 ) -> tuple[list[dict], list[dict], str]:
-    """Consulta la web en vivo usando Tavily API con lista blanca/negra y filtro temporal."""
+    """Consulta la web en vivo usando Tavily API en modo news con lista blanca/negra y filtro temporal."""
     api_key = _obtener_tavily_api_key()
     if not api_key:
         raise RuntimeError("TAVILY_API_KEY no encontrada en entorno ni en st.secrets.")
@@ -649,10 +673,11 @@ def _buscar_web_tavily(
     import requests
 
     query = f"{equipo_local} vs {equipo_visitante} confirmed lineups injuries team news {competicion}".strip()
-    url = "https://api.tavily.com/search"
+    url = "url = "https://api.tavily.com/search"
     payload = {
         "api_key": api_key,
         "query": query,
+        "topic": "news",
         "search_depth": "advanced",
         "max_results": max_resultados,
         "include_answer": False,
@@ -847,7 +872,7 @@ def consultar_parte_oficial_aleia(
     1) Consulta ESPN vía Aleia (sede, competición, existencia y bajas NBA).
     2) En FÚTBOL, el respaldo web filtrado con lista blanca (Tavily -> ddgs) se ejecuta SIEMPRE
        (no solo cuando ESPN está vacío) para evitar contradicciones o ruido del primer reporte.
-       Si el respaldo web devuelve hechos_json válido, sus hechos y alineación pisan al reporte libre.
+       Si el respaldo web devuelve hechos_json útil, sus hechos y alineación pisan al reporte libre.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -1012,11 +1037,12 @@ def consultar_parte_oficial_aleia(
                     )
                     veredicto_low = veredicto.lower()
                     respaldo_web_exitoso = True
-                    # Sus hechos verificados pisan al reporte libre
+                    # Solo pisa hechos_json_final si el nuevo JSON es útil o el actual no lo es
                     if hechos_json_tav is not None:
-                        hechos_json_final = hechos_json_tav
-                        error_hechos_final = None
-                    elif err_hechos_tav:
+                        if _hechos_json_es_util(hechos_json_tav) or not _hechos_json_es_util(hechos_json_final):
+                            hechos_json_final = hechos_json_tav
+                            error_hechos_final = None
+                    elif err_hechos_tav and not _hechos_json_es_util(hechos_json_final):
                         error_hechos_final = err_hechos_tav
         except Exception as _err_tav:
             veredicto += f"\n\n[Aviso Tavily Search: {_err_tav}]"
@@ -1078,9 +1104,10 @@ def consultar_parte_oficial_aleia(
                         veredicto_low = veredicto.lower()
                         respaldo_web_exitoso = True
                         if hechos_json_ddgs is not None:
-                            hechos_json_final = hechos_json_ddgs
-                            error_hechos_final = None
-                        elif err_hechos_ddgs:
+                            if _hechos_json_es_util(hechos_json_ddgs) or not _hechos_json_es_util(hechos_json_final):
+                                hechos_json_final = hechos_json_ddgs
+                                error_hechos_final = None
+                        elif err_hechos_ddgs and not _hechos_json_es_util(hechos_json_final):
                             error_hechos_final = err_hechos_ddgs
                 else:
                     veredicto += "\n\n[Aviso: Neither Tavily nor ddgs returned verified results from whitelist. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
