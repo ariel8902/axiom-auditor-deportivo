@@ -274,11 +274,13 @@ def evaluar_candado_under_residual(
             "bajas_sin_clasificar": sin_clasificar,
         }
 
+    if base_puntos is None and float(linea) < 20.0:
+        base_puntos = float(linea)
     empuje_neto = _empuje_neto_bajas_no_modeladas(
-        bajas_no_modeladas=bajas_no_modeladas,
-        liga=liga,
-        base_puntos=base_puntos,
-    )
+            bajas_no_modeladas=bajas_no_modeladas,
+            liga=liga,
+            base_puntos=base_puntos,
+        )
 
     veto = empuje_neto >= (colchon * fraccion_umbral)
     motivo = (
