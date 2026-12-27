@@ -77,29 +77,27 @@ def registrar_picks_aprobados(
     else:
         dictamen = "RESPALDA"
         stake = "Estandar"
+        aprobados: List[Dict[str, Any]] = []
+        for fila in tabla_completa or []:
+            mercado = str(fila.get("Mercado") or "").strip()
+            prob = _a_float_seguro(fila.get("Prob_Modelo_%"))
+            cuota = _a_float_seguro(fila.get("Cuota_BetPlay"))
+            ev = _a_float_seguro(fila.get("EV_%"))
+            stake_pct = _a_float_seguro(fila.get("Stake_%"))
 
-    aprobados: List[Dict[str, Any]] = []
-    for fila in tabla_completa or []:
-        mercado = str(fila.get("Mercado") or "").strip()
-        prob = _a_float_seguro(fila.get("Prob_Modelo_%"))
-        cuota = _a_float_seguro(fila.get("Cuota_BetPlay"))
-        ev = _a_float_seguro(fila.get("EV_%"))
+            if not mercado or prob is None or cuota is None or ev is None:
+                continue
+            if stake_pct is None or stake_pct <= 0 or ev <= 0:
+                continue
 
-        if not mercado or prob is None or cuota is None or ev is None:
-            continue
-
-        if cuota >= 1.45 and prob >= 65.0 and ev > 0:
-            merc_norm = _normalizar_clave(mercado)
-            # Valida coincidencia directa o por parte final tras guion (ej. "total de goles - menos de 2.5")
-            sub_merc = _normalizar_clave(mercado.split("-")[-1]) if "-" in mercado else merc_norm
-            if merc_norm in ver_norm or (len(sub_merc) >= 6 and sub_merc in ver_norm):
-                aprobados.append({
-                    "Mercado": mercado,
-                    "Prob_Modelo_%": prob,
-                    "Cuota_Justa": _a_float_seguro(fila.get("Cuota_Justa")) or 0.0,
-                    "Cuota_BetPlay": cuota,
-                    "EV_%": ev,
-                })
+            aprobados.append({
+                "Mercado": mercado,
+                "Prob_Modelo_%": prob,
+                "Cuota_Justa": _a_float_seguro(fila.get("Cuota_Justa")) or 0.0,
+                "Cuota_BetPlay": cuota,
+                "EV_%": ev,
+                "Stake_%": stake_pct,
+            })
 
     if not aprobados:
         return 0
@@ -137,7 +135,7 @@ def registrar_picks_aprobados(
                 "Cuota_Tomada": f"{fila['Cuota_BetPlay']:.2f}".replace(".", ","),
                 "EV_%": f"{fila['EV_%']:.2f}".replace(".", ","),
                 "Dictamen_Auditor": dictamen,
-                "Stake_Sugerido": stake,
+                                "Stake_Sugerido": f"{fila['Stake_%']:.2f}%".replace(".", ","),
                 "Cuota_Cierre": "",
                 "Resultado": "",
                 "Ganancia_Neta": "",
