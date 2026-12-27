@@ -762,6 +762,78 @@ def _buscar_web_ddgs_multiquery(
     return [], ultimo_descartados, queries[-1]
 
 
+def _resumir_hechos_diag(hechos_obj: dict | None) -> str:
+    if not isinstance(hechos_obj, dict):
+        return "None (sin bloque ===HECHOS_JSON=== válido)"
+    pv = bool(hechos_obj.get("partido_verificado", False))
+    n_hechos = len(hechos_obj.get("hechos") or [])
+    alin = hechos_obj.get("alineacion_confirmada")
+    if isinstance(alin, dict):
+        n_loc = len(alin.get("local") or [])
+        n_vis = len(alin.get("visita") or [])
+    elif isinstance(alin, list):
+        n_loc = len(alin)
+        n_vis = 0
+    else:
+        n_loc = 0
+        n_vis = 0
+    return f"partido_verificado={str(pv).lower()}, hechos={n_hechos}, alineacion_local={n_loc}, alineacion_visita={n_vis}"
+
+
+def _construir_bloque_diagnostico(
+    tav_aprobadas: list[dict],
+    tav_descartadas: list[dict],
+    ddgs_usado: bool,
+    hechos_sensor: dict | None,
+    hechos_final: dict | None,
+    conflictos_resueltos: list[dict],
+) -> tuple[str, dict]:
+    n_ap = len(tav_aprobadas or [])
+    n_desc = len(tav_descartadas or [])
+
+    lineas = [
+        "--- DIAGNÓSTICO ALEIA ---",
+        f"Tavily: {n_ap} aprobadas, {n_desc} descartadas"
+        + (" (ALERTA: Tavily aprobó 0 fuentes)" if n_ap == 0 else ""),
+    ]
+
+    if n_ap > 0:
+        lineas.append("Aprobadas:")
+        for r in (tav_aprobadas or [])[:8]:
+            dom = _extraer_host(str(r.get("url") or "")) or "sin_dominio"
+            niv = r.get("nivel_fuente", "?")
+            fv = str(bool(r.get("fecha_verificada", False))).lower()
+            tit = str(r.get("title") or "").strip().replace("\n", " ")[:80]
+            lineas.append(f"  - {dom} | nivel {niv} | fecha_verificada={fv} | {tit}")
+    else:
+        lineas.append("Aprobadas: ninguna (0 fuentes aprobadas por lista blanca/filtros)")
+
+    if n_desc > 0:
+        lineas.append("Descartadas:")
+        for d in (tav_descartadas or [])[:8]:
+            dom = _extraer_host(str(d.get("url") or "")) or "sin_dominio"
+            mot = str(d.get("motivo") or "desconocido")
+            lineas.append(f"  - {dom} | {mot}")
+    else:
+        lineas.append("Descartadas: ninguna")
+
+    lineas.append(f"DDGS usado: {'sí' if ddgs_usado else 'no'}")
+    lineas.append(f"Hechos JSON sensor: {_resumir_hechos_diag(hechos_sensor)}")
+    lineas.append(f"Hechos JSON final: {_resumir_hechos_diag(hechos_final)}")
+    lineas.append(f"Conflictos resueltos: {len(conflictos_resueltos or [])}")
+
+    texto_diag = "\n".join(lineas)
+    dict_diag = {
+        "tavily_aprobadas": n_ap,
+        "tavily_descartadas": n_desc,
+        "ddgs_usado": ddgs_usado,
+        "hechos_json_sensor": _resumir_hechos_diag(hechos_sensor),
+        "hechos_json_final": _resumir_hechos_diag(hechos_final),
+        "conflictos_resueltos": len(conflictos_resueltos or []),
+    }
+    return texto_diag, dict_diag
+
+
 def consultar_parte_oficial_aleia(
     deporte: str,
     competicion: str,
@@ -873,6 +945,11 @@ def consultar_parte_oficial_aleia(
     hechos_json_final = hechos_json_sensor
     error_hechos_final = err_hechos_sensor
 
+    # Variables de diagnóstico
+    diag_tav_aprobadas: list[dict] = []
+    diag_tav_descartadas: list[dict] = []
+    diag_ddgs_usado = False
+
     # OPCIÓN A: En FÚTBOL el respaldo web filtrado con lista blanca se ejecuta SIEMPRE
     if not es_nba:
         fuentes_descartadas_resumen: list[str] = []
@@ -886,6 +963,9 @@ def consultar_parte_oficial_aleia(
                 fecha_ref=fecha_ref,
                 max_resultados=8,
             )
+            diag_tav_aprobadas = list(resultados_tav or [])
+            diag_tav_descartadas = list(descartados_tav or [])
+
             fuentes_descartadas_resumen.extend(
                 f"{d.get('motivo')} ({_extraer_host(d.get('url', ''))})"
                 for d in (descartados_tav or [])
@@ -956,6 +1036,7 @@ def consultar_parte_oficial_aleia(
                     if str(d.get("motivo", "")).startswith("fuera_lista_blanca:")
                 )
                 if resultados_web:
+                    diag_ddgs_usado = True
                     fragmentos = "\n\n".join(
                         f"- [Nivel {r.get('nivel_fuente', 2)} | fecha_verificada={r.get('fecha_verificada', False)}] "
                         f"Título: {r.get('title', '')}\n"
@@ -1006,7 +1087,6 @@ def consultar_parte_oficial_aleia(
             except Exception as _err_ddg:
                 veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
 
-        # Si no hubo fuente aprobada pero sí dominios fuera de lista blanca (p. ej. club oficial no listado), avisar en el reporte
         if not respaldo_web_exitoso and fuentes_descartadas_resumen:
             unicos = sorted(set(fuentes_descartadas_resumen))[:6]
             veredicto += (
@@ -1015,10 +1095,21 @@ def consultar_parte_oficial_aleia(
             )
 
     # Regla anti-contradicción determinista en Python antes de devolver hechos_json
-    hechos_json_final, _conflictos_resueltos = _aplicar_reglas_anti_contradiccion(
+    hechos_json_final, conflictos_resueltos = _aplicar_reglas_anti_contradiccion(
         hechos_json_final,
         veredicto,
     )
+
+    # Diagnóstico visible al final de reporte_tactico
+    texto_diag, dict_diag = _construir_bloque_diagnostico(
+        tav_aprobadas=diag_tav_aprobadas,
+        tav_descartadas=diag_tav_descartadas,
+        ddgs_usado=diag_ddgs_usado,
+        hechos_sensor=hechos_json_sensor,
+        hechos_final=hechos_json_final,
+        conflictos_resueltos=conflictos_resueltos,
+    )
+    veredicto = f"{veredicto}\n\n{texto_diag}"
 
     # Alerta crítica SOLO si el partido no existe, no está programado hoy o la localía está invertida
     marcadores_alerta = [
@@ -1046,6 +1137,7 @@ def consultar_parte_oficial_aleia(
         "hechos_json": hechos_json_final,
         "error_hechos_json": error_hechos_final,
         "bajas_estructuradas": bajas_estructuradas,
+        "diagnostico_aleia": dict_diag,
         "ruta_usada": resultado_aleia.get("ruta_usada", ORIGEN_ALEIA),
         "datos_crudos_espn": (resultado_aleia.get("datos_vivos") or "")[:3000],
         "timestamp": ahora.isoformat(),
