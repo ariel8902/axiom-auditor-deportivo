@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 import hashlib
 import json
 import os
@@ -35,7 +36,354 @@ ARCHIVO_CACHE_PUENTE = os.path.join(
     "puente_aleia_axiom.json",
 )
 ZONA_COLOMBIA = timezone(timedelta(hours=-5))
-TTL_CACHE_MINUTOS = 120  # 2 horas de vigencia por partido
+TTL_CACHE_MINUTOS = 30  # Bajado de 120 a 30 min para no servir alineaciones viejas
+
+# ==============================================================================
+# FILTRO DE FUENTES, VIGENCIA, ANTI-BASURA Y ANTI-CONTRADICCIÓN
+# ==============================================================================
+DOMINIOS_NIVEL_1 = (
+    "premierleague.com",
+    "laliga.com",
+    "uefa.com",
+    "legaseriea.it",
+    "bundesliga.com",
+    "ligue1.com",
+    "fifa.com",
+    "conmebol.com",
+    "dimayor.com.co",
+    "nba.com",
+    "euroleaguebasketball.net",
+    "fiba.basketball",
+    "acb.com",
+    # Portales oficiales de clubes más frecuentes (ampliable según liga)
+    "manutd.com",
+    "nottinghamforest.co.uk",
+    "realmadrid.com",
+    "fcbarcelona.com",
+    "atleticodemadrid.com",
+    "arsenal.com",
+    "liverpoolfc.com",
+    "mancity.com",
+    "chelseafc.com",
+    "tottenhamhotspur.com",
+    "fcbayern.com",
+    "bvb.de",
+    "psg.fr",
+    "acmilan.com",
+    "inter.it",
+    "juventus.com",
+)
+
+DOMINIOS_NIVEL_2 = (
+    "bbc.com",
+    "bbc.co.uk",
+    "skysports.com",
+    "espn.com",
+    "espn.com.co",
+    "espndeportes.espn.com",
+    "theathletic.com",
+    "nytimes.com",
+    "reuters.com",
+    "apnews.com",
+    "theguardian.com",
+    "marca.com",
+    "as.com",
+    "gazzetta.it",
+    "lequipe.fr",
+    "kicker.de",
+    "transfermarkt.com",
+    "transfermarkt.es",
+)
+
+# Solo dominios reales válidos para exclude_domains en Tavily API
+DOMINIOS_LISTA_NEGRA_TAVILY = (
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "instagram.com",
+    "facebook.com",
+    "reddit.com",
+    "blogspot.com",
+    "wordpress.com",
+    "medium.com",
+    "substack.com",
+    "sportsgambler.com",
+    "forebet.com",
+    "windrawwin.com",
+    "predictz.com",
+    "fansided.com",
+    "sbnation.com",
+)
+
+# Palabras basura de URL/host: se aplican SOLO en Python (_clasificar_fuente_url)
+PALABRAS_BLOQUEO_URL = (
+    "tipster",
+    "betting",
+    "pronostico",
+    "pronósticos",
+    "apuestas",
+    "odds",
+    "picks",
+    "freebets",
+    "whoscored.com/articles",
+)
+
+TERMINOS_BASURA_TITULO = re.compile(
+    r"\b(transfer|rumour|rumor|gossip|prediction|predictions|betting\s+tip|betting\s+tips|"
+    r"fantasy|odds|preview\s+&\s+prediction|pron[oó]stico|apuesta|cuotas|fichaje|rumores)\b",
+    flags=re.IGNORECASE,
+)
+
+TERMINOS_ALINEACION = re.compile(
+    r"\b(starting\s+xi|lineup|line-up|confirmed\s+xi|alineaci[oó]n\s+confirmada|"
+    r"once\s+titular|formazioni\s+ufficiali|aufstellung|compositions)\b",
+    flags=re.IGNORECASE,
+)
+
+MAX_HORAS_LESIONES = 48
+MAX_HORAS_ALINEACIONES = 6
+
+
+def _extraer_host(url: str) -> str:
+    try:
+        netloc = urlparse((url or "").strip()).netloc.lower()
+        if netloc.startswith("www."):
+            netloc = netloc[4:]
+        return netloc
+    except Exception:
+        return ""
+
+
+def _clasificar_fuente_url(url: str) -> tuple[int, str]:
+    """
+    Retorna (nivel, motivo):
+      1 = Nivel 1 (oficial competición/club)
+      2 = Nivel 2 (prensa verificada)
+      0 = Bloqueada o fuera de lista blanca (no apta para bajas confirmadas)
+    """
+    if not url:
+        return 0, "sin_url"
+    u_low = url.lower()
+    host = _extraer_host(u_low)
+    if not host:
+        return 0, "url_invalida"
+
+    for dom_negro in DOMINIOS_LISTA_NEGRA_TAVILY:
+        if host == dom_negro or host.endswith("." + dom_negro):
+            return 0, f"lista_negra:{dom_negro}"
+
+    for palabra in PALABRAS_BLOQUEO_URL:
+        if palabra in host or palabra in u_low:
+            return 0, f"palabra_bloqueada:{palabra}"
+
+    for dom in DOMINIOS_NIVEL_1:
+        if host == dom or host.endswith("." + dom):
+            return 1, f"nivel_1:{dom}"
+
+    for dom in DOMINIOS_NIVEL_2:
+        if host == dom or host.endswith("." + dom):
+            return 2, f"nivel_2:{dom}"
+
+    return 0, f"fuera_lista_blanca:{host}"
+
+
+def _parsear_fecha_publicacion(valor: str | None) -> datetime | None:
+    if not valor:
+        return None
+    s = str(valor).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _filtrar_resultados_web(
+    resultados: list[dict],
+    ahora_utc: datetime | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """
+    Aplica en Python:
+      1) Lista blanca Nivel 1/2 y lista negra estricta (dominios + palabras basura).
+      2) Filtro anti-basura por título.
+      3) Filtro temporal: >48h para lesiones, >6h para alineaciones confirmadas.
+         Si NO trae fecha de publicación, se marca fecha_verificada=False y baja su prioridad.
+    """
+    ref_utc = ahora_utc or datetime.now(timezone.utc)
+    aprobados: list[dict] = []
+    descartados: list[dict] = []
+
+    for item in resultados or []:
+        title = str(item.get("title") or "").strip()
+        body = str(item.get("body") or item.get("content") or "").strip()
+        url = str(item.get("url") or item.get("href") or "").strip()
+        pub_raw = item.get("published_date") or item.get("date")
+
+        nivel, razon_fuente = _clasificar_fuente_url(url)
+        if nivel == 0:
+            descartados.append({"url": url, "title": title, "motivo": razon_fuente})
+            continue
+
+        if TERMINOS_BASURA_TITULO.search(title):
+            descartados.append({"url": url, "title": title, "motivo": "titulo_basura"})
+            continue
+
+        dt_pub = _parsear_fecha_publicacion(pub_raw)
+        fecha_verificada = False
+        if dt_pub is not None:
+            fecha_verificada = True
+            edad_horas = (ref_utc - dt_pub).total_seconds() / 3600.0
+            es_alineacion = bool(TERMINOS_ALINEACION.search(f"{title} {body}"))
+            limite = MAX_HORAS_ALINEACIONES if es_alineacion else MAX_HORAS_LESIONES
+            if edad_horas > limite:
+                descartados.append({
+                    "url": url,
+                    "title": title,
+                    "motivo": f"vencida_{round(edad_horas, 1)}h_max_{limite}h",
+                })
+                continue
+
+        aprobado = dict(item)
+        aprobado["nivel_fuente"] = nivel
+        aprobado["fuente_clasificacion"] = razon_fuente
+        aprobado["fecha_verificada"] = fecha_verificada
+        aprobados.append(aprobado)
+
+    # Prioriza: 1) con fecha verificada, 2) Nivel 1 sobre Nivel 2
+    aprobados.sort(key=lambda r: (0 if r.get("fecha_verificada") else 1, r.get("nivel_fuente", 9)))
+    return aprobados, descartados
+
+
+def _norm_nombre_jugador(nombre: str) -> str:
+    txt = (nombre or "").strip().lower()
+    txt = re.sub(r"[^a-záéíóúñü0-9\s]", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _extraer_alineacion_confirmada(texto_reporte: str) -> set[str]:
+    """
+    Respaldo por texto si ===HECHOS_JSON=== no trajo alineacion_confirmada.
+    """
+    jugadores: set[str] = set()
+    en_bloque_xi = False
+    patron_inicio = re.compile(
+        r"(alineaci[oó]n\s+confirmada|once\s+titular\s+confirmado|starting\s+xi\s+confirmed|confirmed\s+lineup)",
+        flags=re.IGNORECASE,
+    )
+    patron_fin = re.compile(r"^\s*(bajas|lesionados|dudas|resumen|aviso|---|\Z)", flags=re.IGNORECASE)
+
+    for linea_raw in (texto_reporte or "").splitlines():
+        linea = linea_raw.strip()
+        if not linea:
+            if en_bloque_xi:
+                en_bloque_xi = False
+            continue
+        if patron_inicio.search(linea):
+            en_bloque_xi = True
+            cola = linea.split(":", 1)[1] if ":" in linea else ""
+            if cola:
+                for tok in re.split(r"[,;/|]", cola):
+                    n = _norm_nombre_jugador(tok)
+                    if len(n) >= 4:
+                        jugadores.add(n)
+            continue
+        if en_bloque_xi:
+            if patron_fin.search(linea):
+                en_bloque_xi = False
+                continue
+            limpia = re.sub(r"^[\-\*\•\d\.\)\s]+", "", linea)
+            for tok in re.split(r"[,;/|]", limpia):
+                n = _norm_nombre_jugador(tok)
+                if len(n) >= 4:
+                    jugadores.add(n)
+    return jugadores
+
+
+def _aplicar_reglas_anti_contradiccion(
+    hechos_json: dict | None,
+    texto_reporte: str,
+) -> tuple[dict | None, list[dict]]:
+    """
+    Regla anti-contradicción determinista en Python:
+      1) Usa primero alineacion_confirmada del JSON; solo si está vacía usa el parser de texto.
+      2) Si un jugador está en alineacion_confirmada, se elimina de bajas confirmadas
+         y se registra en conflictos_resueltos con 'prevalece_alineacion_confirmada'.
+      3) Si hay conflicto sobre el mismo jugador SIN alineación confirmada,
+         se degrada a 'dudoso' (bajas_dudosas), nunca a confirmada.
+    """
+    if not isinstance(hechos_json, dict):
+        return hechos_json, []
+
+    conflictos_resueltos: list[dict] = list(hechos_json.get("conflictos_resueltos") or [])
+
+    alin_set: set[str] = set()
+    alin_json = hechos_json.get("alineacion_confirmada")
+    if isinstance(alin_json, dict):
+        for lado in ("local", "visita"):
+            for j in alin_json.get(lado) or []:
+                n = _norm_nombre_jugador(str(j))
+                if n:
+                    alin_set.add(n)
+    elif isinstance(alin_json, list):
+        for j in alin_json:
+            n = _norm_nombre_jugador(str(j))
+            if n:
+                alin_set.add(n)
+
+    # Respaldo de texto únicamente si el JSON no trajo alineación confirmada
+    if not alin_set:
+        alin_set = _extraer_alineacion_confirmada(texto_reporte)
+
+    hechos_in = list(hechos_json.get("hechos") or [])
+    por_jugador: dict[str, list[dict]] = {}
+    sin_jugador: list[dict] = []
+
+    for h in hechos_in:
+        if not isinstance(h, dict):
+            continue
+        jug = _norm_nombre_jugador(str(h.get("jugador") or ""))
+        if not jug:
+            sin_jugador.append(h)
+            continue
+        por_jugador.setdefault(jug, []).append(dict(h))
+
+    hechos_out: list[dict] = list(sin_jugador)
+    for jug_norm, items in por_jugador.items():
+        # 1) Si el jugador aparece en alineacion_confirmada -> pisa cualquier baja confirmada
+        en_xi = any(jug_norm == a or jug_norm in a or a in jug_norm for a in alin_set)
+        if en_xi:
+            nombre_orig = items[0].get("jugador") or jug_norm
+            conflictos_resueltos.append({
+                "jugador": nombre_orig,
+                "motivo": "prevalece_alineacion_confirmada",
+                "accion": "eliminado_de_bajas_confirmadas",
+            })
+            continue
+
+        # 2) Sin alineación confirmada: detectar conflicto entre estados
+        estados = {str(it.get("estado") or "").strip().lower() for it in items if it.get("estado")}
+        if len(estados) > 1 or ("confirmado" in estados and "dudoso" in estados):
+            nombre_orig = items[0].get("jugador") or jug_norm
+            for it in items:
+                it["estado"] = "dudoso"
+                hechos_out.append(it)
+            conflictos_resueltos.append({
+                "jugador": nombre_orig,
+                "motivo": "conflicto_sin_alineacion_confirmada",
+                "accion": "degradado_a_bajas_dudosas",
+            })
+        else:
+            hechos_out.extend(items)
+
+    hechos_json["hechos"] = hechos_out
+    hechos_json["conflictos_resueltos"] = conflictos_resueltos
+    return hechos_json, conflictos_resueltos
 
 
 def _obtener_tavily_api_key() -> str:
@@ -96,6 +444,10 @@ def _instruccion_bloque_hechos_json(
         f'    "local": "{equipo_local}",\n'
         f'    "visita": "{equipo_visitante}"\n'
         "  },\n"
+        '  "alineacion_confirmada": {\n'
+        '    "local": [],\n'
+        '    "visita": []\n'
+        "  },\n"
         '  "hechos": [\n'
         "    {\n"
         '      "id_hecho": "H-001",\n'
@@ -123,6 +475,7 @@ def _instruccion_bloque_hechos_json(
 def _extraer_hechos_json_del_texto(texto: str) -> tuple[str, dict | None, str | None]:
     """
     Separa ===HECHOS_JSON===...===FIN_HECHOS_JSON=== del reporte libre.
+    Conserva alineacion_confirmada y conflictos_resueltos sin romper JSONs viejos.
     Retorna (texto_limpio, hechos_json_o_none, error_o_none).
     """
     raw = texto or ""
@@ -152,13 +505,25 @@ def _extraer_hechos_json_del_texto(texto: str) -> tuple[str, dict | None, str | 
     if not isinstance(parsed, dict):
         return texto_limpio, None, "El contenido de ===HECHOS_JSON=== no es un objeto JSON."
 
-    claves_permitidas = {"partido_verificado", "partido_ya_arranco", "meta_partido", "hechos"}
-    if not claves_permitidas.issubset(set(parsed.keys())):
-        faltantes = sorted(claves_permitidas - set(parsed.keys()))
+    claves_requeridas = {"partido_verificado", "partido_ya_arranco", "meta_partido", "hechos"}
+    if not claves_requeridas.issubset(set(parsed.keys())):
+        faltantes = sorted(claves_requeridas - set(parsed.keys()))
         return texto_limpio, None, f"Faltan claves requeridas en hechos_json: {', '.join(faltantes)}."
 
     meta_raw = parsed.get("meta_partido")
     meta_limpia = meta_raw if isinstance(meta_raw, dict) else {}
+
+    alin_raw = parsed.get("alineacion_confirmada")
+    if isinstance(alin_raw, dict):
+        alin_limpia = {
+            "local": [str(x).strip() for x in (alin_raw.get("local") or []) if str(x).strip()],
+            "visita": [str(x).strip() for x in (alin_raw.get("visita") or []) if str(x).strip()],
+        }
+    else:
+        alin_limpia = {"local": [], "visita": []}
+
+    conflictos_raw = parsed.get("conflictos_resueltos")
+    conflictos_limpios = list(conflictos_raw) if isinstance(conflictos_raw, list) else []
 
     hechos_raw = parsed.get("hechos")
     hechos_limpios = []
@@ -183,6 +548,8 @@ def _extraer_hechos_json_del_texto(texto: str) -> tuple[str, dict | None, str | 
         "partido_verificado": bool(parsed.get("partido_verificado", False)),
         "partido_ya_arranco": bool(parsed.get("partido_ya_arranco", False)),
         "meta_partido": meta_limpia,
+        "alineacion_confirmada": alin_limpia,
+        "conflictos_resueltos": conflictos_limpios,
         "hechos": hechos_limpios,
     }
     return texto_limpio, normalizado, None
@@ -272,9 +639,9 @@ def _buscar_web_tavily(
     equipo_local: str,
     equipo_visitante: str,
     fecha_ref: str,
-    max_resultados: int = 6,
-) -> tuple[list[dict], str]:
-    """Consulta la web en vivo usando Tavily API (diseñada para agentes IA, sin bloqueos)."""
+    max_resultados: int = 8,
+) -> tuple[list[dict], list[dict], str]:
+    """Consulta la web en vivo usando Tavily API con lista blanca/negra y filtro temporal."""
     api_key = _obtener_tavily_api_key()
     if not api_key:
         raise RuntimeError("TAVILY_API_KEY no encontrada en entorno ni en st.secrets.")
@@ -282,15 +649,17 @@ def _buscar_web_tavily(
     import requests
 
     query = f"{equipo_local} vs {equipo_visitante} confirmed lineups injuries team news {competicion}".strip()
-    url = "https://api.tavily.com/search"    
+    url = "[https://api.tavily.com/search](https://api.tavily.com/search)"
     payload = {
         "api_key": api_key,
         "query": query,
         "search_depth": "advanced",
         "max_results": max_resultados,
-        "include_answer": True,
+        "include_answer": False,
         "include_raw_content": False,
-        "days": 3,
+        "include_domains": list(DOMINIOS_NIVEL_1 + DOMINIOS_NIVEL_2),
+        "exclude_domains": list(DOMINIOS_LISTA_NEGRA_TAVILY),
+        "days": 2,
     }
 
     resp = requests.post(url, json=payload, timeout=25)
@@ -298,23 +667,17 @@ def _buscar_web_tavily(
         raise RuntimeError(f"Tavily HTTP {resp.status_code}: {resp.text[:250]}")
 
     data = resp.json()
-    resultados = []
-    respuesta_directa = (data.get("answer") or "").strip()
-    if respuesta_directa:
-        resultados.append({
-            "title": "Resumen directo Tavily",
-            "body": respuesta_directa,
-            "url": "",
-        })
-
+    crudos = []
     for item in data.get("results") or []:
-        resultados.append({
+        crudos.append({
             "title": item.get("title") or "",
             "body": item.get("content") or "",
             "url": item.get("url") or "",
+            "published_date": item.get("published_date"),
         })
 
-    return resultados, query
+    aprobados, descartados = _filtrar_resultados_web(crudos)
+    return aprobados, descartados, query
 
 
 def _construir_queries_respaldo(
@@ -362,27 +725,41 @@ def _buscar_web_ddgs_multiquery(
     competicion: str,
     equipo_local: str,
     equipo_visitante: str,
-    max_resultados: int = 6,
-) -> tuple[list[dict], str]:
-    """Respaldo secundario en cascada con ddgs."""
+    max_resultados: int = 8,
+) -> tuple[list[dict], list[dict], str]:
+    """Respaldo secundario en cascada con ddgs filtrado por lista blanca/negra y anti-basura."""
     from ddgs import DDGS
 
     queries = _construir_queries_respaldo(competicion, equipo_local, equipo_visitante)
     ultimo_error = ""
+    ultimo_descartados: list[dict] = []
 
     with DDGS() as ddgs:
         for q in queries:
             try:
-                res = list(ddgs.text(q, max_results=max_resultados))
-                if res:
-                    return res, q
+                res_crudos = list(ddgs.text(q, max_results=max_resultados))
+                if not res_crudos:
+                    continue
+                normalizados = [
+                    {
+                        "title": r.get("title") or "",
+                        "body": r.get("body") or "",
+                        "url": r.get("href") or r.get("url") or "",
+                        "published_date": r.get("date"),
+                    }
+                    for r in res_crudos
+                ]
+                aprobados, descartados = _filtrar_resultados_web(normalizados)
+                ultimo_descartados = descartados
+                if aprobados:
+                    return aprobados, descartados, q
             except Exception as exc:
                 ultimo_error = str(exc)
                 continue
 
     if ultimo_error:
         raise RuntimeError(ultimo_error)
-    return [], queries[-1]
+    return [], ultimo_descartados, queries[-1]
 
 
 def consultar_parte_oficial_aleia(
@@ -396,9 +773,9 @@ def consultar_parte_oficial_aleia(
     """
     Paso 2 del nuevo flujo AXIOM v2.2:
     1) Consulta ESPN vía Aleia (sede, competición, existencia y bajas NBA).
-    2) Si es fútbol y ESPN no publica parte oficial, activa:
-- Respaldo Principal: Tavily API + filtro multiagente de Aleia.
-- Respaldo Secundario: ddgs multi-idioma.
+    2) En FÚTBOL, el respaldo web filtrado con lista blanca (Tavily -> ddgs) se ejecuta SIEMPRE
+       (no solo cuando ESPN está vacío) para evitar contradicciones o ruido del primer reporte.
+       Si el respaldo web devuelve hechos_json válido, sus hechos y alineación pisan al reporte libre.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -459,7 +836,8 @@ def consultar_parte_oficial_aleia(
             f"Verifica el partido oficial de {competicion or 'Fútbol'} entre {equipo_local} (Local) y "
             f"{equipo_visitante} (Visitante) para la fecha {fecha_ref}. "
             "1) Confirma primero si el encuentro está programado en esa fecha, la competición exacta, la instancia (si es final ida/vuelta, eliminación directa o fase regular) y la sede/estadio oficial. "
-            "2) Lista únicamente las bajas confirmadas por lesión, sanción o novedades oficiales de convocados/plantilla separadas por equipo (si no hay parte oficial publicado aún, decláralo sin inventar nombres)."
+            "2) Lista únicamente las bajas confirmadas por lesión, sanción o novedades oficiales de convocados/plantilla separadas por equipo (si no hay parte oficial publicado aún, decláralo sin inventar nombres). "
+            "3) Ignora redes sociales (X/Twitter, TikTok, Instagram, Facebook, Reddit), blogs de fans, tipsters y rumores."
             + _instruccion_bloque_hechos_json(
                 deporte=deporte,
                 competicion=competicion,
@@ -495,30 +873,40 @@ def consultar_parte_oficial_aleia(
     hechos_json_final = hechos_json_sensor
     error_hechos_final = err_hechos_sensor
 
-    # Si es FÚTBOL y ESPN no publicó parte oficial, vamos directo a la web real
-    if (not es_nba) and es_vacio_espn:
-        # 1) INTENTO PRINCIPAL: Tavily API (web real sin bloqueos)
+    # OPCIÓN A: En FÚTBOL el respaldo web filtrado con lista blanca se ejecuta SIEMPRE
+    if not es_nba:
+        fuentes_descartadas_resumen: list[str] = []
+
+        # 1) INTENTO PRINCIPAL: Tavily API con lista blanca/negra
         try:
-            resultados_tav, query_tav = _buscar_web_tavily(
+            resultados_tav, descartados_tav, query_tav = _buscar_web_tavily(
                 competicion=competicion,
                 equipo_local=equipo_local,
                 equipo_visitante=equipo_visitante,
                 fecha_ref=fecha_ref,
-                max_resultados=6,
+                max_resultados=8,
+            )
+            fuentes_descartadas_resumen.extend(
+                f"{d.get('motivo')} ({_extraer_host(d.get('url', ''))})"
+                for d in (descartados_tav or [])
+                if str(d.get("motivo", "")).startswith("fuera_lista_blanca:")
             )
             if resultados_tav:
                 fragmentos_tav = "\n\n".join(
-                    f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}\n  URL: {r.get('url', '')}"
+                    f"- [Nivel {r.get('nivel_fuente', 2)} | fecha_verificada={r.get('fecha_verificada', False)}] "
+                    f"Título: {r.get('title', '')}\n"
+                    f"  Resumen: {r.get('body', '')}\n  URL: {r.get('url', '')}"
                     for r in resultados_tav
                 )
                 prompt_filtro_tav = (
                     f"Actúa como filtro estricto de datos deportivos.\n"
                     f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
-                    "A partir ÚNICAMENTE de los siguientes resultados web en vivo, extrae:\n"
+                    "A partir ÚNICAMENTE de los siguientes resultados web verificados (Nivel 1 oficial > Nivel 2 prensa), extrae:\n"
                     f"1. Bajas confirmadas por lesión o sanción y dudas de {equipo_local}.\n"
                     f"2. Bajas confirmadas por lesión o sanción y dudas de {equipo_visitante}.\n"
                     "3. Alineaciones confirmadas o probables (indicando si algún titular clave va al banco).\n\n"
                     "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
+                    "Si un resultado tiene fecha_verificada=false, no lo uses para confirmar bajas ni suspensiones.\n"
                     "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                     f"Resultados:\n{fragmentos_tav}"
                     + _instruccion_bloque_hechos_json(
@@ -539,11 +927,12 @@ def consultar_parte_oficial_aleia(
                 if veredicto_web:
                     veredicto = (
                         f"{veredicto}\n\n"
-                        f"--- RESPALDO WEB EN VIVO (TAVILY + FILTRO ALEIA | query: {query_tav}) ---\n"
+                        f"--- RESPALDO WEB EN VIVO (TAVILY + LISTA BLANCA + FILTRO ALEIA | query: {query_tav}) ---\n"
                         f"{veredicto_web}"
                     )
                     veredicto_low = veredicto.lower()
                     respaldo_web_exitoso = True
+                    # Sus hechos verificados pisan al reporte libre
                     if hechos_json_tav is not None:
                         hechos_json_final = hechos_json_tav
                         error_hechos_final = None
@@ -552,29 +941,36 @@ def consultar_parte_oficial_aleia(
         except Exception as _err_tav:
             veredicto += f"\n\n[Aviso Tavily Search: {_err_tav}]"
 
-        # 2) RESPALDO SECUNDARIO: ddgs (solo si Tavily no devolvió datos)
+        # 2) RESPALDO SECUNDARIO: ddgs filtrado (solo si Tavily no devolvió datos)
         if not respaldo_web_exitoso:
             try:
-                resultados_web, query_usada = _buscar_web_ddgs_multiquery(
+                resultados_web, descartados_ddgs, query_usada = _buscar_web_ddgs_multiquery(
                     competicion=competicion,
                     equipo_local=equipo_local,
                     equipo_visitante=equipo_visitante,
-                    max_resultados=6,
+                    max_resultados=8,
                 )
-
+                fuentes_descartadas_resumen.extend(
+                    f"{d.get('motivo')} ({_extraer_host(d.get('url', ''))})"
+                    for d in (descartados_ddgs or [])
+                    if str(d.get("motivo", "")).startswith("fuera_lista_blanca:")
+                )
                 if resultados_web:
                     fragmentos = "\n\n".join(
-                        f"- Título: {r.get('title', '')}\n  Resumen: {r.get('body', '')}"
+                        f"- [Nivel {r.get('nivel_fuente', 2)} | fecha_verificada={r.get('fecha_verificada', False)}] "
+                        f"Título: {r.get('title', '')}\n"
+                        f"  Resumen: {r.get('body', '')}\n  URL: {r.get('url', '')}"
                         for r in resultados_web
                     )
                     prompt_filtro = (
                         f"Actúa como filtro estricto de datos deportivos.\n"
                         f"Partido: {equipo_local} (Local) vs {equipo_visitante} (Visitante) | Fecha: {fecha_ref}\n\n"
-                        "A partir ÚNICAMENTE de los siguientes fragmentos web, extrae:\n"
+                        "A partir ÚNICAMENTE de los siguientes fragmentos web verificados (Nivel 1 oficial > Nivel 2 prensa), extrae:\n"
                         f"1. Bajas confirmadas por lesión o sanción de {equipo_local}.\n"
                         f"2. Bajas confirmadas por lesión o sanción de {equipo_visitante}.\n"
                         "3. Alineaciones confirmadas o probables y dudas si aparecen.\n\n"
                         "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
+                        "Si un resultado tiene fecha_verificada=false, no lo uses para confirmar bajas ni suspensiones.\n"
                         "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                         f"Fragmentos:\n{fragmentos}"
                         + _instruccion_bloque_hechos_json(
@@ -595,7 +991,7 @@ def consultar_parte_oficial_aleia(
                     if veredicto_web:
                         veredicto = (
                             f"{veredicto}\n\n"
-                            f"--- RESPALDO WEB FILTRADO POR ALEIA (ddgs | query: {query_usada}) ---\n"
+                            f"--- RESPALDO WEB FILTRADO POR ALEIA (ddgs + LISTA BLANCA | query: {query_usada}) ---\n"
                             f"{veredicto_web}"
                         )
                         veredicto_low = veredicto.lower()
@@ -606,9 +1002,23 @@ def consultar_parte_oficial_aleia(
                         elif err_hechos_ddgs:
                             error_hechos_final = err_hechos_ddgs
                 else:
-                    veredicto += "\n\n[Aviso: Neither Tavily nor ddgs returned results. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
+                    veredicto += "\n\n[Aviso: Neither Tavily nor ddgs returned verified results from whitelist. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
             except Exception as _err_ddg:
                 veredicto += f"\n\n[Aviso: no se pudo ejecutar respaldo web con ddgs: {_err_ddg}]"
+
+        # Si no hubo fuente aprobada pero sí dominios fuera de lista blanca (p. ej. club oficial no listado), avisar en el reporte
+        if not respaldo_web_exitoso and fuentes_descartadas_resumen:
+            unicos = sorted(set(fuentes_descartadas_resumen))[:6]
+            veredicto += (
+                "\n\n[Aviso fuentes: se descartaron dominios fuera de lista blanca para bajas confirmadas "
+                "(revisar si alguno es web oficial de club): " + ", ".join(unicos) + "]"
+            )
+
+    # Regla anti-contradicción determinista en Python antes de devolver hechos_json
+    hechos_json_final, _conflictos_resueltos = _aplicar_reglas_anti_contradiccion(
+        hechos_json_final,
+        veredicto,
+    )
 
     # Alerta crítica SOLO si el partido no existe, no está programado hoy o la localía está invertida
     marcadores_alerta = [
