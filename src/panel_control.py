@@ -1384,24 +1384,6 @@ if filtro_res:
     if avisos_meta:
         st.caption("ℹ️ **Motor:** " + " | ".join(str(a) for a in avisos_meta))
 
-    # TEMPORAL DIAGNOSTICO - BORRAR
-    with st.expander("🧪 Diagnóstico Técnico (Keys y Contexto)", expanded=False):
-        meta_diag = filtro_res.get("meta") or {}
-        intel_diag = filtro_res.get("intel") or {}
-        valores_contexto = {
-            "tipo_partido": intel_diag.get("tipo_partido"),
-            "sede": intel_diag.get("sede"),
-            "ultimos_5_local": (intel_diag.get("local") or {}).get("ultimos_5"),
-            "ultimos_5_visita": (intel_diag.get("visita") or {}).get("ultimos_5"),
-            "hora_cuotas_utc": st.session_state["hora_cuotas_utc_map"].get(clave_parte_fecha),
-        }
-        st.code(
-            f"META_KEYS: {sorted(list(meta_diag.keys()))}\n"
-            f"INTEL_KEYS: {sorted(list(intel_diag.keys()))}\n"
-            f"VALORES_CONTEXTO: {json.dumps(valores_contexto, ensure_ascii=False, indent=2)}",
-            language="text",
-        )
-
     _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
 
     if picks_candidatos_activos:
