@@ -222,6 +222,8 @@ def validar_y_parsear_json_aleia(payload: Any) -> Dict[str, Any]:
         "partido_ya_arranco": False,
         "meta_partido": {},
         "hechos": [],
+        "hechos_recibidos": 0,
+        "hechos_aceptados": 0,
     }
     if isinstance(payload, str):
         limpio = payload.strip()
@@ -264,7 +266,7 @@ def validar_y_parsear_json_aleia(payload: Any) -> Dict[str, Any]:
 
         if equipo not in EQUIPOS_VALIDOS or fuente_tipo not in FUENTES_VALIDAS:
             continue
-        if estado not in {"confirmado", "dudoso"} or hora_hecho_dt is None:
+        if estado not in {"confirmado", "dudoso"}:
             continue
 
         rol = str(item.get("rol") or "sin_dato").strip().lower()
@@ -289,7 +291,11 @@ def validar_y_parsear_json_aleia(payload: Any) -> Dict[str, Any]:
                 "es_defensivo_fuente": "llm_no_verificado",
                 "estado": estado,
                 "fuente_tipo": fuente_tipo,
-                "hora_hecho_utc": hora_hecho_dt.isoformat(),
+                "hora_hecho_utc": (
+                    hora_hecho_dt.isoformat()
+                    if hora_hecho_dt is not None
+                    else None
+                ),
                 "mercado_afectado": mercado_afectado,
             }
         )
@@ -304,9 +310,9 @@ def validar_y_parsear_json_aleia(payload: Any) -> Dict[str, Any]:
         ),
         "meta_partido": meta_partido,
         "hechos": hechos_validos,
+        "hechos_recibidos": len(raw_hechos),
+        "hechos_aceptados": len(hechos_validos),
     }
-
-
 def _hecho_reflejado_en_pinnacle_por_mercado(
     hecho: Dict[str, Any],
     pick_mercado: Any,
@@ -373,6 +379,7 @@ def _juez_estatico_v1(
     resim_ids = set(hechos_resimulados or set())
 
     parsed = validar_y_parsear_json_aleia(hechos_aleia)
+    print(f"[JUEZ] Hechos Aleia: recibidos={parsed.get('hechos_recibidos', 0)} aceptados={parsed.get('hechos_aceptados', 0)}")
     if not parsed["formato_valido"]:
         return (
             "SEGUIR_NORMAL",
