@@ -61,6 +61,12 @@ from consejo_ia import (
     evaluar_candado_under_picks,
     extraer_tokens_nombre_baja,
 )
+from juez_axiom import (
+    _juez_estatico_v1,
+    validar_y_parsear_json_aleia,
+    _registrar_contrafactual_csv,
+    calcular_direccion_codigo,
+)
 
 _RE_LINEA_BAJA_ALEIA = re.compile(
     r"^\s*[-*•]?\s*.+?-\s*(?:out|baja|doubt|doubtful|questionable|probable)\s*\([^)]+\)",
@@ -232,12 +238,19 @@ def _clasificar_etiqueta_modo(modo_perfil: str) -> str:
     return "Bitácora (BetPlay)"
 
 
-def _redondear_stake_cop(monto: float, paso: int = 500, minimo: int = 1000) -> int:
-    """Redondea el stake a múltiplos cerrados (ej. $500 COP) para evitar montos atípicos en BetPlay."""
+def _redondear_stake_cop(
+    monto: float,
+    paso: int = 500,
+    minimo: int = 1000,
+    permitir_bajo_minimo: bool = False,
+) -> int:
+    """Redondea el stake a múltiplos cerrados (ej. $500 COP). Si permitir_bajo_minimo=True, no pisa recortes del juez."""
     monto_num = _a_float_seguro(monto, 0.0)
     if monto_num <= 0:
         return 0
     redondeado = int(round(monto_num / paso) * paso)
+    if permitir_bajo_minimo:
+        return max(paso, redondeado) if redondeado > 0 else int(round(monto_num))
     return max(minimo, redondeado)
 
 
@@ -1042,21 +1055,18 @@ def _detectar_dictamen_y_confianza(
     if not permitir_bloqueo and dictamen == "BLOQUEA":
         dictamen = "RESPALDA CON RIESGO"
 
-    m_conf = re.search(
-        r"\*{0,2}CONFIANZA\s*:\*{0,2}\s*\*{0,2}(MEDIA[-\s]ALTA|ALTA|MEDIA|BAJA)\*{0,2}",
-        ver_up,
-    )
-    confianza = m_conf.group(1).lower().replace(" ", "-") if m_conf else "media"
-    return dictamen, confianza
+    # Confianza fija fuera del LLM para Kelly
+    return dictamen, "media"
 
 
 def _enriquecer_tabla_con_kelly(
     tabla_completa: list[dict],
     banca_cop: float,
     dictamen: str,
-    confianza: str,
+    confianza: str = "media",
     competicion: str = "",
     modo_perfil: str = "Bitácora (BetPlay)",
+    factor_stake_juez: float = 1.0,
 ) -> list[dict]:
     cfg = _obtener_umbrales_filtro(competicion, modo_perfil)
     cuota_minima = cfg["cuota_minima"]
@@ -1115,9 +1125,13 @@ def _enriquecer_tabla_con_kelly(
                 prob_modelo_pct=prob_mod,
                 cuota_betplay=cuota_val,
                 banca_cop=banca_cop,
-                confianza=confianza,
+                confianza="media",
                 dictamen_contexto=dictamen,
             )
+            if factor_stake_juez < 1.0 and st_info.get("ejecutable"):
+                st_info["stake_pct"] = round(float(st_info.get("stake_pct", 0.0)) * factor_stake_juez, 4)
+                st_info["stake_cop"] = float(st_info.get("stake_cop", 0.0)) * factor_stake_juez
+                st_info["unidades"] = round(float(st_info.get("unidades", 0.0)) * factor_stake_juez, 4)
             fila_out["stake"] = st_info
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
@@ -1145,7 +1159,12 @@ def _enriquecer_tabla_con_kelly(
         fila_out["Stake_%"] = st_info["stake_pct"]
         fila_out["Unidades"] = st_info["unidades"]
         if st_info["ejecutable"]:
-            stake_redondeado = _redondear_stake_cop(st_info["stake_cop"], paso=500, minimo=1000)
+            stake_redondeado = _redondear_stake_cop(
+                st_info["stake_cop"],
+                paso=500,
+                minimo=1000,
+                permitir_bajo_minimo=(factor_stake_juez < 1.0),
+            )
             fila_out["Stake_COP"] = f"${stake_redondeado:,}".replace(",", ".")
             fila_out["Motivo_Filtro"] = "APROBADO"
         else:
@@ -1162,6 +1181,10 @@ def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: st
     for modo in MODOS_FILTRO:
         ultimo_map.pop(_clave_sim_modo(clave_partido_actual, modo), None)
     st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("aleia_json_raw_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("hechos_resimulados_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("hora_cuotas_utc_map", {}).pop(clave_parte_fecha_actual, None)
+    st.session_state.get("snapshots_pinnacle_map", {}).pop(clave_parte_fecha_actual, None)
     st.session_state.get("aleia_bajas_pendientes_map", {}).pop(clave_parte_fecha_actual, None)
     st.session_state.get("aleia_bajas_incorporadas_map", {}).pop(clave_parte_fecha_actual, None)
     st.session_state.get("sombra_pinnacle_map", {}).pop(clave_parte_fecha_actual, None)
@@ -1223,6 +1246,14 @@ if "intel" not in st.session_state:
     st.session_state["intel"] = {}
 if "parte_aleia_map" not in st.session_state:
     st.session_state["parte_aleia_map"] = {}
+if "aleia_json_raw_map" not in st.session_state:
+    st.session_state["aleia_json_raw_map"] = {}
+if "hechos_resimulados_map" not in st.session_state:
+    st.session_state["hechos_resimulados_map"] = {}
+if "hora_cuotas_utc_map" not in st.session_state:
+    st.session_state["hora_cuotas_utc_map"] = {}
+if "snapshots_pinnacle_map" not in st.session_state:
+    st.session_state["snapshots_pinnacle_map"] = {}
 if "filtro_cuantitativo_map" not in st.session_state:
     st.session_state["filtro_cuantitativo_map"] = {}
 if "ultimo_resultado_sim" not in st.session_state:
@@ -1268,6 +1299,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
         st.stop()
 
     _axiom_reset_partido(clave_partido, clave_parte_fecha)
+    st.session_state["hora_cuotas_utc_map"][clave_parte_fecha] = datetime.now(timezone.utc).isoformat()
 
     with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
         if not intel:
@@ -1335,7 +1367,7 @@ if filtro_res:
         tabla_completa=filtro_res["tabla_completa"],
         banca_cop=banca_cop,
         dictamen="RESPALDA",
-        confianza="alta",
+        confianza="media",
         competicion=comp_sel,
         modo_perfil=modo_perfil,
     )
@@ -1351,6 +1383,24 @@ if filtro_res:
     avisos_meta = (filtro_res.get("meta") or {}).get("avisos_datos") or []
     if avisos_meta:
         st.caption("ℹ️ **Motor:** " + " | ".join(str(a) for a in avisos_meta))
+
+    # TEMPORAL DIAGNOSTICO - BORRAR
+    with st.expander("🧪 Diagnóstico Técnico (Keys y Contexto)", expanded=False):
+        meta_diag = filtro_res.get("meta") or {}
+        intel_diag = filtro_res.get("intel") or {}
+        valores_contexto = {
+            "tipo_partido": intel_diag.get("tipo_partido"),
+            "sede": intel_diag.get("sede"),
+            "ultimos_5_local": (intel_diag.get("local") or {}).get("ultimos_5"),
+            "ultimos_5_visita": (intel_diag.get("visita") or {}).get("ultimos_5"),
+            "hora_cuotas_utc": st.session_state["hora_cuotas_utc_map"].get(clave_parte_fecha),
+        }
+        st.code(
+            f"META_KEYS: {sorted(list(meta_diag.keys()))}\n"
+            f"INTEL_KEYS: {sorted(list(intel_diag.keys()))}\n"
+            f"VALORES_CONTEXTO: {json.dumps(valores_contexto, ensure_ascii=False, indent=2)}",
+            language="text",
+        )
 
     _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
 
@@ -1416,6 +1466,8 @@ else:
                 st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
                 if res_parte and res_parte.get("ok"):
                     st.session_state[f"txt_parte_{clave_parte_fecha}"] = res_parte.get("reporte_tactico", "")
+                    if res_parte.get("hechos_json") is not None:
+                        st.session_state["aleia_json_raw_map"][clave_parte_fecha] = res_parte.get("hechos_json")
 
         parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
         parte_editado = st.text_area(
@@ -1471,10 +1523,18 @@ else:
         tabla_para_auditar = filtro_res["tabla_completa"]
         meta_para_auditar = filtro_res["meta"]
 
-        hubo_resimulacion = any(
+        hubo_ajuste_resim = any(
             v != 0.0 for v in (resim_atq_loc, resim_def_loc, resim_atq_vis, resim_def_vis)
         )
-        if hubo_resimulacion:
+        hechos_resimulados_set = set(
+            st.session_state["hechos_resimulados_map"].get(clave_parte_fecha, set())
+        )
+        aleia_json_actual = st.session_state["aleia_json_raw_map"].get(clave_parte_fecha)
+        if aleia_json_actual is None:
+            parte_actual = st.session_state["parte_aleia_map"].get(clave_parte_fecha) or {}
+            aleia_json_actual = parte_actual.get("hechos_json") or parte_editado
+
+        if hubo_ajuste_resim:
             with st.spinner("Re-simulando Monte Carlo con el ajuste excepcional de última hora..."):
                 row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
                 row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
@@ -1507,14 +1567,23 @@ else:
                     tabla_completa=tabla_para_auditar,
                     banca_cop=banca_cop,
                     dictamen="RESPALDA",
-                    confianza="alta",
+                    confianza="media",
                     competicion=comp_sel,
                     modo_perfil=modo_perfil,
                 )
                 picks_candidatos_activos = [
                     r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
                 ]
+                parsed_resim = validar_y_parsear_json_aleia(aleia_json_actual)
+                for h_item in parsed_resim.get("hechos", []):
+                    if h_item.get("id_hecho"):
+                        hechos_resimulados_set.add(h_item["id_hecho"])
+                st.session_state["hechos_resimulados_map"][clave_parte_fecha] = hechos_resimulados_set
                 marcar_bajas_aleia_simuladas(clave_parte_fecha)
+
+        if not picks_candidatos_activos:
+            st.warning("⛔ Tras la re-simulación quedaron 0 picks aprobados. Se detiene el Paso 2 sin enviar a Bitácora ni Telegram.")
+            st.stop()
 
         contexto_consolidado = (
             f"MODO PINNACLE TOP-DOWN ({fecha_partido_txt}): Sin ajustes manuales (bajas ya descontadas por el mercado)."
@@ -1548,38 +1617,64 @@ else:
                 permitir_bloqueo=not bool(picks_candidatos_activos),
             )
 
-            # Aleia es solo informativa: no disparamos veto automático por bajas ya reflejadas en el mercado.
-            if picks_candidatos_activos:
-                proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
-                res_multi = evaluar_candado_under_picks(
-                    picks=picks_candidatos_activos,
-                    linea=_extraer_linea_limpia(picks_candidatos_activos[0].get("Mercado", "")),
-                    proyeccion_total=_a_float_seguro(proy_candado),
-                    bajas_nuevas_sin_simular=False,
-                    bajas_no_modeladas=[],
-                    liga=comp_sel,
-                )
-                if res_multi.get("veto_activo"):
-                    resultado_candado = {
-                        "aplico_evaluacion": True,
-                        "veto_activo": True,
-                        "motivo": " | ".join(v for v in res_multi.get("vetos", []) if v),
-                    }
-                else:
-                    con_eval = [r for r in res_multi.get("resultados", []) if r.get("aplico_evaluacion")]
-                    resultado_candado = (
-                        {
-                            "aplico_evaluacion": True,
-                            "veto_activo": False,
-                            "motivo": " | ".join(r.get("motivo", "") for r in con_eval if r.get("motivo")),
-                        }
-                        if con_eval
-                        else {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
-                    )
-            else:
-                resultado_candado = {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
+            pick_unico = picks_candidatos_activos[0]
+            hora_cuotas_val = st.session_state["hora_cuotas_utc_map"].get(clave_parte_fecha)
+            snapshots_pinnacle_val = st.session_state["snapshots_pinnacle_map"].get(clave_parte_fecha)
+            contexto_juez = {
+                "fecha": fecha_partido_txt,
+                "torneo": comp_sel,
+            }
+            accion_juez, regla_juez, factor_stake_juez, log_juez = _juez_estatico_v1(
+                hechos_aleia=aleia_json_actual,
+                pick=pick_unico,
+                hora_cuotas=hora_cuotas_val,
+                contexto_partido=contexto_juez,
+                hechos_resimulados=hechos_resimulados_set,
+                snapshots_pinnacle=snapshots_pinnacle_val,
+            )
 
-            if resultado_candado.get("veto_activo"):
+            if log_juez.get("registrar_contrafactual"):
+                _registrar_contrafactual_csv(
+                    competicion=comp_sel,
+                    partido=f"{eq_loc} vs {eq_vis}",
+                    fecha_partido=fecha_partido_txt,
+                    pick=pick_unico,
+                    accion=accion_juez,
+                    regla=regla_juez,
+                    log_juez=log_juez,
+                    modo_perfil=modo_perfil,
+                    banca_cop=banca_cop,
+                )
+
+            bajas_no_mod = log_juez.get("bajas_confirmadas_no_modeladas") or []
+            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else None
+            res_multi = evaluar_candado_under_picks(
+                picks=picks_candidatos_activos,
+                linea=_extraer_linea_limpia(pick_unico.get("Mercado", "")),
+                proyeccion_total=_a_float_seguro(proy_candado),
+                bajas_nuevas_sin_simular=bool(bajas_no_mod),
+                bajas_no_modeladas=bajas_no_mod,
+                liga=comp_sel,
+            )
+            if res_multi.get("veto_activo"):
+                resultado_candado = {
+                    "aplico_evaluacion": True,
+                    "veto_activo": True,
+                    "motivo": " | ".join(v for v in res_multi.get("vetos", []) if v),
+                }
+            else:
+                con_eval = [r for r in res_multi.get("resultados", []) if r.get("aplico_evaluacion")]
+                resultado_candado = (
+                    {
+                        "aplico_evaluacion": True,
+                        "veto_activo": False,
+                        "motivo": " | ".join(r.get("motivo", "") for r in con_eval if r.get("motivo")),
+                    }
+                    if con_eval
+                    else {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
+                )
+
+            if accion_juez == "VETO_DURO" or resultado_candado.get("veto_activo"):
                 dictamen_post = "BLOQUEA"
             elif picks_candidatos_activos and dictamen_ctx == "BLOQUEA":
                 dictamen_post = "RESPALDA CON RIESGO"
@@ -1590,9 +1685,10 @@ else:
                 tabla_completa=tabla_para_auditar,
                 banca_cop=banca_cop,
                 dictamen=dictamen_post,
-                confianza=confianza_ctx,
+                confianza="media",
                 competicion=comp_sel,
                 modo_perfil=modo_perfil,
+                factor_stake_juez=factor_stake_juez,
             )
 
             msg_sync = ""
@@ -1610,7 +1706,7 @@ else:
                 eq_vis,
                 tabla_final_aud,
                 dictamen_post,
-                confianza_ctx,
+                "media",
                 modo_perfil=modo_perfil,
             )
             puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
@@ -1630,7 +1726,11 @@ else:
                 "dictamen_ctx": dictamen_ctx,
                 "dictamen_post": dictamen_post,
                 "resultado_candado": resultado_candado,
-                "confianza_ctx": confianza_ctx,
+                "confianza_ctx": "media",
+                "accion_juez": accion_juez,
+                "regla_juez": regla_juez,
+                "factor_stake_juez": factor_stake_juez,
+                "log_juez": log_juez,
                 "modo_auditado": modo_perfil,
                 "msg_sync": msg_sync,
             }
@@ -1649,7 +1749,12 @@ if res_sim:
     dictamen_ctx = res_sim["dictamen_ctx"]
     dictamen_post = res_sim.get("dictamen_post", dictamen_ctx)
     resultado_candado = res_sim.get("resultado_candado")
-    if resultado_candado and resultado_candado.get("veto_activo"):
+    accion_juez_res = res_sim.get("accion_juez", "N/D")
+    regla_juez_res = res_sim.get("regla_juez", "N/D")
+    factor_stake_res = _a_float_seguro(res_sim.get("factor_stake_juez"), 1.0)
+    log_juez_res = res_sim.get("log_juez") or {}
+
+    if accion_juez_res == "VETO_DURO" or (resultado_candado and resultado_candado.get("veto_activo")):
         dictamen_efectivo = "BLOQUEA"
     elif picks_candidatos_activos and dictamen_post == "BLOQUEA":
         dictamen_efectivo = "RESPALDA CON RIESGO"
@@ -1660,14 +1765,16 @@ if res_sim:
         tabla_completa=res_sim["tabla_completa"],
         banca_cop=banca_cop,
         dictamen=dictamen_efectivo,
-        confianza=res_sim["confianza_ctx"],
+        confianza="media",
         competicion=comp_sel,
         modo_perfil=modo_perfil,
+        factor_stake_juez=factor_stake_res,
     )
     meta = res_sim["meta"]
+    intel_res = res_sim.get("intel") or {}
     auditoria = res_sim["auditoria"]
     veredicto = res_sim["veredicto"]
-    confianza_ctx = res_sim["confianza_ctx"]
+    confianza_ctx = res_sim.get("confianza_ctx", "media")
     modo_auditado = res_sim.get("modo_auditado", modo_perfil)
     es_vista_previa = (modo_perfil != modo_auditado)
 
@@ -1681,6 +1788,39 @@ if res_sim:
         "under" in str(r.get("Mercado", "")).lower() and _a_float_seguro(r.get("Stake_%"), 0.0) > 0 for r in tabla_final
     ):
         st.warning("Aviso AXIOM v2.4 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
+
+    # Reporte estructurado en 5 bloques
+    proy_val_ui = _a_float_seguro(meta.get("goles_esperados_totales", meta.get("total_proyectado")))
+    unidad_ui = " pts" if _es_nba(comp_sel) else " goles"
+    proy_ui_txt = f"{proy_val_ui:.2f}{unidad_ui}" if proy_val_ui is not None else "N/D"
+    pick_top_ui = next((r for r in tabla_final if _a_float_seguro(r.get("Stake_%"), 0.0) > 0), None)
+    bajas_no_mod_ui = log_juez_res.get("bajas_confirmadas_no_modeladas") or []
+
+    with st.container(border=True):
+        st.markdown("### 📋 Reporte AXIOM (5 Bloques)")
+        st.markdown(f"**1. Pronóstico:** {eq_loc} vs {eq_vis} ({comp_sel}) | Proyección total: **{proy_ui_txt}**")
+        if pick_top_ui:
+            st.markdown(
+                f"**2. Pick visible:** `{pick_top_ui.get('Mercado', 'N/D')}` | "
+                f"Cuota: **{pick_top_ui.get('Cuota_BetPlay', 'N/D')}** (Justa: {pick_top_ui.get('Cuota_Justa', 'N/D')}) | "
+                f"Prob: **{pick_top_ui.get('Prob_Modelo_%', 'N/D')}%** | EV: **{pick_top_ui.get('EV_%', 'N/D')}%** | "
+                f"Stake: **{pick_top_ui.get('Unidades', 0)} u ({pick_top_ui.get('Stake_COP', '$0')})**"
+            )
+        else:
+            st.markdown("**2. Pick visible:** N/D (sin pick ejecutable)")
+        st.markdown(
+            f"**3. Contexto verificable:** Tipo: `{intel_res.get('tipo_partido') or 'N/D'}` | "
+            f"Sede: `{intel_res.get('sede') or 'N/D'}` | "
+            f"Captura cuotas UTC: `{st.session_state['hora_cuotas_utc_map'].get(clave_parte_fecha) or 'N/D'}`"
+        )
+        st.markdown(
+            f"**4. Perfil de bajas:** "
+            f"{', '.join(bajas_no_mod_ui) if bajas_no_mod_ui else 'Sin bajas confirmadas no modeladas (N/D)'}"
+        )
+        st.markdown(
+            f"**5. Decisión del freno/Juez:** `{accion_juez_res}` (`{regla_juez_res}`, factor stake `{factor_stake_res:.2f}x`) | "
+            f"Dictamen efectivo: **{dictamen_efectivo}** | Motivo: {log_juez_res.get('motivo') or 'N/D'}"
+        )
 
     c_aud, c_ver = st.columns(2)
     with c_aud:
@@ -1711,7 +1851,9 @@ if res_sim:
     if hay_aprobadas:
         bloque_stakes = "\n".join(stakes_activos)
     else:
-        if resultado_candado and resultado_candado.get("veto_activo"):
+        if accion_juez_res == "VETO_DURO":
+            motivo_bloqueo = f"Veto Juez ({regla_juez_res}): {log_juez_res.get('motivo', 'veto duro')}"
+        elif resultado_candado and resultado_candado.get("veto_activo"):
             motivo_bloqueo = f"Veto candado Under post-auditoría: {resultado_candado.get('motivo', 'riesgo residual')}"
         elif dictamen_efectivo == "BLOQUEA":
             motivo_bloqueo = "Bloqueo del Juez/Auditoría contextual (DICTAMEN: BLOQUEA)."

@@ -76,6 +76,118 @@ def _guardar_cache(data: dict) -> None:
         pass
 
 
+def _instruccion_bloque_hechos_json(
+    deporte: str,
+    competicion: str,
+    equipo_local: str,
+    equipo_visitante: str,
+    fecha_ref: str,
+) -> str:
+    """Instrucción delimitada para anexar el bloque JSON estricto tras el reporte libre."""
+    return (
+        "\n\nDESPUÉS de tu reporte en texto libre, agrega un bloque delimitado EXACTAMENTE así:\n"
+        "===HECHOS_JSON===\n"
+        "{\n"
+        '  "partido_verificado": false,\n'
+        '  "partido_ya_arranco": false,\n'
+        '  "meta_partido": {\n'
+        f'    "fecha": "{fecha_ref}",\n'
+        f'    "torneo": "{competicion or deporte}",\n'
+        f'    "local": "{equipo_local}",\n'
+        f'    "visita": "{equipo_visitante}"\n'
+        "  },\n"
+        '  "hechos": [\n'
+        "    {\n"
+        '      "id_hecho": "H-001",\n'
+        '      "descripcion": "",\n'
+        '      "equipo": "LOCAL",\n'
+        '      "jugador": "",\n'
+        '      "rol": "sin_dato",\n'
+        '      "es_defensivo": false,\n'
+        '      "estado": "confirmado",\n'
+        '      "fuente_tipo": "oficial_club",\n'
+        '      "hora_hecho_utc": null,\n'
+        '      "mercado_afectado": "todos"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "===FIN_HECHOS_JSON===\n"
+        "REGLAS ESTRICTAS DEL JSON: Usa ÚNICAMENTE esas claves y tipos (no inventes campos). "
+        "Si un dato no está confirmado en las fuentes, usa null o lista vacía [] (nunca inventes para llenar el JSON). "
+        "Valores permitidos: equipo en [\"LOCAL\", \"VISITA\"], rol en [\"titular_sensible\", \"titular\", \"suplente\", \"sin_dato\"], "
+        "estado en [\"confirmado\", \"dudoso\"], fuente_tipo en [\"oficial_club\", \"liga_oficial\", \"periodista_identificado\"], "
+        "mercado_afectado en [\"ambos_marcan\", \"handicap\", \"total\", \"resultado\", \"todos\"]."
+    )
+
+
+def _extraer_hechos_json_del_texto(texto: str) -> tuple[str, dict | None, str | None]:
+    """
+    Separa ===HECHOS_JSON===...===FIN_HECHOS_JSON=== del reporte libre.
+    Retorna (texto_limpio, hechos_json_o_none, error_o_none).
+    """
+    raw = texto or ""
+    patron = re.compile(
+        r"===HECHOS_JSON===\s*(.*?)\s*===FIN_HECHOS_JSON===",
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    match = patron.search(raw)
+    if not match:
+        return raw.strip(), None, "Bloque ===HECHOS_JSON=== ausente o sin delimitador de cierre."
+
+    texto_limpio = patron.sub("", raw).strip()
+    bloque_json = (match.group(1) or "").strip()
+    if bloque_json.startswith("```"):
+        bloque_json = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            bloque_json,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
+
+    try:
+        parsed = json.loads(bloque_json)
+    except Exception as exc:
+        return texto_limpio, None, f"JSON inválido en ===HECHOS_JSON===: {exc}"
+
+    if not isinstance(parsed, dict):
+        return texto_limpio, None, "El contenido de ===HECHOS_JSON=== no es un objeto JSON."
+
+    claves_permitidas = {"partido_verificado", "partido_ya_arranco", "meta_partido", "hechos"}
+    if not claves_permitidas.issubset(set(parsed.keys())):
+        faltantes = sorted(claves_permitidas - set(parsed.keys()))
+        return texto_limpio, None, f"Faltan claves requeridas en hechos_json: {', '.join(faltantes)}."
+
+    meta_raw = parsed.get("meta_partido")
+    meta_limpia = meta_raw if isinstance(meta_raw, dict) else {}
+
+    hechos_raw = parsed.get("hechos")
+    hechos_limpios = []
+    if isinstance(hechos_raw, list):
+        claves_hecho = {
+            "id_hecho",
+            "descripcion",
+            "equipo",
+            "jugador",
+            "rol",
+            "es_defensivo",
+            "estado",
+            "fuente_tipo",
+            "hora_hecho_utc",
+            "mercado_afectado",
+        }
+        for item in hechos_raw:
+            if isinstance(item, dict):
+                hechos_limpios.append({k: item.get(k) for k in claves_hecho})
+
+    normalizado = {
+        "partido_verificado": bool(parsed.get("partido_verificado", False)),
+        "partido_ya_arranco": bool(parsed.get("partido_ya_arranco", False)),
+        "meta_partido": meta_limpia,
+        "hechos": hechos_limpios,
+    }
+    return texto_limpio, normalizado, None
+
+
 def extraer_bajas_estructuradas_aleia(
     texto_reporte: str,
     equipo_local: str,
@@ -170,7 +282,7 @@ def _buscar_web_tavily(
     import requests
 
     query = f"{equipo_local} vs {equipo_visitante} confirmed lineups injuries team news {competicion}".strip()
-    url = "https://api.tavily.com/search"
+    url = "https://api.tavily.com/search"    
     payload = {
         "api_key": api_key,
         "query": query,
@@ -285,8 +397,8 @@ def consultar_parte_oficial_aleia(
     Paso 2 del nuevo flujo AXIOM v2.2:
     1) Consulta ESPN vía Aleia (sede, competición, existencia y bajas NBA).
     2) Si es fútbol y ESPN no publica parte oficial, activa:
-       - Respaldo Principal: Tavily API + filtro multiagente de Aleia.
-       - Respaldo Secundario: ddgs multi-idioma.
+- Respaldo Principal: Tavily API + filtro multiagente de Aleia.
+- Respaldo Secundario: ddgs multi-idioma.
     """
     ahora = datetime.now(ZONA_COLOMBIA)
     fecha_ref = fecha_partido.strip() or ahora.strftime("%Y-%m-%d")
@@ -294,7 +406,7 @@ def consultar_parte_oficial_aleia(
 
     cache = _leer_cache()
     if not forzar_actualizacion and clave in cache:
-        registro = cache[clave]
+        registro = dict(cache[clave])
         try:
             ts_guardado = datetime.fromisoformat(registro.get("timestamp", ""))
             if (ahora - ts_guardado) <= timedelta(minutes=TTL_CACHE_MINUTOS):
@@ -305,6 +417,10 @@ def consultar_parte_oficial_aleia(
                         equipo_local,
                         equipo_visitante,
                     )
+                if "hechos_json" not in registro:
+                    registro["hechos_json"] = None
+                if "error_hechos_json" not in registro:
+                    registro["error_hechos_json"] = "Registro antiguo en caché sin hechos_json."
                 return registro
         except Exception:
             pass
@@ -315,6 +431,8 @@ def consultar_parte_oficial_aleia(
             "alerta_critica": True,
             "mensaje_estado": f"No se pudo importar cerebro_aleia.py ({ERROR_IMPORT_ALEIA})",
             "reporte_tactico": "",
+            "hechos_json": None,
+            "error_hechos_json": "Aleia no disponible.",
             "bajas_estructuradas": extraer_bajas_estructuradas_aleia("", equipo_local, equipo_visitante),
             "ruta_usada": "Error de importación",
             "timestamp": ahora.isoformat(),
@@ -328,6 +446,13 @@ def consultar_parte_oficial_aleia(
             f"{equipo_visitante} (Visitante) para la fecha {fecha_ref}. "
             "1) Confirma primero si el partido existe hoy y cuál es la sede oficial exacta (si no se enfrentan entre sí hoy o la localía está invertida, adviértelo en la primera línea). "
             "2) Entrega el reporte oficial de lesiones/bajas (Out, Doubtful, Questionable, Day-To-Day) separado estrictamente por equipo, sin mezclar plantillas."
+            + _instruccion_bloque_hechos_json(
+                deporte=deporte,
+                competicion=competicion,
+                equipo_local=equipo_local,
+                equipo_visitante=equipo_visitante,
+                fecha_ref=fecha_ref,
+            )
         )
     else:
         prompt_sensor = (
@@ -335,6 +460,13 @@ def consultar_parte_oficial_aleia(
             f"{equipo_visitante} (Visitante) para la fecha {fecha_ref}. "
             "1) Confirma primero si el encuentro está programado en esa fecha, la competición exacta, la instancia (si es final ida/vuelta, eliminación directa o fase regular) y la sede/estadio oficial. "
             "2) Lista únicamente las bajas confirmadas por lesión, sanción o novedades oficiales de convocados/plantilla separadas por equipo (si no hay parte oficial publicado aún, decláralo sin inventar nombres)."
+            + _instruccion_bloque_hechos_json(
+                deporte=deporte,
+                competicion=competicion,
+                equipo_local=equipo_local,
+                equipo_visitante=equipo_visitante,
+                fecha_ref=fecha_ref,
+            )
         )
 
     resultado_aleia = ejecutar_consejo_aleia(
@@ -343,7 +475,8 @@ def consultar_parte_oficial_aleia(
         modo_rapido_axiom=True,
     )
 
-    veredicto = (resultado_aleia.get("veredicto") or "").strip()
+    veredicto_raw = (resultado_aleia.get("veredicto") or "").strip()
+    veredicto, hechos_json_sensor, err_hechos_sensor = _extraer_hechos_json_del_texto(veredicto_raw)
     veredicto_low = veredicto.lower()
 
     frases_espn_vacio = [
@@ -359,6 +492,8 @@ def consultar_parte_oficial_aleia(
     ]
     es_vacio_espn = any(f in veredicto_low for f in frases_espn_vacio)
     respaldo_web_exitoso = False
+    hechos_json_final = hechos_json_sensor
+    error_hechos_final = err_hechos_sensor
 
     # Si es FÚTBOL y ESPN no publicó parte oficial, vamos directo a la web real
     if (not es_nba) and es_vacio_espn:
@@ -386,13 +521,21 @@ def consultar_parte_oficial_aleia(
                     "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
                     "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                     f"Resultados:\n{fragmentos_tav}"
+                    + _instruccion_bloque_hechos_json(
+                        deporte=deporte,
+                        competicion=competicion,
+                        equipo_local=equipo_local,
+                        equipo_visitante=equipo_visitante,
+                        fecha_ref=fecha_ref,
+                    )
                 )
                 res_filtrado_tav = ejecutar_consejo_aleia(
                     consulta=prompt_filtro_tav,
                     forzar_web=False,
                     modo_rapido_axiom=True,
                 )
-                veredicto_web = (res_filtrado_tav.get("veredicto") or "").strip()
+                veredicto_web_raw = (res_filtrado_tav.get("veredicto") or "").strip()
+                veredicto_web, hechos_json_tav, err_hechos_tav = _extraer_hechos_json_del_texto(veredicto_web_raw)
                 if veredicto_web:
                     veredicto = (
                         f"{veredicto}\n\n"
@@ -401,6 +544,11 @@ def consultar_parte_oficial_aleia(
                     )
                     veredicto_low = veredicto.lower()
                     respaldo_web_exitoso = True
+                    if hechos_json_tav is not None:
+                        hechos_json_final = hechos_json_tav
+                        error_hechos_final = None
+                    elif err_hechos_tav:
+                        error_hechos_final = err_hechos_tav
         except Exception as _err_tav:
             veredicto += f"\n\n[Aviso Tavily Search: {_err_tav}]"
 
@@ -429,13 +577,21 @@ def consultar_parte_oficial_aleia(
                         "REGLAS: Ignora blogs de apuestas, cuotas, pronósticos o noticias viejas. No inventes nombres.\n"
                         "Si no hay bajas confirmadas en los fragmentos, indícalo claramente.\n\n"
                         f"Fragmentos:\n{fragmentos}"
+                        + _instruccion_bloque_hechos_json(
+                            deporte=deporte,
+                            competicion=competicion,
+                            equipo_local=equipo_local,
+                            equipo_visitante=equipo_visitante,
+                            fecha_ref=fecha_ref,
+                        )
                     )
                     res_filtrado = ejecutar_consejo_aleia(
                         consulta=prompt_filtro,
                         forzar_web=False,
                         modo_rapido_axiom=True,
                     )
-                    veredicto_web = (res_filtrado.get("veredicto") or "").strip()
+                    veredicto_web_raw = (res_filtrado.get("veredicto") or "").strip()
+                    veredicto_web, hechos_json_ddgs, err_hechos_ddgs = _extraer_hechos_json_del_texto(veredicto_web_raw)
                     if veredicto_web:
                         veredicto = (
                             f"{veredicto}\n\n"
@@ -444,6 +600,11 @@ def consultar_parte_oficial_aleia(
                         )
                         veredicto_low = veredicto.lower()
                         respaldo_web_exitoso = True
+                        if hechos_json_ddgs is not None:
+                            hechos_json_final = hechos_json_ddgs
+                            error_hechos_final = None
+                        elif err_hechos_ddgs:
+                            error_hechos_final = err_hechos_ddgs
                 else:
                     veredicto += "\n\n[Aviso: Neither Tavily nor ddgs returned results. Pega el parte oficial manualmente arriba antes de pasar al Paso 3.]"
             except Exception as _err_ddg:
@@ -472,6 +633,8 @@ def consultar_parte_oficial_aleia(
         "competicion": competicion,
         "fecha_partido": fecha_ref,
         "reporte_tactico": veredicto,
+        "hechos_json": hechos_json_final,
+        "error_hechos_json": error_hechos_final,
         "bajas_estructuradas": bajas_estructuradas,
         "ruta_usada": resultado_aleia.get("ruta_usada", ORIGEN_ALEIA),
         "datos_crudos_espn": (resultado_aleia.get("datos_vivos") or "")[:3000],
