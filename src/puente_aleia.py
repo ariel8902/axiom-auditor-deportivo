@@ -94,6 +94,11 @@ DOMINIOS_NIVEL_2 = (
     "kicker.de",
     "transfermarkt.com",
     "transfermarkt.es",
+    "cbssports.com",
+    "rotowire.com",
+    "winsports.co",
+    "futbolred.com",
+    "antena2.com",
 )
 
 # Solo dominios reales válidos para exclude_domains en Tavily API
@@ -293,7 +298,9 @@ def _extraer_alineacion_confirmada(texto_reporte: str) -> set[str]:
             if en_bloque_xi:
                 en_bloque_xi = False
             continue
-        if patron_inicio.search(linea):
+        _neg = bool(re.search(r"\b(no|sin|pendiente|aun no|todavia no|no hay)\b", linea, flags=re.IGNORECASE))
+        _es_encabezado = linea.startswith("#") or linea.startswith("**") or bool(patron_inicio.match(linea.lstrip("#* ")))
+        if patron_inicio.search(linea) and _es_encabezado and not _neg:
             en_bloque_xi = True
             cola = linea.split(":", 1)[1] if ":" in linea else ""
             if cola:
@@ -478,7 +485,10 @@ def _instruccion_bloque_hechos_json(
         "hora_hecho_utc: si la fuente indica fecha/hora de publicacion, ponla en formato ISO UTC (ej. 2026-01-01T15:30:00Z); si no la indica, dejala en null, nunca la inventes ni uses la hora actual. "
         "Valores permitidos: equipo en [\"LOCAL\", \"VISITA\"], rol en [\"titular_sensible\", \"titular\", \"suplente\", \"sin_dato\"], "
         "estado en [\"confirmado\", \"dudoso\"], fuente_tipo en [\"oficial_club\", \"liga_oficial\", \"periodista_identificado\"], "
-        "mercado_afectado en [\"ambos_marcan\", \"handicap\", \"total\", \"resultado\", \"todos\"]."
+        "mercado_afectado en [\"ambos_marcan\", \"handicap\", \"total\", \"resultado\", \"todos\"]. "
+        "OBLIGATORIO: cada baja, duda o ausencia que menciones en tu reporte libre DEBE aparecer como un elemento de hechos, con jugador, equipo y estado confirmado o dudoso segun corresponda. "
+        "hechos solo puede ser [] si tu reporte no menciona ninguna baja ni duda en ningun equipo. "
+        "Si mencionas una baja en texto y no la incluyes en hechos, el JSON se considera invalido."
     )
 
 
@@ -896,7 +906,12 @@ def consultar_parte_oficial_aleia(
                     registro["hechos_json"] = None
                 if "error_hechos_json" not in registro:
                     registro["error_hechos_json"] = "Registro antiguo en caché sin hechos_json."
-                return registro
+                _hj = registro.get("hechos_json") or {}
+                _sin_hechos = not (_hj.get("hechos") if isinstance(_hj, dict) else None)
+                if registro.get("bajas_estructuradas") and _sin_hechos:
+                    pass  # cache invalida: bajas sin hechos, refetch
+                else:
+                    return registro
         except Exception:
             pass
 
@@ -977,7 +992,7 @@ def consultar_parte_oficial_aleia(
     diag_ddgs_usado = False
 
     # OPCIÓN A: En FÚTBOL el respaldo web filtrado con lista blanca se ejecuta SIEMPRE
-    if not es_nba:
+    if True:  # respaldo lista blanca tambien en NBA
         fuentes_descartadas_resumen: list[str] = []
 
         # 1) INTENTO PRINCIPAL: Tavily API con lista blanca/negra
@@ -1040,7 +1055,7 @@ def consultar_parte_oficial_aleia(
                     respaldo_web_exitoso = True
                     # Solo pisa hechos_json_final si el nuevo JSON es útil o el actual no lo es
                     if hechos_json_tav is not None:
-                        if _hechos_json_es_util(hechos_json_tav) or not _hechos_json_es_util(hechos_json_final):
+                        if (not es_nba and _hechos_json_es_util(hechos_json_tav)) or not _hechos_json_es_util(hechos_json_final):
                             hechos_json_final = hechos_json_tav
                             error_hechos_final = None
                     elif err_hechos_tav and not _hechos_json_es_util(hechos_json_final):
@@ -1105,7 +1120,7 @@ def consultar_parte_oficial_aleia(
                         veredicto_low = veredicto.lower()
                         respaldo_web_exitoso = True
                         if hechos_json_ddgs is not None:
-                            if _hechos_json_es_util(hechos_json_ddgs) or not _hechos_json_es_util(hechos_json_final):
+                            if (not es_nba and _hechos_json_es_util(hechos_json_ddgs)) or not _hechos_json_es_util(hechos_json_final):
                                 hechos_json_final = hechos_json_ddgs
                                 error_hechos_final = None
                         elif err_hechos_ddgs and not _hechos_json_es_util(hechos_json_final):

@@ -22,3 +22,15 @@ backup_src_*/
 __pycache__/ 
 *.pyc
 _respaldo_20261224_1623/  
+
+.streamlit/secrets.toml
+data/
+parche_*.py
+probar_*.py
+prueba_*.py
+src/prueba_*.py
+_archivo_muerto/
+src_respaldo_antes_pilar/
+auditoria_axiom.txt
+bloque_flujo.txt
+src/puente_aleia_axiom.json

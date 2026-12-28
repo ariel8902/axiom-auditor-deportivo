@@ -700,6 +700,19 @@ def _construir_query_web_limpia(consulta: str, fecha_actual: str, solo_oficial_j
     return f"{consulta} ({fecha_actual})" if fecha_actual not in consulta else consulta
 
 
+
+DOMINIOS_DEPORTIVOS_OFICIALES = [
+ "nba.com","espn.com","espn.com.co","cbssports.com","rotowire.com",
+ "premierleague.com","laliga.com","uefa.com","legaseriea.it","bundesliga.com","ligue1.com",
+ "fifa.com","conmebol.com","dimayor.com.co","winsports.co","futbolred.com","antena2.com",
+ "bbc.com","bbc.co.uk","skysports.com","theathletic.com","reuters.com","apnews.com",
+ "theguardian.com","marca.com","as.com","gazzetta.it","lequipe.fr","kicker.de",
+ "euroleaguebasketball.net","fiba.basketball","acb.com",
+]
+def _dominio_deportivo_ok(url):
+    u=(url or "").lower()
+    return any(d in u for d in DOMINIOS_DEPORTIVOS_OFICIALES)
+
 def _buscar_web_tiempo_real(consulta: str, solo_oficial_juridico: bool = False, max_resultados: int = 6) -> str:
     """Motor web combinado: ESPN API + Summary Oficial + Tavily + DuckDuckGo + Google Search Grounding."""
     bloques = []
@@ -726,10 +739,12 @@ def _buscar_web_tiempo_real(consulta: str, solo_oficial_juridico: bool = False, 
             if solo_oficial_juridico:
                 payload["include_domains"] = DOMINIOS_JURIDICOS_OFICIALES
             else:
-                payload["exclude_domains"] = ["statz.ai"]
+                payload["include_domains"] = DOMINIOS_DEPORTIVOS_OFICIALES
+                payload["exclude_domains"] = ["statz.ai","x.com","twitter.com","tiktok.com","instagram.com","facebook.com","reddit.com"]
             r = requests.post("https://api.tavily.com/search", json=payload, timeout=12)
             if r.status_code == 200:
                 resultados_tavily = r.json().get("results", [])
+                resultados_tavily=[r for r in resultados_tavily if _dominio_deportivo_ok(r.get("url",""))]
                 if resultados_tavily:
                     web_obtenida = True
                     for idx, item in enumerate(resultados_tavily):
@@ -750,6 +765,7 @@ def _buscar_web_tiempo_real(consulta: str, solo_oficial_juridico: bool = False, 
         try:
             with DDGS() as ddgs:
                 resultados_ddgs = list(ddgs.text(query_busqueda[:280], region="co-es", max_results=max_resultados))
+                resultados_ddgs=[r for r in resultados_ddgs if _dominio_deportivo_ok(r.get("href",""))]
                 if resultados_ddgs:
                     web_obtenida = True
                     for res in resultados_ddgs:
@@ -760,7 +776,7 @@ def _buscar_web_tiempo_real(consulta: str, solo_oficial_juridico: bool = False, 
             pass
 
     # 3. Respaldo Garantizado: Google Search Grounding nativo de Gemini
-    if not web_obtenida:
+    if not web_obtenida and solo_oficial_juridico:
         respaldo_google = _buscar_google_grounding_respaldo(query_busqueda, solo_oficial_juridico=solo_oficial_juridico)
         if respaldo_google:
             web_obtenida = True

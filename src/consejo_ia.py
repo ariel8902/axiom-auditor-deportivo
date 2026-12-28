@@ -1197,8 +1197,10 @@ def consultar_consejo_ia(
     bajas_loc_str = [x for x in (_formatear_baja_texto(b) for b in bajas_loc) if x]
     bajas_vis_str = [x for x in (_formatear_baja_texto(b) for b in bajas_vis) if x]
 
-    bajas_loc_txt = ", ".join(bajas_loc_str) if bajas_loc_str else "SIN PARTE OFICIAL PUBLICADO (contexto informativo)"
-    bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else "SIN PARTE OFICIAL PUBLICADO (contexto informativo)"
+    _ctx_loc = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_local, rival=equipo_visita))
+    _ctx_vis = " | ".join(_extraer_lineas_equipo(contexto_usuario, equipo_visita, rival=equipo_local))
+    bajas_loc_txt = ", ".join(bajas_loc_str) if bajas_loc_str else (_ctx_loc or "SIN PARTE OFICIAL PUBLICADO (contexto informativo)")
+    bajas_vis_txt = ", ".join(bajas_vis_str) if bajas_vis_str else (_ctx_vis or "SIN PARTE OFICIAL PUBLICADO (contexto informativo)")
 
     # 1. Priorizar candidatos ya aprobados por el Paso 1 (_obtener_umbrales_filtro)
     meta_dict = dict(meta or {})
@@ -1307,8 +1309,12 @@ MERCADOS APROBADOS POR PASO 1 (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     prompt_auditor = (
         f"Eres el Auditor Contextual para {equipo_local} vs {equipo_visita}. "
         "Los mercados ya fueron aprobados cuantitativamente en el Paso 1; NO emitas DESACUERDO por bajas ya descontadas en el mercado. "
-        "Al final escribe obligatoriamente en una línea aparte:\n"
-        "- DICTAMEN_CONTEXTO: RESPALDA\n- DICTAMEN_CONTEXTO: RESPALDA CON RIESGO\n\n"
+        "FORMATO OBLIGATORIO, sin tablas:\n"
+        "1. Estado de bajas y fatiga: por equipo, segun Aleia.\n"
+        "2. Lista de verificacion: cada punto con [APRUEBA] o [NO APRUEBA] y motivo corto. Puntos: bajas, fatiga/back-to-back, proyeccion vs linea, probabilidad y EV, riesgo principal.\n"
+        "3. Conclusion: una frase que respalde o advierta el pick aprobado.\n"
+        "Al final escribe UNA SOLA linea de dictamen, eligiendo solo una opcion, nunca las dos:\n"
+        "DICTAMEN_CONTEXTO: <RESPALDA o RESPALDA CON RIESGO>\n\n"
         + expediente
     )
     prompt_juez = (
@@ -1341,6 +1347,11 @@ MERCADOS APROBADOS POR PASO 1 (MÁXIMO {max_picks_deporte} OPCIÓN/ES):
     con_riesgo_ia = (dictamen == "RESPALDA CON RIESGO")
 
     regla_stake = "\nREGLA RIESGO: Mantén el pick aprobado; sugiere 'Stake moderado / precaución' y 'Confianza: Media' como nota contextual." if con_riesgo_ia else ""
+    _lin = str(auditoria_txt or "").splitlines()
+    _idx = [i for i, l in enumerate(_lin) if "DICTAMEN_CONTEXTO" in l.upper()]
+    if len(_idx) > 1:
+        _keep = _idx[-1]
+        auditoria_txt = "\n".join(l for i, l in enumerate(_lin) if i == _keep or i not in _idx)
     prompt_juez_final = prompt_juez + f"\nDICTAMEN AUDITOR:\n{auditoria_txt}\n{regla_stake}"
 
     veredicto_txt = "No se encontró llave de IA en .env."

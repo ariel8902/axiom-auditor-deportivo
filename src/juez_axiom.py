@@ -382,15 +382,15 @@ def _juez_estatico_v1(
     print(f"[JUEZ] Hechos Aleia: recibidos={parsed.get('hechos_recibidos', 0)} aceptados={parsed.get('hechos_aceptados', 0)}")
     if not parsed["formato_valido"]:
         return (
-            "SEGUIR_NORMAL",
+            "RECORTE_STAKE",
             "S6",
-            1.0,
+            0.5,
             {
                 "id_hecho": "",
                 "rol_fuente": "sin_dato",
                 "motivo": "S6: Aleia no devolvió JSON válido; no se inventa veto.",
                 "stake_original_pct": stake_orig,
-                "stake_final_pct": stake_orig,
+                "stake_final_pct": round(stake_orig * 0.5, 4),
                 "registrar_contrafactual": False,
                 "bajas_confirmadas_no_modeladas": [],
             },
@@ -451,16 +451,32 @@ def _juez_estatico_v1(
 
     if not parsed["partido_verificado"]:
         return (
-            "SEGUIR_NORMAL",
+            "RECORTE_STAKE",
             "S6",
-            1.0,
+            0.5,
             {
                 "id_hecho": "",
                 "rol_fuente": "sin_dato",
                 "motivo": "S6: partido_verificado=false; no se vetan hechos no verificados.",
                 "stake_original_pct": stake_orig,
-                "stake_final_pct": stake_orig,
+                "stake_final_pct": round(stake_orig * 0.5, 4),
                 "registrar_contrafactual": False,
+                "bajas_confirmadas_no_modeladas": [],
+            },
+        )
+
+    if not parsed["hechos"]:
+        return (
+            "RECORTE_STAKE",
+            "S7",
+            0.5,
+            {
+                "id_hecho": "",
+                "rol_fuente": "sin_dato",
+                "motivo": "S7 (0.5x): Aleia no entrego hechos estructurados; juez sin datos para validar bajas.",
+                "stake_original_pct": stake_orig,
+                "stake_final_pct": round(stake_orig * 0.5, 4),
+                "registrar_contrafactual": True,
                 "bajas_confirmadas_no_modeladas": [],
             },
         )
@@ -477,9 +493,7 @@ def _juez_estatico_v1(
             h["mercado_afectado"] == "todos"
             or h["mercado_afectado"] == tipo_mkt_pick
         )
-        reflejado = _hecho_reflejado_en_pinnacle_por_mercado(
-            h, pick_mercado, hora_cuotas_dt, snapshots_pinnacle
-        )
+        reflejado = False  # Exencion Pinnacle desactivada: no hay capturas t1/t2 reales (decision A)
         if (
             h["estado"] == "confirmado"
             and dir_calc == "contra"
@@ -496,9 +510,7 @@ def _juez_estatico_v1(
             h["mercado_afectado"] == "todos"
             or h["mercado_afectado"] == tipo_mkt_pick
         )
-        reflejado = _hecho_reflejado_en_pinnacle_por_mercado(
-            h, pick_mercado, hora_cuotas_dt, snapshots_pinnacle
-        )
+        reflejado = False  # Exencion Pinnacle desactivada: no hay capturas t1/t2 reales (decision A)
         if (
             h["estado"] == "confirmado"
             and h["rol"] == "titular_sensible"
@@ -527,9 +539,7 @@ def _juez_estatico_v1(
             h["mercado_afectado"] == "todos"
             or h["mercado_afectado"] == tipo_mkt_pick
         )
-        reflejado = _hecho_reflejado_en_pinnacle_por_mercado(
-            h, pick_mercado, hora_cuotas_dt, snapshots_pinnacle
-        )
+        reflejado = False  # Exencion Pinnacle desactivada: no hay capturas t1/t2 reales (decision A)
         if (
             h["estado"] == "dudoso"
             and h["rol"] == "titular_sensible"

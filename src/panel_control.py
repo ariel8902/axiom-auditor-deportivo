@@ -1,4 +1,4 @@
-from datetime import datetime, timezone, timedelta
+﻿from datetime import datetime, timezone, timedelta
 import json
 import os
 from pathlib import Path
@@ -69,7 +69,7 @@ from juez_axiom import (
 )
 
 _RE_LINEA_BAJA_ALEIA = re.compile(
-    r"^\s*[-*•]?\s*.+?-\s*(?:out|baja|doubt|doubtful|questionable|probable)\s*\([^)]+\)",
+    r"^\s*[-*•]?\s*.+?(?:-|—|–|:)\s*(?:out|fuera|baja|doubt|doubtful|questionable|probable|day-to-day|en duda)\b.*?\([^)]+\)",
     re.IGNORECASE,
 )
 
@@ -315,7 +315,8 @@ def _extraer_bajas_nuevas_aleia(texto_parte: str, intel: dict | None) -> list[st
     pendientes: list[str] = []
     for linea_raw in str(texto_parte).splitlines():
         limpia = linea_raw.strip().lstrip("-*•").strip()
-        if not _RE_LINEA_BAJA_ALEIA.match(limpia):
+        _alt = bool(re.search(r"(Estado:\s*(Out|Day-To-Day|Questionable|Doubtful)|Baja confirmada|En observaci|Duda\s*/)", limpia, flags=re.IGNORECASE))
+        if not _RE_LINEA_BAJA_ALEIA.match(limpia) and not _alt:
             continue
         toks_linea = extraer_tokens_nombre_baja(limpia)
         if toks_linea and any(
@@ -1067,6 +1068,7 @@ def _enriquecer_tabla_con_kelly(
     competicion: str = "",
     modo_perfil: str = "Bitácora (BetPlay)",
     factor_stake_juez: float = 1.0,
+    excluir_familias=None,
 ) -> list[dict]:
     cfg = _obtener_umbrales_filtro(competicion, modo_perfil)
     cuota_minima = cfg["cuota_minima"]
@@ -1096,7 +1098,7 @@ def _enriquecer_tabla_con_kelly(
 
     tabla_con_stake = [dict(f) for f in tabla_completa]
     picks_candidatos = []
-    familias_aprobadas = set()
+    familias_aprobadas = set(excluir_familias or [])
 
     for idx in indices_ordenados:
         fila_out = tabla_con_stake[idx]
@@ -1136,7 +1138,9 @@ def _enriquecer_tabla_con_kelly(
             picks_candidatos.append(fila_out)
             familias_aprobadas.add(familia_mkt)
         else:
-            if apto_filtro:
+            if apto_filtro and familia_mkt in set(excluir_familias or []):
+                motivo_rechazo = "Excluido AXIOM incremental: familia ya aprobada en Bitacora (conflicto/correlacion)"
+            elif apto_filtro:
                 motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
             else:
                 rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
@@ -1173,6 +1177,15 @@ def _enriquecer_tabla_con_kelly(
 
     return tabla_con_stake
 
+
+def _familias_excluidas_axiom(clave_partido, banca_cop, competicion, modo_perfil):
+    if "AXIOM" not in str(modo_perfil):
+        return set()
+    res_bit = st.session_state.get("ultimo_resultado_sim", {}).get(_clave_sim_modo(clave_partido, "Bitácora (BetPlay)"))
+    if not res_bit:
+        return set()
+    tabla_bit = _enriquecer_tabla_con_kelly(tabla_completa=res_bit["tabla_completa"], banca_cop=banca_cop, dictamen="RESPALDA", confianza="media", competicion=competicion, modo_perfil="Bitácora (BetPlay)")
+    return {_familia_mercado_independiente(r.get("Mercado","")) for r in tabla_bit if _a_float_seguro(r.get("Stake_%"),0.0)>0}
 
 def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
     st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
@@ -1361,6 +1374,7 @@ if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width
 filtro_res = st.session_state["filtro_cuantitativo_map"].get(clave_partido)
 picks_candidatos_activos = []
 tabla_pre_kelly = []
+familias_excluidas_actual = _familias_excluidas_axiom(clave_partido, banca_cop, comp_sel, modo_perfil)
 
 if filtro_res:
     tabla_pre_kelly = _enriquecer_tabla_con_kelly(
@@ -1370,6 +1384,7 @@ if filtro_res:
         confianza="media",
         competicion=comp_sel,
         modo_perfil=modo_perfil,
+        excluir_familias=familias_excluidas_actual,
     )
     picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
 
@@ -1421,7 +1436,7 @@ if not filtro_res:
     st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático frente a Pinnacle.")
 elif not picks_candidatos_activos:
     st.caption(f"Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en **{modo_perfil}**.")
-elif falta_pinnacle_nba:
+elif False:  # PILAR Pinnacle solo informativo
     st.error(
         "⛔ **CANDADO PINNACLE ACTIVO:** No hay línea real de Pinnacle en The Odds API para este partido. "
         "Paso 2 bloqueado para no emitir veredictos a ciegas ni contaminar la bitácora."
@@ -1432,7 +1447,7 @@ else:
         "Solo usa el desplegable de Aleia como contexto informativo o si confirmas una noticia excepcional de última hora."
     )
 
-    with st.expander("Contexto informativo Aleia / Ajuste manual excepcional", expanded=False):
+    with st.expander("Contexto informativo Aleia / Ajuste manual excepcional", expanded=True):
         forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
         if st.button("🔍 Consultar Parte Oficial en Aleia", width="stretch"):
             with st.spinner("Aleia verificando bajas de última hora..."):
@@ -1495,10 +1510,16 @@ else:
     bajas_nuevas_aleia = _extraer_bajas_nuevas_aleia(parte_editado, filtro_res.get("intel"))
     sincronizar_estado_aleia_partido(clave_parte_fecha, bajas_nuevas_aleia)
 
+    aleia_consultada = bool((st.session_state.get('parte_aleia_map', {}).get(clave_parte_fecha) or {}).get('ok'))
+    if not aleia_consultada:
+        st.warning('PILAR AXIOM: Consulta Aleia primero. Sin contexto real no hay veredicto.')
+    if familias_excluidas_actual and not picks_candidatos_activos:
+        st.warning("AXIOM incremental: sin opcion adicional independiente de Bitacora. No se registra ni se envia duplicado.")
     ejecutar_auditoria = st.button(
         "✅ 2. Confirmar, Auditar y Enviar a Bitácora / Telegram",
         type="primary",
         width="stretch",
+        disabled=(not aleia_consultada or not picks_candidatos_activos),
     )
 
     if ejecutar_auditoria:
@@ -1552,6 +1573,7 @@ else:
                     confianza="media",
                     competicion=comp_sel,
                     modo_perfil=modo_perfil,
+                    excluir_familias=familias_excluidas_actual,
                 )
                 picks_candidatos_activos = [
                     r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
@@ -1606,14 +1628,22 @@ else:
                 "fecha": fecha_partido_txt,
                 "torneo": comp_sel,
             }
-            accion_juez, regla_juez, factor_stake_juez, log_juez = _juez_estatico_v1(
-                hechos_aleia=aleia_json_actual,
-                pick=pick_unico,
-                hora_cuotas=hora_cuotas_val,
-                contexto_partido=contexto_juez,
-                hechos_resimulados=hechos_resimulados_set,
-                snapshots_pinnacle=snapshots_pinnacle_val,
-            )
+            # Juez por candidato: se aplica la accion mas severa de todas.
+            _severidad = {"VETO_DURO": 3, "RECORTE_STAKE": 2, "SEGUIR_NORMAL": 1}
+            accion_juez, regla_juez, factor_stake_juez, log_juez = None, None, 1.0, {}
+            for _pick_cand in picks_candidatos_activos:
+                _acc, _reg, _fac, _log = _juez_estatico_v1(
+                    hechos_aleia=aleia_json_actual,
+                    pick=_pick_cand,
+                    hora_cuotas=hora_cuotas_val,
+                    contexto_partido=contexto_juez,
+                    hechos_resimulados=hechos_resimulados_set,
+                    snapshots_pinnacle=snapshots_pinnacle_val,
+                )
+                if accion_juez is None or _severidad.get(_acc, 0) > _severidad.get(accion_juez, 0):
+                    accion_juez, regla_juez, log_juez = _acc, _reg, _log
+                    pick_unico = _pick_cand
+                factor_stake_juez = min(factor_stake_juez, _fac)
 
             if log_juez.get("registrar_contrafactual"):
                 _registrar_contrafactual_csv(
@@ -1671,6 +1701,7 @@ else:
                 competicion=comp_sel,
                 modo_perfil=modo_perfil,
                 factor_stake_juez=factor_stake_juez,
+                excluir_familias=familias_excluidas_actual,
             )
 
             msg_sync = ""
@@ -1751,6 +1782,7 @@ if res_sim:
         competicion=comp_sel,
         modo_perfil=modo_perfil,
         factor_stake_juez=factor_stake_res,
+        excluir_familias=familias_excluidas_actual,
     )
     meta = res_sim["meta"]
     intel_res = res_sim.get("intel") or {}
@@ -1777,6 +1809,16 @@ if res_sim:
     proy_ui_txt = f"{proy_val_ui:.2f}{unidad_ui}" if proy_val_ui is not None else "N/D"
     pick_top_ui = next((r for r in tabla_final if _a_float_seguro(r.get("Stake_%"), 0.0) > 0), None)
     bajas_no_mod_ui = log_juez_res.get("bajas_confirmadas_no_modeladas") or []
+    bajas_aleia_ui = _extraer_bajas_nuevas_aleia(parte_editado, {}) if parte_editado else []
+    if not bajas_aleia_ui:
+        bajas_aleia_ui = list((intel_res.get("local") or {}).get("bajas") or []) + list((intel_res.get("visita") or {}).get("bajas") or [])
+    _dedup = {}
+    for _b in bajas_aleia_ui:
+        _toks = [t for t in re.sub(r"[^A-Za-z ]", " ", str(_b)).split() if len(t) > 2]
+        _clave = " ".join(_toks[:2]).lower()
+        if _clave and (_clave not in _dedup or len(str(_b)) > len(str(_dedup[_clave]))):
+            _dedup[_clave] = _b
+    bajas_aleia_ui = list(_dedup.values())
 
     with st.container(border=True):
         st.markdown("### 📋 Reporte AXIOM (5 Bloques)")
@@ -1797,7 +1839,8 @@ if res_sim:
         )
         st.markdown(
             f"**4. Perfil de bajas:** "
-            f"{', '.join(bajas_no_mod_ui) if bajas_no_mod_ui else 'Sin bajas confirmadas no modeladas (N/D)'}"
+            f"{'; '.join(str(x) for x in bajas_aleia_ui) if bajas_aleia_ui else 'Sin bajas en parte Aleia'}"
+            f" | No modeladas: {', '.join(str(x) for x in bajas_no_mod_ui) if bajas_no_mod_ui else 'ninguna'}"
         )
         st.markdown(
             f"**5. Decisión del freno/Juez:** `{accion_juez_res}` (`{regla_juez_res}`, factor stake `{factor_stake_res:.2f}x`) | "
@@ -1848,8 +1891,14 @@ if res_sim:
         bloque_stakes = f"• Sin ejecución ({motivo_bloqueo})"
 
     veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
-    m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", veredicto_limpio, flags=re.IGNORECASE)
-    riesgo_linea = m_riesgo.group(1).strip() if m_riesgo else "Sin riesgos críticos adicionales."
+    _fuente_riesgo = veredicto_limpio + "\n" + str(auditoria or "")
+    m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", _fuente_riesgo, flags=re.IGNORECASE)
+    if m_riesgo:
+        riesgo_linea = m_riesgo.group(1).strip().strip("*")
+    elif "RIESGO" in str(dictamen_efectivo).upper():
+        riesgo_linea = "Dictamen con riesgo; auditoria no detallo riesgo principal. Stake moderado."
+    else:
+        riesgo_linea = "Sin riesgo principal reportado por auditoria."
 
     proy_val = meta.get("goles_esperados_totales", meta.get("total_proyectado"))
     unidad_proy = " pts" if _es_nba(comp_sel) else " goles"
