@@ -1706,10 +1706,15 @@ else:
 
             msg_sync = ""
             try:
-                from bitacora import registrar_picks_aprobados
-                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto)
+                from bitacora import registrar_picks_aprobados, registrar_contrafactual
+                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto, dictamen_post=dictamen_post, accion_juez=accion_juez, regla_juez=regla_juez)
                 if n_reg > 0:
                     msg_sync += f"Bitácora local: {n_reg} pick(s) guardado(s). "
+                if dictamen_post == "BLOQUEA":
+                    _motivo_veto = (log_juez or {}).get("motivo") or resultado_candado.get("motivo") or ""
+                    n_contra = registrar_contrafactual(comp_sel, eq_loc, eq_vis, tabla_final_aud, accion_juez=accion_juez, regla_juez=regla_juez, motivo_veto=_motivo_veto)
+                    if n_contra > 0:
+                        msg_sync += f"Contrafactual: {n_contra} vetado(s) registrado(s). "
             except Exception as _e_bit:
                 msg_sync += f"Bitácora local aviso: {_e_bit}. "
 
