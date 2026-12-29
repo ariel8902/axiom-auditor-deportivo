@@ -1620,6 +1620,10 @@ else:
                 veredicto,
                 permitir_bloqueo=not bool(picks_candidatos_activos),
             )
+            # Decision D: dictamen crudo de Aleia, sin degradar, para decidir al final.
+            dictamen_crudo_aleia, _ = _detectar_dictamen_y_confianza(
+                auditoria, veredicto, permitir_bloqueo=True
+            )
 
             pick_unico = picks_candidatos_activos[0]
             hora_cuotas_val = st.session_state["hora_cuotas_utc_map"].get(clave_parte_fecha)
@@ -1686,7 +1690,12 @@ else:
                     else {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
                 )
 
-            if accion_juez == "VETO_DURO" or resultado_candado.get("veto_activo"):
+            # Decision D: Aleia bloquea en serio solo con baja confirmada en contra
+            # y no modelada (jugador + estado + fuente valida ya filtrados por el juez).
+            aleia_bloquea_con_hecho = (
+                dictamen_crudo_aleia == "BLOQUEA" and bool(bajas_no_mod)
+            )
+            if accion_juez == "VETO_DURO" or resultado_candado.get("veto_activo") or aleia_bloquea_con_hecho:
                 dictamen_post = "BLOQUEA"
             elif picks_candidatos_activos and dictamen_ctx == "BLOQUEA":
                 dictamen_post = "RESPALDA CON RIESGO"
