@@ -439,7 +439,7 @@ def _simular_nba(
     pts_esp_vis = max(50.0, pts_esp_vis_base * mult_atq_v * mult_def_l - pen_bajas_vis)
 
     # Anclaje 100% Pinnacle (si viene disponible desde The Odds API)
-    pin_total = _num_seguro(intel_dict.get("pinnacle_total"), 0.0)
+    pin_total = 0.0  # Pinnacle desactivado: solo informativo, no entra al calculo
     if 120.0 < pin_total < 280.0:
         pin_spread = _num_seguro(intel_dict.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) >= 40.0:
@@ -653,7 +653,7 @@ def _simular_futbol(
         deporte="futbol",
     )
 
-    pin_total = _num_seguro(inteligencia.get("pinnacle_total"), 0.0) if isinstance(inteligencia, dict) else 0.0
+    pin_total = 0.0  # Pinnacle desactivado: solo informativo, no entra al calculo
     if 0.8 <= pin_total <= 6.5:
         pin_spread = _num_seguro(inteligencia.get("pinnacle_spread_local"), 999.0)
         if abs(pin_spread) < 4.5:
