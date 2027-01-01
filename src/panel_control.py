@@ -660,15 +660,15 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
     return cuotas_norm
 
 
-st.set_page_config(page_title="El Filtro 3P — Panel de Control", layout="wide")
-st.title("El Filtro 3P — Motor Cuantitativo & Compuerta A/B/C")
+st.set_page_config(page_title="AXIOM — Panel de Control", layout="wide")
+st.title("AXIOM — Motor Cuantitativo & Compuerta A/B/C")
 
 estado_tg_inicial, aviso_tg_inicial = _cargar_estado_telegram()
 if aviso_tg_inicial:
     st.warning(aviso_tg_inicial)
 
 with st.sidebar:
-    st.header("Reglas Fijas (El Filtro 3P)")
+    st.header("Reglas Fijas (AXIOM)")
     st.markdown(
         "- **Deportes:** NBA y Fútbol\n"
         "- **Rango cuota:** `1.70` a `2.15`\n"
@@ -930,7 +930,7 @@ else:
 
         if res_juez["enviar_telegram"] and not ya_enviado_tg:
             msg_tg = _sanitizar_texto(
-                f"{etiqueta_riesgo} (confianza {res_juez['confianza']}) | El Filtro 3P\n"
+                f"{etiqueta_riesgo} (confianza {res_juez['confianza']}) | AXIOM\n"
                 f"{eq_loc} vs {eq_vis} ({comp_sel})\n"
                 f"Pick: {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
                 f"Prob: {fila_bit['Prob_Modelo_%']}% | Push: {fila_bit['Prob_Push_%']}% | EV: +{fila_bit['EV_%']}%\n"
