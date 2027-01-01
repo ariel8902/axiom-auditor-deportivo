@@ -1,4 +1,6 @@
-﻿from datetime import datetime, timezone, timedelta
+﻿import csv
+from datetime import datetime, timezone, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,18 +11,36 @@ import requests
 import streamlit as st
 
 ZONA_CO = timezone(timedelta(hours=-5))
+RUTA_DATOS = Path(__file__).resolve().parent.parent / "datos"
+RUTA_BITACORA_CSV = RUTA_DATOS / "bitacora.csv"
+RUTA_TELEGRAM_ESTADO = RUTA_DATOS / "telegram_estado.json"
+
+COLUMNAS_BITACORA_3P = [
+    "Fecha",
+    "Deporte",
+    "Competicion",
+    "Partido",
+    "Mercado",
+    "Cuota",
+    "Prob_Modelo_%",
+    "Prob_Push_%",
+    "EV_%",
+    "Stake_Unidades",
+    "Decision_3P",
+    "Resultado",
+    "Notas",
+]
 
 
 def _cargar_env_local() -> None:
-    """Carga variables desde .env en la raíz del proyecto para ejecución local (localhost:8501)."""
+    """Carga variables exclusivamente desde .env en la raíz del proyecto."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
     try:
         from dotenv import load_dotenv
-        load_dotenv()
+        load_dotenv(dotenv_path=env_path, override=True)
     except ImportError:
-        pass
-
-    env_path = Path(__file__).resolve().parent.parent / ".env"
-    if env_path.exists():
         for linea in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             l = linea.strip()
             if not l or l.startswith("#") or "=" not in l:
@@ -28,56 +48,26 @@ def _cargar_env_local() -> None:
             clave, valor = l.split("=", 1)
             clave = clave.strip()
             valor = valor.strip().strip('"').strip("'")
-            if clave and clave not in os.environ:
+            if clave:
                 os.environ[clave] = valor
 
 
 _cargar_env_local()
 
-from lector_cuotas import calibrar_probabilidad
-from gestion_stake import (
-    calcular_stake_kelly,
-    aplicar_control_exposicion_diaria,
-    sanitizar_texto_plano,
-)
-from puente_aleia import consultar_parte_oficial_aleia
-
 from ingesta_deportiva import (
     LIGAS_SOPORTADAS,
     sincronizar_todas_las_ligas,
-    obtener_inteligencia_completa_partido,
-    obtener_consenso_pinnacle_odds_api,
-    calcular_proyeccion_equilibrada_sombra,
 )
 from nucleo_montecarlo import (
     cargar_matriz,
     ejecutar_simulacion_montecarlo,
-    evaluar_todos_los_mercados,
+    filtrar_3p_candidatos,
+    construir_fila_bitacora,
 )
-from consejo_ia import (
-    REGLA_AUDITORIA_DISCIPLINA,
-    consultar_consejo_ia,
-    enviar_alerta_telegram,
-    evaluar_candado_under_picks,
-    extraer_tokens_nombre_baja,
+from evaluador_3p import (
+    evaluar_paso3,
+    formatear_notas_3p,
 )
-from juez_axiom import (
-    _juez_estatico_v1,
-    validar_y_parsear_json_aleia,
-    _registrar_contrafactual_csv,
-    calcular_direccion_codigo,
-)
-
-_RE_LINEA_BAJA_ALEIA = re.compile(
-    r"^\s*[-*•]?\s*.+?(?:-|—|–|:)\s*(?:out|fuera|baja|doubt|doubtful|questionable|probable|day-to-day|en duda)\b.*?\([^)]+\)",
-    re.IGNORECASE,
-)
-
-MODOS_FILTRO = ("Bitácora (BetPlay)", "AXIOM_Quant | Bet2Invest")
-
-
-def _clave_sim_modo(clave_partido: str, modo_perfil: str) -> str:
-    return f"{clave_partido}|{modo_perfil}"
 
 
 def _a_float_seguro(valor, default=None):
@@ -95,383 +85,228 @@ def _a_float_seguro(valor, default=None):
         return default
 
 
-def _norm_tokens_equipo(nombre: str) -> set[str]:
-    s = unicodedata.normalize("NFKD", str(nombre or "").lower())
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"[^a-z0-9\s]", " ", s)
-    return {t for t in s.split() if len(t) >= 3}
-
-
 def _es_nba(competicion: str) -> bool:
-    comp_low = str(competicion or "").lower()
-    return any(k in comp_low for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb"))
+    return "nba" in str(competicion or "").lower()
 
 
-def _obtener_umbrales_filtro(competicion: str, modo_perfil: str) -> dict:
-    es_nba = _es_nba(competicion)
-    es_b2i = "AXIOM_Quant" in str(modo_perfil)
-
-    if es_b2i:
-        return {
-            "cuota_minima": 1.65,
-            "cuota_maxima": 999.0,
-            "prob_minima": 52.0,
-            "ev_minimo": 1.5,
-            "ev_maximo": 20.0,
-            "div_maxima": 20.0,
-            "max_picks_partido": 2 if es_nba else 1,
-        }
-
-    return {
-        "cuota_minima": 1.45 if es_nba else 1.50,
-        "cuota_maxima": 999.0,
-        "prob_minima": 55.0 if es_nba else 52.0,
-        "ev_minimo": 2.0,
-        "ev_maximo": 20.0,
-        "div_maxima": 25.0,
-        "max_picks_partido": 1,
-    }
-
-
-def _render_bloque_sombra_pinnacle(competicion: str, eq_loc: str, eq_vis: str, fecha_str: str, meta: dict, clave_parte_fecha: str) -> dict | None:
-    """Muestra la referencia de Pinnacle desde The Odds API y devuelve el dict de sombra."""
-    if not _es_nba(competicion):
-        return None
-
-    sombra_map = st.session_state.setdefault("sombra_pinnacle_map", {})
-    sombra = sombra_map.get(clave_parte_fecha)
-
-    if sombra is None:
-        total_ax = _a_float_seguro(meta.get("total_proyectado"))
-        pts_loc = _a_float_seguro(
-            meta.get("pts_esperados_local", meta.get("pts_local", meta.get("local_proyectado")))
+def _es_liga_3p_permitida(competicion: str) -> bool:
+    c = unicodedata.normalize("NFKD", str(competicion or "").lower())
+    c = "".join(ch for ch in c if not unicodedata.combining(ch)).strip()
+    if "nba" in c:
+        return True
+    return any(
+        k in c
+        for k in (
+            "futbol", "football", "soccer", "laliga", "la liga", "premier",
+            "serie a", "bundesliga", "ligue 1", "champions", "betplay",
+            "libertadores", "sudamericana", "europa league", "mundial", "world cup",
         )
-        pts_vis = _a_float_seguro(
-            meta.get("pts_esperados_visita", meta.get("pts_visita", meta.get("visita_proyectado")))
-        )
-
-        if (pts_loc is None or pts_vis is None) and total_ax is not None:
-            spread_ax = _a_float_seguro(meta.get("spread_proyectado_local"))
-            if spread_ax is not None:
-                margen_ax = -spread_ax
-            else:
-                margen_ax = _a_float_seguro(meta.get("margen_local", meta.get("spread_local")), 0.0)
-            pts_loc = (total_ax + margen_ax) / 2.0
-            pts_vis = (total_ax - margen_ax) / 2.0
-
-        if pts_loc is None or pts_vis is None:
-            return None
-
-        consenso = obtener_consenso_pinnacle_odds_api(
-            competicion=competicion,
-            equipo_local=eq_loc,
-            equipo_visita=eq_vis,
-        )
-        sombra = calcular_proyeccion_equilibrada_sombra(
-            axiom_local=pts_loc,
-            axiom_visita=pts_vis,
-            consenso_pinnacle=consenso,
-            competicion=competicion,
-        )
-        sombra["game_id_odds_api"] = consenso.get("game_id") if isinstance(consenso, dict) else None
-        sombra["motivo_error"] = consenso.get("motivo") if isinstance(consenso, dict) else None
-        sombra_map[clave_parte_fecha] = sombra
-
-    with st.expander("👁️ Referencia de Mercado Pinnacle (The Odds API — Live)", expanded=True):
-        if not sombra.get("ok"):
-            motivo = sombra.get("motivo_error") or "sin_datos"
-            st.error(f"⛔ Sin consenso de Pinnacle en The Odds API (`{motivo}`). El Paso 2 queda bloqueado para evitar operar a ciegas.")
-            return sombra
-
-        fuente_txt = sombra.get("fuente") or "Pinnacle"
-
-        c_s1, c_s2, c_s3, c_s4 = st.columns(4)
-        c_s1.metric("AXIOM pura (Total)", f"{sombra['axiom_total']:.1f} pts")
-        med_t = sombra.get("mercado_media_total_estimada")
-        lin_t = sombra.get("pinnacle_linea_total")
-        c_s2.metric(
-            f"{fuente_txt} (Media sin vig)",
-            f"{med_t:.1f} pts" if med_t is not None else "N/D",
-            delta=f"Línea: {lin_t}" if lin_t is not None else None,
-            delta_color="off",
-        )
-        c_s3.metric(
-            "Equilibrada (Sombra)",
-            f"{sombra['equilibrada_total']:.1f} pts",
-            delta=f"{sombra['ajuste_total']:+.1f} pts ({sombra['estado_total']})",
-        )
-        med_m = sombra.get("mercado_media_margen_estimada")
-        c_s4.metric(
-            "Margen Local (Sombra)",
-            f"{sombra['equilibrada_margen_local']:+.1f}",
-            delta=f"{fuente_txt}: {med_m:+.1f} ({sombra['estado_margen']})" if med_m is not None else sombra["estado_margen"],
-            delta_color="off",
-        )
-
-        if sombra.get("alerta_auditoria"):
-            st.warning(
-                f"⚠️ **ALERTA DE DIVERGENCIA EXTREMA ({fuente_txt}):** No se promedió la línea. "
-                f"Δ Total: {sombra.get('delta_total')} | Δ Margen: {sombra.get('delta_margen')}. "
-                "Auditar posible baja no modelada o error de ingesta."
-            )
-
-        st.caption(
-            f"Reconstrucción coherente (sombra): **{eq_loc} {sombra['equilibrada_local']:.1f}** vs "
-            f"**{eq_vis} {sombra['equilibrada_visita']:.1f}** | "
-            f"Captura UTC: `{sombra.get('timestamp_captura') or 'N/D'}` | "
-            f"event_id Odds API: `{sombra.get('game_id_odds_api') or 'N/D'}`"
-        )
-    return sombra
-
-
-def _es_mercado_over(mercado: str) -> bool:
-    m = str(mercado or "").lower().replace("á", "a")
-    return any(k in m for k in ("mas de", "over"))
-
-
-def _clasificar_etiqueta_modo(modo_perfil: str) -> str:
-    m = str(modo_perfil or "").strip().lower()
-    if "backtest" in m:
-        return "AXIOM Backtest"
-    if any(k in m for k in ("axiom_quant", "bet2invest", "quant")):
-        return "AXIOM Quant"
-    return "Bitácora (BetPlay)"
-
-
-def _redondear_stake_cop(
-    monto: float,
-    paso: int = 500,
-    minimo: int = 1000,
-    permitir_bajo_minimo: bool = False,
-) -> int:
-    """Redondea el stake a múltiplos cerrados (ej. $500 COP). Si permitir_bajo_minimo=True, no pisa recortes del juez."""
-    monto_num = _a_float_seguro(monto, 0.0)
-    if monto_num <= 0:
-        return 0
-    redondeado = int(round(monto_num / paso) * paso)
-    if permitir_bajo_minimo:
-        return max(paso, redondeado) if redondeado > 0 else int(round(monto_num))
-    return max(minimo, redondeado)
-
-
-def _es_mercado_prohibido_nba(mercado: str) -> bool:
-    m_low = str(mercado or "").strip().lower()
-    return bool(re.search(r"\b(empate|1x|x2|12)\b|\(x\)", m_low))
-
-
-def _familia_mercado_independiente(mercado: str) -> str:
-    m = str(mercado or "").strip().lower()
-    m_norm = (
-        m.replace("á", "a")
-        .replace("é", "e")
-        .replace("í", "i")
-        .replace("ó", "o")
-        .replace("ú", "u")
-        .replace(",", ".")
     )
-    if re.search(r"\b(total|over|under|mas\s+de|menos\s+de|pts|goles|ambos|btts)\b", m_norm):
-        return "GOLES"
-    if (
-        re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb|draw\s+no\s+bet|ganador|moneyline|1x2|ml)\b", m_norm)
-        or any(k in m_norm for k in ("local (1)", "visita (2)", "empate (x)"))
-    ):
-        return "RESULTADO"
-    return re.sub(r"\s+", " ", re.sub(r"[+-]?\d+(?:\.\d+)?", "#", m_norm)).strip().upper()
 
 
-def _prioridad_estabilidad_mercado(mercado: str) -> int:
-    m = str(mercado or "").strip().lower()
-    m_norm = (
-        m.replace("á", "a")
-        .replace("é", "e")
-        .replace("í", "i")
-        .replace("ó", "o")
-        .replace("ú", "u")
+def _sanitizar_texto(texto: str) -> str:
+    return re.sub(r"[*_`]", "", str(texto or "")).strip()
+
+
+def _fmt_resultado(val) -> str:
+    txt = str("" if val is None else val).strip()
+    if not txt or txt.lower() in {"nan", "none", "null"}:
+        return "PENDIENTE"
+    return txt.upper()
+
+
+def _es_fila_jugada(fila: dict) -> bool:
+    dec = str(fila.get("Decision_3P", "")).strip().upper()
+    stake = _a_float_seguro(fila.get("Stake_Unidades"), 0.0) or 0.0
+    return dec not in {"A", "FALLBACK", "BLOQUEADO", ""} and stake > 0.0
+
+
+def _llave_unica_bitacora(fila: dict) -> str:
+    cuota_num = _a_float_seguro(fila.get("Cuota"), None)
+    cuota_txt = f"{cuota_num:.2f}" if cuota_num is not None else str(fila.get("Cuota", "")).strip()
+    fecha_raw = str(fila.get("Fecha", "")).strip()
+    m_iso = re.match(r"^(\d{4}-\d{2}-\d{2})", fecha_raw)
+    fecha_txt = m_iso.group(1) if m_iso else fecha_raw
+    return (
+        f"{fecha_txt}|"
+        f"{str(fila.get('Competicion', '')).strip()}|"
+        f"{str(fila.get('Partido', '')).strip()}|"
+        f"{str(fila.get('Mercado', '')).strip()}|"
+        f"{cuota_txt}"
     )
-    if re.search(r"\b(handicap|spread|doble\s+oportunidad|1x|x2|12|sin\s+empate|dnb)\b", m_norm):
-        return 4
-    if re.search(r"\b(ganador|moneyline|ml|local\s*\(1\)|visita\s*\(2\))\b", m_norm):
-        return 3
-    if re.search(r"\b(total\s+de\s+(?:puntos|goles)\s+de|local\s+over|visita\s+over|ambos|btts)\b", m_norm):
-        return 1
-    if re.search(r"\b(total|over|under|mas\s+de|menos\s+de)\b", m_norm):
-        return 2
-    return 0
 
 
-def _extraer_bajas_nuevas_aleia(texto_parte: str, intel: dict | None) -> list[str]:
-    """Extrae líneas de bajas de Aleia y deduplica contra las bajas ya simuladas en intel."""
-    if not texto_parte:
-        return []
-
-    tokens_simulados: list[frozenset[str]] = []
-    if isinstance(intel, dict):
-        for lado in ("local", "visita"):
-            for baja in (intel.get(lado) or {}).get("bajas") or []:
-                toks = extraer_tokens_nombre_baja(baja)
-                if toks:
-                    tokens_simulados.append(toks)
-
-    pendientes: list[str] = []
-    for linea_raw in str(texto_parte).splitlines():
-        limpia = linea_raw.strip().lstrip("-*•").strip()
-        _alt = bool(re.search(r"(Estado:\s*(Out|Day-To-Day|Questionable|Doubtful)|Baja confirmada|En observaci|Duda\s*/)", limpia, flags=re.IGNORECASE))
-        if not _RE_LINEA_BAJA_ALEIA.match(limpia) and not _alt:
-            continue
-        toks_linea = extraer_tokens_nombre_baja(limpia)
-        if toks_linea and any(
-            (toks_linea == t_sim) or (len(toks_linea & t_sim) >= 2) or (len(toks_linea) == 1 and toks_linea.issubset(t_sim))
-            for t_sim in tokens_simulados
-        ):
-            continue
-        pendientes.append(limpia)
-    return pendientes
-
-
-def sincronizar_estado_aleia_partido(clave_parte_fecha: str, bajas_aleia_actuales: list[str]) -> None:
-    """Sincroniza bajas nuevas de Aleia para el partido activo sin duplicar simulaciones."""
-    pendientes_map = st.session_state.setdefault("aleia_bajas_pendientes_map", {})
-    incorporadas_map = st.session_state.setdefault("aleia_bajas_incorporadas_map", {})
-
-    previas = pendientes_map.get(clave_parte_fecha, [])
-    if bajas_aleia_actuales != previas:
-        pendientes_map[clave_parte_fecha] = list(bajas_aleia_actuales)
-        incorporadas_map[clave_parte_fecha] = len(bajas_aleia_actuales) == 0
-
-
-def marcar_bajas_aleia_simuladas(clave_parte_fecha: str) -> None:
-    """Marca las bajas pendientes de Aleia como ya incorporadas tras re-simular."""
-    incorporadas_map = st.session_state.setdefault("aleia_bajas_incorporadas_map", {})
-    incorporadas_map[clave_parte_fecha] = True
-
-
-def _render_bloque_auditoria(auditoria_txt: str, resultado_candado: dict | None) -> None:
-    """Renderiza el recuadro azul intacto y, solo si aplica, el bloque post-auditoría."""
-    st.info(auditoria_txt)
-    if not resultado_candado or not resultado_candado.get("aplico_evaluacion"):
-        return
-    if resultado_candado.get("veto_activo"):
-        st.warning(f"[POST-AUDITORÍA PYTHON] {resultado_candado['motivo']}")
-    else:
-        st.caption(f"[POST-AUDITORÍA PYTHON] {resultado_candado['motivo']}")
-
-
-def _obtener_webhook_sheets() -> str:
-    url = (os.getenv("GOOGLE_SHEETS_WEBHOOK_URL") or "").strip()
-    if not url:
+def _obtener_secreto(nombre: str) -> str:
+    val = (os.getenv(nombre) or "").strip()
+    if not val:
         try:
-            url = str(st.secrets.get("GOOGLE_SHEETS_WEBHOOK_URL", "")).strip()
+            val = str(st.secrets.get(nombre, "")).strip()
         except Exception:
-            url = ""
-    return url.strip('"').strip("'").strip()
+            val = ""
+    return val.strip('"').strip("'").strip()
 
 
-def _enviar_fila_apps_script(webhook_url: str, fila_gs: list) -> tuple[bool, str]:
+# ==============================================================================
+# PERSISTENCIA ATÓMICA DE ESTADO TELEGRAM (datos/telegram_estado.json)
+# ==============================================================================
+def _cargar_estado_telegram() -> tuple[dict, str | None]:
+    """
+    Lee datos/telegram_estado.json. Si está corrupto, crea respaldo .bak y devuelve aviso.
+    Retorna: (estado_dict, aviso_error_o_None)
+    """
+    if not RUTA_TELEGRAM_ESTADO.exists():
+        return {}, None
     try:
-        resp = requests.post(
-            webhook_url,
-            data=json.dumps({"row": fila_gs}, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "text/plain;charset=utf-8"},
-            allow_redirects=True,
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            try:
-                data_resp = resp.json()
-                if data_resp.get("ok"):
-                    return True, f"POST OK (fila {data_resp.get('total_rows', '')})"
-            except Exception:
-                pass
+        data = json.loads(RUTA_TELEGRAM_ESTADO.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("El JSON raíz no es un objeto/diccionario.")
+        return data, None
+    except Exception as exc:
+        ts = datetime.now(ZONA_CO).strftime("%Y%m%d_%H%M%S")
+        ruta_bak = RUTA_TELEGRAM_ESTADO.with_name(f"{RUTA_TELEGRAM_ESTADO.name}.corrupt.{ts}.bak")
+        try:
+            RUTA_TELEGRAM_ESTADO.replace(ruta_bak)
+            aviso = (
+                f"El archivo `{RUTA_TELEGRAM_ESTADO.name}` estaba corrupto ({exc}). "
+                f"Se respaldó en `{ruta_bak.name}`."
+            )
+        except Exception as exc_bak:
+            aviso = (
+                f"El archivo `{RUTA_TELEGRAM_ESTADO.name}` estaba corrupto ({exc}) "
+                f"y no se pudo respaldar ({exc_bak})."
+            )
+        return {}, aviso
 
-        resp_get = requests.get(
-            webhook_url,
-            params={"row": json.dumps(fila_gs, ensure_ascii=False)},
-            allow_redirects=True,
-            timeout=15,
-        )
-        if resp_get.status_code == 200:
-            try:
-                data_get = resp_get.json()
-                if data_get.get("ok"):
-                    return True, f"GET_APPEND OK (fila {data_get.get('total_rows', '')})"
-                return False, f"Apps Script error: {data_get.get('error', 'sin detalle')}"
-            except Exception:
-                return False, "Respuesta no JSON desde Apps Script"
-        return False, f"HTTP {resp_get.status_code}"
+
+def _guardar_estado_telegram(estado: dict) -> tuple[bool, str]:
+    """Escritura atómica mediante archivo temporal + os.replace()."""
+    try:
+        RUTA_TELEGRAM_ESTADO.parent.mkdir(parents=True, exist_ok=True)
+        ruta_tmp = RUTA_TELEGRAM_ESTADO.with_suffix(".json.tmp")
+        contenido = json.dumps(estado, ensure_ascii=False, indent=2)
+        with open(ruta_tmp, "w", encoding="utf-8") as f_tmp:
+            f_tmp.write(contenido)
+            f_tmp.flush()
+            os.fsync(f_tmp.fileno())
+        os.replace(ruta_tmp, RUTA_TELEGRAM_ESTADO)
+        return True, "OK"
     except Exception as exc:
         return False, str(exc)
 
 
-def _sincronizar_picks_google_sheets(
-    competicion: str,
-    equipo_local: str,
-    equipo_visita: str,
-    tabla_final: list[dict],
-    dictamen: str = "",
-    confianza: str = "",
-    modo_perfil: str = "Bitácora (BetPlay)",
-) -> tuple[int, str]:
-    webhook_url = "".join(_obtener_webhook_sheets().split())
-    if not webhook_url:
-        return 0, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
+def _registrar_estado_telegram(llave_pick: str, status: str, mensaje: str = "") -> tuple[bool, str]:
+    estado, aviso_lectura = _cargar_estado_telegram()
+    estado[llave_pick] = {
+        "estado": status,  # "pendiente" | "enviado"
+        "mensaje": mensaje,
+        "fecha": datetime.now(ZONA_CO).strftime("%Y-%m-%d %H:%M:%S COT (UTC-5)"),
+    }
+    ok_save, msg_save = _guardar_estado_telegram(estado)
+    if not ok_save:
+        return False, f"Error guardando {RUTA_TELEGRAM_ESTADO.name}: {msg_save}"
+    if aviso_lectura:
+        return True, aviso_lectura
+    return True, "OK"
 
-    dict_up = (dictamen or "").upper()
-    if "BLOQUEA" in dict_up or "RECHAZA" in dict_up or "DESACUERDO" in dict_up or "NO OPERAR" in dict_up:
-        return 0, "NO OPERAR / BLOQUEADO (bitácora limpia, sin registro)"
 
-    filas_aprobadas = [f for f in tabla_final if (_a_float_seguro(f.get("Stake_%"), 0.0)) > 0]
-    if not filas_aprobadas:
-        return 0, "NO OPERAR (0 picks aprobados; bitácora limpia)"
+def _enviar_alerta_telegram(mensaje: str) -> tuple[bool, str]:
+    token = _obtener_secreto("TELEGRAM_BOT_TOKEN")
+    chat_id = _obtener_secreto("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return False, "Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID en Secrets/.env"
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": mensaje},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok"):
+                return True, "Enviado a Telegram"
+            return False, f"Telegram error: {data.get('description', 'sin detalle')}"
+        return False, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, str(exc)
 
-    origen_puerta = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-    etiqueta_modo = _clasificar_etiqueta_modo(modo_perfil)
-    origen_etiquetado = f"{origen_puerta} | {etiqueta_modo}"
 
-    ahora = datetime.now(ZONA_CO)
-    fecha_txt = ahora.strftime("%d/%m/%Y")
-    hora_txt = ahora.strftime("%H:%M")
-    partido_txt = f"{equipo_local} vs {equipo_visita}"
-    enviados = 0
-    ultimo_estado = ""
+def _guardar_fila_bitacora_csv(fila_bitacora: dict) -> tuple[bool, str, str, dict | None]:
+    """
+    Guarda en datos/bitacora.csv validando encabezados exactos.
+    Retorna: (ok, estado, mensaje, fila_existente_o_None)
+      estado: 'NUEVO' | 'ACTUALIZADO_DESDE_NO_JUGADO' | 'DUPLICADO_JUGADO' | 'ERROR'
+    """
+    llave_nueva = _llave_unica_bitacora(fila_bitacora)
+    nueva_es_jugada = _es_fila_jugada(fila_bitacora)
+    try:
+        RUTA_BITACORA_CSV.parent.mkdir(parents=True, exist_ok=True)
+        existe = RUTA_BITACORA_CSV.exists() and RUTA_BITACORA_CSV.stat().st_size > 0
 
-    stake_label = "Bajo / Minimo" if ("RIESGO" in dict_up or confianza.lower() == "baja") else "Estandar"
-    enviados_sesion = st.session_state.setdefault("picks_enviados_gs", set())
+        if existe:
+            filas = []
+            encontrado_idx = None
+            with open(RUTA_BITACORA_CSV, "r", encoding="utf-8-sig", newline="") as f_read:
+                reader = csv.DictReader(f_read)
+                encabezados = list(reader.fieldnames or [])
+                if encabezados != COLUMNAS_BITACORA_3P:
+                    return (
+                        False,
+                        "ERROR",
+                        f"Encabezados incompatibles en {RUTA_BITACORA_CSV.name}: {encabezados} != {COLUMNAS_BITACORA_3P}",
+                        None,
+                    )
+                for i, row in enumerate(reader):
+                    if _llave_unica_bitacora(row) == llave_nueva:
+                        encontrado_idx = i
+                    filas.append({col: row.get(col, "") for col in COLUMNAS_BITACORA_3P})
 
-    for fila in filas_aprobadas:
-        llave_pick = f"{fecha_txt}|{partido_txt}|{fila.get('Mercado', '')}|{etiqueta_modo}"
-        if llave_pick in enviados_sesion:
-            ultimo_estado = f"Ya registrado en esta sesión ({etiqueta_modo}, omitido)"
-            continue
+            if encontrado_idx is not None:
+                existente = filas[encontrado_idx]
+                existente_es_jugada = _es_fila_jugada(existente)
+                if not existente_es_jugada and nueva_es_jugada:
+                    filas[encontrado_idx] = {col: fila_bitacora.get(col, "") for col in COLUMNAS_BITACORA_3P}
+                    with open(RUTA_BITACORA_CSV, "w", encoding="utf-8-sig", newline="") as f_write:
+                        writer = csv.DictWriter(f_write, fieldnames=COLUMNAS_BITACORA_3P)
+                        writer.writeheader()
+                        writer.writerows(filas)
+                    return (
+                        True,
+                        "ACTUALIZADO_DESDE_NO_JUGADO",
+                        "Fila previa no jugada (A/FALLBACK/stake 0) actualizada al nuevo veredicto en datos/bitacora.csv",
+                        None,
+                    )
+                if existente_es_jugada:
+                    return (
+                        True,
+                        "DUPLICADO_JUGADO",
+                        f"Pick ya registrado como JUGADO ({existente.get('Decision_3P')} / {existente.get('Stake_Unidades')} u). "
+                        "No se pisa la fila ni se envía nueva alerta.",
+                        existente,
+                    )
+                return True, "DUPLICADO_JUGADO", "Ya existe en datos/bitacora.csv (duplicado omitido)", existente
 
-        fila_gs = [
-            fecha_txt,
-            hora_txt,
-            competicion,
-            partido_txt,
-            fila.get("Mercado", ""),
-            str(fila.get("Prob_Modelo_%", "")).replace(".", ","),
-            str(fila.get("Cuota_Justa", "")).replace(".", ","),
-            str(fila.get("Cuota_BetPlay", "")).replace(".", ","),
-            str(fila.get("EV_%", "")).replace(".", ","),
-            f"{dictamen} [{etiqueta_modo}]",
-            f"{stake_label} ({fila.get('Unidades', 0)}u / {fila.get('Stake_COP', '$0')})",
-            "",
-            "",
-            "",
-            origen_etiquetado,
-            str(fila.get("Prob_Cruda_%", "")).replace(".", ","),
-        ]
-        ok_envio, estado = _enviar_fila_apps_script(webhook_url, fila_gs)
-        if ok_envio:
-            enviados += 1
-            enviados_sesion.add(llave_pick)
-        ultimo_estado = estado
+        fila_ordenada = {col: fila_bitacora.get(col, "") for col in COLUMNAS_BITACORA_3P}
+        with open(RUTA_BITACORA_CSV, "a", encoding="utf-8-sig", newline="") as f_write:
+            writer = csv.DictWriter(f_write, fieldnames=COLUMNAS_BITACORA_3P)
+            if not existe:
+                writer.writeheader()
+            writer.writerow(fila_ordenada)
 
-    return enviados, ultimo_estado
+        return True, "NUEVO", f"Guardado en {RUTA_BITACORA_CSV.name}", None
+    except Exception as exc:
+        return False, "ERROR", str(exc), None
+
+
+def _obtener_webhook_sheets() -> str:
+    return "".join(_obtener_secreto("GOOGLE_SHEETS_WEBHOOK_URL").split())
+
+
+def _obtener_token_sheets() -> str:
+    return _obtener_secreto("GOOGLE_SHEETS_WEBHOOK_TOKEN")
 
 
 def _leer_bitacora_google_sheets() -> tuple[pd.DataFrame | None, str]:
-    webhook_url = "".join(_obtener_webhook_sheets().split())
+    webhook_url = _obtener_webhook_sheets()
     if not webhook_url:
         return None, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
     try:
@@ -482,43 +317,156 @@ def _leer_bitacora_google_sheets() -> tuple[pd.DataFrame | None, str]:
         if not data.get("ok"):
             return None, str(data.get("error", "Respuesta sin ok=true"))
         rows = data.get("rows", [])
-        if len(rows) < 2:
-            return pd.DataFrame(), "Hoja sin registros aún."
+        if not rows:
+            return pd.DataFrame(), "Hoja completamente vacía (sin encabezados)."
+        if len(rows) == 1:
+            return pd.DataFrame(columns=rows[0]), "Hoja con encabezados pero sin registros aún."
         df_gs = pd.DataFrame(rows[1:], columns=rows[0])
         return df_gs, "OK"
     except Exception as exc:
         return None, str(exc)
 
 
-def _actualizar_resultado_google_sheets(
-    fecha: str, hora: str, partido: str, pick: str, resultado: str
-) -> tuple[bool, str]:
-    """Envía el cambio de la celda Resultado (GANADO / PERDIDO / NULO) a Bitacora_AXIOM."""
-    webhook_url = "".join(_obtener_webhook_sheets().split())
-    if not webhook_url:
-        return False, "Falta GOOGLE_SHEETS_WEBHOOK_URL"
+def _post_apps_script(webhook_url: str, payload: dict) -> tuple[bool, dict, str]:
+    token_sheets = _obtener_token_sheets()
+    if not token_sheets:
+        return False, {}, "Falta GOOGLE_SHEETS_WEBHOOK_TOKEN en Secrets/.env"
+    payload_con_token = dict(payload)
+    payload_con_token["token"] = token_sheets
     try:
-        payload = {
-            "Fecha": str(fecha).strip(),
-            "Hora": str(hora).strip(),
-            "Partido": str(partido).strip(),
-            "Pick": str(pick).strip(),
-            "Resultado": str(resultado).strip(),
-        }
-        resp = requests.get(
+        resp = requests.post(
             webhook_url,
-            params={"update_resultado": json.dumps(payload, ensure_ascii=False)},
+            data=json.dumps(payload_con_token, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
             allow_redirects=True,
             timeout=15,
         )
         if resp.status_code == 200:
-            data = resp.json()
-            if data.get("ok") and int(data.get("actualizados", 0)) > 0:
-                return True, "Actualizado"
-            return False, f"Fila no encontrada o Apps Script sin actualizar ({data})"
-        return False, f"HTTP {resp.status_code}"
+            try:
+                data_resp = resp.json()
+                if data_resp.get("ok"):
+                    return True, data_resp, "OK"
+                return False, data_resp, f"Apps Script error: {data_resp.get('error', 'sin detalle')}"
+            except Exception:
+                return False, {}, "Respuesta no JSON desde Apps Script (HTTP 200)"
+        return False, {}, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, {}, str(exc)
+
+
+def _inicializar_y_verificar_encabezados_sheets(webhook_url: str) -> tuple[bool, str]:
+    """Envía init_headers, vuelve a leer y verifica encabezados exactos."""
+    ok_init, _, msg_init = _post_apps_script(webhook_url, {"init_headers": COLUMNAS_BITACORA_3P})
+    if not ok_init:
+        lista_hdr = ", ".join(COLUMNAS_BITACORA_3P)
+        return (
+            False,
+            f"Hoja vacía y no se pudo ejecutar init_headers ({msg_init}). "
+            f"Actualiza el Apps Script o pega manualmente en A1:M1: {lista_hdr}",
+        )
+
+    df_check, msg_check = _leer_bitacora_google_sheets()
+    if df_check is None:
+        return False, f"init_headers respondió OK pero falló la relectura de verificación ({msg_check})."
+    encabezados_check = list(df_check.columns)
+    if encabezados_check != COLUMNAS_BITACORA_3P:
+        return (
+            False,
+            f"init_headers respondió OK pero los encabezados leídos no coinciden: "
+            f"{encabezados_check} != {COLUMNAS_BITACORA_3P}",
+        )
+    return True, "Encabezados inicializados y verificados en Google Sheets"
+
+
+def _sincronizar_fila_google_sheets(fila_bitacora: dict) -> tuple[bool, str]:
+    webhook_url = _obtener_webhook_sheets()
+    if not webhook_url:
+        return False, "Falta GOOGLE_SHEETS_WEBHOOK_URL en Secrets/.env"
+
+    df_remoto, msg_lectura = _leer_bitacora_google_sheets()
+    if df_remoto is None:
+        return False, f"No se pudo verificar encabezados en Sheets ({msg_lectura})"
+
+    encabezados_remotos = list(df_remoto.columns)
+    if len(encabezados_remotos) == 0:
+        ok_init, msg_init = _inicializar_y_verificar_encabezados_sheets(webhook_url)
+        if not ok_init:
+            return False, msg_init
+    elif encabezados_remotos != COLUMNAS_BITACORA_3P:
+        return (
+            False,
+            f"Encabezados incompatibles en Google Sheets: {encabezados_remotos} != {COLUMNAS_BITACORA_3P}",
+        )
+
+    fila_gs = [fila_bitacora[col] for col in COLUMNAS_BITACORA_3P]
+    ok_up, data_up, msg_up = _post_apps_script(webhook_url, {"upsert_fila": fila_gs})
+    if not ok_up:
+        return False, msg_up
+
+    accion = data_up.get("accion", "ok")
+    return True, f"Upsert Sheets OK ({accion})"
+
+
+def _actualizar_resultado_csv(
+    fecha: str, competicion: str, partido: str, mercado: str, cuota, decision_3p: str, resultado: str
+) -> tuple[bool, str]:
+    if not RUTA_BITACORA_CSV.exists():
+        return False, "No existe datos/bitacora.csv"
+    try:
+        filas = []
+        actualizado = False
+        llave_obj = _llave_unica_bitacora({
+            "Fecha": fecha,
+            "Competicion": competicion,
+            "Partido": partido,
+            "Mercado": mercado,
+            "Cuota": cuota,
+            "Decision_3P": decision_3p,
+        })
+        with open(RUTA_BITACORA_CSV, "r", encoding="utf-8-sig", newline="") as f_read:
+            reader = csv.DictReader(f_read)
+            encabezados = list(reader.fieldnames or [])
+            if encabezados != COLUMNAS_BITACORA_3P:
+                return (
+                    False,
+                    f"Encabezados incompatibles en {RUTA_BITACORA_CSV.name}: {encabezados} != {COLUMNAS_BITACORA_3P}",
+                )
+            for row in reader:
+                if _llave_unica_bitacora(row) == llave_obj:
+                    row["Resultado"] = str(resultado).strip()
+                    actualizado = True
+                filas.append({col: row.get(col, "") for col in COLUMNAS_BITACORA_3P})
+        if not actualizado:
+            return False, "Fila no encontrada en datos/bitacora.csv"
+        with open(RUTA_BITACORA_CSV, "w", encoding="utf-8-sig", newline="") as f_write:
+            writer = csv.DictWriter(f_write, fieldnames=COLUMNAS_BITACORA_3P)
+            writer.writeheader()
+            writer.writerows(filas)
+        return True, "Actualizado en datos/bitacora.csv"
     except Exception as exc:
         return False, str(exc)
+
+
+def _actualizar_resultado_google_sheets(
+    fecha: str, competicion: str, partido: str, mercado: str, cuota, decision_3p: str, resultado: str
+) -> tuple[bool, str]:
+    webhook_url = _obtener_webhook_sheets()
+    if not webhook_url:
+        return False, "Falta GOOGLE_SHEETS_WEBHOOK_URL"
+    cuota_num = _a_float_seguro(cuota, None)
+    payload = {
+        "Fecha": str(fecha).strip(),
+        "Competicion": str(competicion).strip(),
+        "Partido": str(partido).strip(),
+        "Mercado": str(mercado).strip(),
+        "Cuota": round(cuota_num, 2) if cuota_num is not None else str(cuota).strip(),
+        "Decision_3P": str(decision_3p).strip().upper(),
+        "Resultado": str(resultado).strip(),
+    }
+    ok_post, data, msg = _post_apps_script(webhook_url, {"update_resultado": payload})
+    if ok_post and int(data.get("actualizados", 0)) > 0:
+        return True, "Actualizado en Google Sheets"
+    return False, f"Fila no encontrada o Apps Script sin actualizar ({msg} / {data})"
 
 
 def _parsear_cuotas_texto(texto_raw: str) -> dict:
@@ -675,21 +623,6 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
             cuotas_norm.setdefault(clave_dest, v)
             continue
         elif (
-            k_low in ("1x", "local o empate", "1x (local o empate)", f"{loc_low} o empate", "doble oportunidad - 1x", "doble oportunidad 1x")
-            or re.search(r"\bdoble\s+oportunidad\b.*\b1x\b", k_low)
-        ):
-            k_clean = "1X (Local o Empate)"
-        elif (
-            k_low in ("x2", "visita o empate", "visitante o empate", "x2 (visita o empate)", f"{vis_low} o empate", "doble oportunidad - x2", "doble oportunidad x2")
-            or re.search(r"\bdoble\s+oportunidad\b.*\bx2\b", k_low)
-        ):
-            k_clean = "X2 (Visita o Empate)"
-        elif (
-            k_low in ("12", "cualquiera gana", "12 (cualquiera gana)", "local o visita", "doble oportunidad - 12", "doble oportunidad 12")
-            or re.search(r"\bdoble\s+oportunidad\b.*\b12\b", k_low)
-        ):
-            k_clean = "12 (Cualquiera Gana)"
-        elif (
             ("ambos" in k_low and ("marcar" in k_low or "anot" in k_low) and ("si" in k_low or "sí" in k_low))
             or k_low in ("btts si", "btts sí", "ambos marcan (si)", "ambos marcan (sí)")
         ) and "victoria" not in k_low:
@@ -727,514 +660,28 @@ def _normalizar_nombres_cuotas(cuotas: dict, eq_loc: str, eq_vis: str, es_nba: b
     return cuotas_norm
 
 
-def _extraer_linea_limpia(mercado: str) -> float:
-    m = str(mercado or "").lower()
-    tiene_linea = any(k in m for k in ("over", "under", "más", "mas", "menos", "handicap", "hándicap", "margen"))
-    if not tiene_linea:
-        return 0.0
-    match = re.search(r"[-+]?\d*\.?\d+", m)
-    return _a_float_seguro(match.group(), 0.0) if match else 0.0
+st.set_page_config(page_title="El Filtro 3P — Panel de Control", layout="wide")
+st.title("El Filtro 3P — Motor Cuantitativo & Compuerta A/B/C")
 
-
-def _buscar_cuota_mercado_flexible(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
-    if not cuotas_leidas:
-        return None
-    if mercado in cuotas_leidas:
-        return _a_float_seguro(cuotas_leidas[mercado])
-
-    m_low = str(mercado).strip().lower()
-    for k, v in cuotas_leidas.items():
-        if str(k).strip().lower() == m_low:
-            return _a_float_seguro(v)
-
-    loc_low = equipo_local.strip().lower()
-    vis_low = equipo_visita.strip().lower()
-    ap_loc = loc_low.split()[-1] if loc_low else ""
-    ap_vis = vis_low.split()[-1] if vis_low else ""
-
-    if "ganador local" in m_low:
-        for k, v in cuotas_leidas.items():
-            kl = str(k).strip().lower()
-            if kl in ("ganador local (incl. prórroga)", "ganador local (incl. prorroga)", "ganador local", "local (1)", "1", loc_low, ap_loc):
-                return _a_float_seguro(v)
-            if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
-                b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
-            ) and ("local" in kl or loc_low in kl or (ap_loc and ap_loc in kl)):
-                return _a_float_seguro(v)
-
-    if "ganador visita" in m_low:
-        for k, v in cuotas_leidas.items():
-            kl = str(k).strip().lower()
-            if kl in ("ganador visita (incl. prórroga)", "ganador visita (incl. prorroga)", "ganador visita", "visita (2)", "2", vis_low, ap_vis):
-                return _a_float_seguro(v)
-            if any(w in kl for w in ("ganador", "moneyline", "ml", "prorroga", "prórroga")) and not any(
-                b in kl for b in ("handicap", "hándicap", "spread", "total", "over", "under", "pts", "puntos")
-            ) and ("visita" in kl or vis_low in kl or (ap_vis and ap_vis in kl)):
-                return _a_float_seguro(v)
-
-    return None
-
-
-def _buscar_cuota_opuesta(mercado: str, cuotas_leidas: dict, equipo_local: str, equipo_visita: str) -> float | None:
-    if not cuotas_leidas:
-        return None
-    m = str(mercado or "").strip()
-    m_low = m.lower()
-    clave_op = None
-
-    if "ganador local" in m_low:
-        clave_op = "Ganador Visita (Incl. Prórroga)"
-    elif "ganador visita" in m_low:
-        clave_op = "Ganador Local (Incl. Prórroga)"
-    elif m_low == "ambos marcan (si)":
-        clave_op = "Ambos Marcan (NO)"
-    elif m_low == "ambos marcan (no)":
-        clave_op = "Ambos Marcan (SI)"
-    elif "over" in m_low:
-        clave_op = re.sub(r"\bover\b", "Under", m, flags=re.IGNORECASE)
-    elif "under" in m_low:
-        clave_op = re.sub(r"\bunder\b", "Over", m, flags=re.IGNORECASE)
-    elif "más de" in m_low or "mas de" in m_low:
-        clave_op = re.sub(r"\bm[aá]s de\b", "Menos de", m, flags=re.IGNORECASE)
-    elif "menos de" in m_low:
-        clave_op = re.sub(r"\bmenos de\b", "Más de", m, flags=re.IGNORECASE)
-    else:
-        m_sp = re.match(r"^(.+?)\s+([+-])(\d+(?:\.\d+)?)$", m)
-        if m_sp:
-            eq_txt, signo, linea_txt = m_sp.group(1).strip(), m_sp.group(2), m_sp.group(3)
-            signo_op = "+" if signo == "-" else "-"
-            eq_low = eq_txt.lower()
-            loc_low = equipo_local.strip().lower()
-            vis_low = equipo_visita.strip().lower()
-            if loc_low in eq_low or eq_low in loc_low:
-                clave_op = f"{equipo_visita} {signo_op}{linea_txt}"
-            elif vis_low in eq_low or eq_low in vis_low:
-                clave_op = f"{equipo_local} {signo_op}{linea_txt}"
-
-    if clave_op:
-        val = _a_float_seguro(
-            _buscar_cuota_mercado_flexible(clave_op, cuotas_leidas, equipo_local, equipo_visita)
-        )
-        if val is not None and val > 1.0:
-            return val
-    return None
-
-
-def _aplicar_calibracion_segura(
-    fila_norm: dict,
-    cuota_f: float,
-    cuota_op: float | None,
-    prob_base: float,
-    deporte_norm: str,
-) -> None:
-    fila_norm.setdefault("Prob_Cruda_%", prob_base)
-    res_cal = calibrar_probabilidad(
-        prob_modelo_cruda=prob_base,
-        cuota_betplay=cuota_f,
-        deporte=deporte_norm,
-        cuota_opuesta=cuota_op,
-    )
-    if isinstance(res_cal, (tuple, list)) and len(res_cal) == 4:
-        p_cal, p_imp, c_justa, ev_d = res_cal
-        fila_norm["Cuota_BetPlay"] = round(cuota_f, 2)
-        if _a_float_seguro(c_justa) is not None:
-            fila_norm["Cuota_Justa"] = c_justa
-        if _a_float_seguro(p_cal) is not None:
-            fila_norm["Prob_Modelo_%"] = p_cal
-        if _a_float_seguro(p_imp) is not None:
-            fila_norm["Prob_Implicita_%"] = p_imp
-        if _a_float_seguro(ev_d) is not None:
-            fila_norm["EV_%"] = ev_d
-
-
-def _completar_cuotas_faltantes_en_tabla(
-    tabla: list[dict],
-    cuotas_leidas: dict,
-    deporte_norm: str,
-    equipo_local: str,
-    equipo_visita: str,
-) -> list[dict]:
-    tabla_out = []
-    for fila in tabla:
-        fila_norm = dict(fila)
-        mercado = str(fila_norm.get("Mercado", ""))
-        if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
-            continue
-
-        cuota_actual = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
-        sin_cuota = cuota_actual is None or cuota_actual <= 0.0
-
-        prob_raw = fila_norm.get("Prob_Cruda_%", fila_norm.get("Prob_Modelo_%"))
-        prob_base = _a_float_seguro(prob_raw)
-
-        if sin_cuota and prob_base is not None:
-            cuota_encontrada = _a_float_seguro(
-                _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
-            )
-            if cuota_encontrada is not None and cuota_encontrada > 1.0:
-                cuota_op = _a_float_seguro(
-                    _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
-                )
-                _aplicar_calibracion_segura(
-                    fila_norm=fila_norm,
-                    cuota_f=cuota_encontrada,
-                    cuota_op=cuota_op,
-                    prob_base=prob_base,
-                    deporte_norm=deporte_norm,
-                )
-
-        cuota_val = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
-        prob_imp_actual = _a_float_seguro(fila_norm.get("Prob_Implicita_%"))
-        if prob_imp_actual is None or prob_imp_actual <= 0.0:
-            fila_norm["Prob_Implicita_%"] = (
-                round(100.0 / cuota_val, 2)
-                if cuota_val is not None and cuota_val > 0.0
-                else 0.0
-            )
-        equipo_ref = (
-            equipo_local
-            if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
-            else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
-        )
-        fila_norm.setdefault("Equipo", equipo_ref)
-        fila_norm.setdefault("Linea", _extraer_linea_limpia(mercado))
-        tabla_out.append(fila_norm)
-
-    tabla_out.sort(key=lambda x: _a_float_seguro(x.get("EV_%"), -999.0), reverse=True)
-    return tabla_out
-
-
-def _construir_tabla_calibrada(
-    cuotas_leidas: dict,
-    probs_base,
-    meta: dict,
-    movimientos: dict,
-    equipo_local: str,
-    equipo_visita: str,
-    competicion: str,
-) -> list[dict]:
-    dep_meta = str(meta.get("deporte", meta.get("motor", competicion))).lower()
-    deporte_norm = "nba" if any(k in dep_meta for k in ("nba", "baloncesto", "basket", "euroliga", "euroleague", "eurocup", "fiba", "acb")) else "futbol"
-
-    if isinstance(probs_base, list):
-        try:
-            filas_sync = evaluar_todos_los_mercados(
-                probs_base,
-                cuotas_betplay=cuotas_leidas,
-                movimientos=movimientos,
-                deporte=deporte_norm,
-                eq_local=equipo_local,
-                eq_visita=equipo_visita,
-            )
-        except TypeError:
-            filas_sync = evaluar_todos_los_mercados(
-                probs_base,
-                cuotas_betplay=cuotas_leidas,
-                movimientos=movimientos,
-            )
-
-        tabla_lista = []
-        for f in filas_sync:
-            mercado = str(f.get("Mercado", ""))
-            if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
-                continue
-
-            fila_norm = dict(f)
-            cuota_f = _a_float_seguro(fila_norm.get("Cuota_BetPlay"))
-            if cuota_f is None or cuota_f <= 0.0:
-                cuota_f = _a_float_seguro(
-                    _buscar_cuota_mercado_flexible(mercado, cuotas_leidas, equipo_local, equipo_visita)
-                )
-
-            if cuota_f is not None and cuota_f > 1.0:
-                cuota_op = _a_float_seguro(
-                    _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
-                )
-                prob_raw = fila_norm.get("Prob_Cruda_%", fila_norm.get("Prob_Modelo_%"))
-                prob_base = _a_float_seguro(prob_raw)
-                if prob_base is not None:
-                    _aplicar_calibracion_segura(
-                        fila_norm=fila_norm,
-                        cuota_f=cuota_f,
-                        cuota_op=cuota_op,
-                        prob_base=prob_base,
-                        deporte_norm=deporte_norm,
-                    )
-
-            tabla_lista.append(fila_norm)
-
-        return _completar_cuotas_faltantes_en_tabla(
-            tabla_lista, cuotas_leidas, deporte_norm, equipo_local, equipo_visita
-        )
-
-    tabla = []
-    for mercado, cuota in cuotas_leidas.items():
-        cuota_f = _a_float_seguro(cuota)
-        if cuota_f is None or cuota_f <= 1.0:
-            continue
-
-        prob_cruda = probs_base.get(mercado)
-        if prob_cruda is None:
-            for k_p, v_p in probs_base.items():
-                if k_p.strip().lower() == mercado.strip().lower():
-                    prob_cruda = v_p
-                    break
-
-        prob_num = _a_float_seguro(prob_cruda)
-        if prob_num is None:
-            continue
-
-        if deporte_norm == "nba" and _es_mercado_prohibido_nba(mercado):
-            continue
-
-        cuota_op = _a_float_seguro(
-            _buscar_cuota_opuesta(mercado, cuotas_leidas, equipo_local, equipo_visita)
-        )
-        prob_cal_pct, prob_imp_pct, cuota_justa, ev_pct = calibrar_probabilidad(
-            prob_modelo_cruda=prob_num,
-            cuota_betplay=cuota_f,
-            deporte=deporte_norm,
-            cuota_opuesta=cuota_op,
-        )
-
-        equipo_ref = (
-            equipo_local
-            if equipo_local.lower() in mercado.lower() or "local" in mercado.lower()
-            else (equipo_visita if equipo_visita.lower() in mercado.lower() or "visita" in mercado.lower() else "Partido")
-        )
-
-        tabla.append({
-            "Equipo": equipo_ref,
-            "Mercado": mercado,
-            "Linea": _extraer_linea_limpia(mercado),
-            "Cuota_BetPlay": round(cuota_f, 2),
-            "Cuota_Justa": cuota_justa,
-            "Prob_Cruda_%": round(prob_num * 100.0 if prob_num <= 1.0 else prob_num, 2),
-            "Prob_Modelo_%": prob_cal_pct,
-            "Prob_Implicita_%": prob_imp_pct,
-            "EV_%": ev_pct,
-        })
-
-    tabla.sort(key=lambda x: _a_float_seguro(x.get("EV_%"), -999.0), reverse=True)
-    return tabla
-
-
-def _detectar_dictamen_y_confianza(
-    texto_auditoria: str,
-    texto_veredicto: str,
-    permitir_bloqueo: bool = True,
-) -> tuple[str, str]:
-    aud_up = (texto_auditoria or "").upper()
-    ver_up = (texto_veredicto or "").upper()
-
-    m_dict = re.search(
-        r"\*{0,2}DICTAMEN_CONTEXTO\s*:\*{0,2}\s*\*{0,2}(DESACUERDO|BLOQUEA|RECHAZA|RESPALDA\s+CON\s+RIESGO|RESPALDA)\*{0,2}",
-        aud_up,
-    )
-    if m_dict:
-        valor_d = re.sub(r"\s+", " ", m_dict.group(1)).strip()
-        if valor_d in ("DESACUERDO", "BLOQUEA", "RECHAZA"):
-            dictamen = "BLOQUEA"
-        elif valor_d == "RESPALDA CON RIESGO":
-            dictamen = "RESPALDA CON RIESGO"
-        else:
-            dictamen = "RESPALDA"
-    elif (
-        re.search(r"^\s*\*{0,2}(?:DESACUERDO|BLOQUEA|RECHAZA)\*{0,2}\b", aud_up, flags=re.MULTILINE)
-        or re.search(r"(?:DICTAMEN|VEREDICTO)\s*[:\-]\s*\*{0,2}(?:DESACUERDO|BLOQUEA|RECHAZA|NO\s+OPERAR)\*{0,2}", aud_up)
-    ):
-        dictamen = "BLOQUEA"
-    elif re.search(r"\bRESPALDA\s+CON\s+RIESGO\b", aud_up):
-        dictamen = "RESPALDA CON RIESGO"
-    else:
-        dictamen = "RESPALDA"
-
-    if re.search(r"\bNO\s+OPERAR\b", ver_up):
-        dictamen = "BLOQUEA"
-
-    # Si ya hay picks aprobados en Paso 1, Aleia/Juez no pueden forzar BLOQUEA.
-    if not permitir_bloqueo and dictamen == "BLOQUEA":
-        dictamen = "RESPALDA CON RIESGO"
-
-    # Confianza fija fuera del LLM para Kelly
-    return dictamen, "media"
-
-
-def _enriquecer_tabla_con_kelly(
-    tabla_completa: list[dict],
-    banca_cop: float,
-    dictamen: str,
-    confianza: str = "media",
-    competicion: str = "",
-    modo_perfil: str = "Bitácora (BetPlay)",
-    factor_stake_juez: float = 1.0,
-    excluir_familias=None,
-) -> list[dict]:
-    cfg = _obtener_umbrales_filtro(competicion, modo_perfil)
-    cuota_minima = cfg["cuota_minima"]
-    cuota_maxima = cfg["cuota_maxima"]
-    prob_minima = cfg["prob_minima"]
-    ev_minimo = cfg["ev_minimo"]
-    ev_maximo = cfg["ev_maximo"]
-    div_maxima = cfg["div_maxima"]
-    max_picks_partido = cfg["max_picks_partido"]
-    permitir_misma_familia = False
-
-    def _clave_orden_pick(i: int) -> tuple:
-        fila = tabla_completa[i]
-        prob = round(_a_float_seguro(fila.get("Prob_Modelo_%"), 0.0), 4)
-        ev = round(_a_float_seguro(fila.get("EV_%"), -999.0), 4)
-        estabilidad = _prioridad_estabilidad_mercado(fila.get("Mercado", ""))
-        cuota_bp = _a_float_seguro(fila.get("Cuota_BetPlay"), 0.0)
-        cuota_jt = _a_float_seguro(fila.get("Cuota_Justa"), cuota_bp)
-        holgura_cuota = round(cuota_bp - cuota_jt, 4)
-        return (prob, ev, estabilidad, holgura_cuota)
-
-    indices_ordenados = sorted(
-        range(len(tabla_completa)),
-        key=_clave_orden_pick,
-        reverse=True,
-    )
-
-    tabla_con_stake = [dict(f) for f in tabla_completa]
-    picks_candidatos = []
-    familias_aprobadas = set(excluir_familias or [])
-
-    for idx in indices_ordenados:
-        fila_out = tabla_con_stake[idx]
-        mercado_txt = str(fila_out.get("Mercado", ""))
-        cuota_val = _a_float_seguro(fila_out.get("Cuota_BetPlay"), 0.0)
-        ev_val = _a_float_seguro(fila_out.get("EV_%"), -1.0)
-        prob_mod = _a_float_seguro(fila_out.get("Prob_Modelo_%"), 0.0)
-        prob_imp_raw = _a_float_seguro(fila_out.get("Prob_Implicita_%"))
-        prob_imp = prob_imp_raw if prob_imp_raw is not None else (round(100.0 / cuota_val, 2) if cuota_val > 0 else 0.0)
-        familia_mkt = _familia_mercado_independiente(mercado_txt)
-        div = abs(prob_mod - prob_imp)
-
-        apto_filtro = (
-            cuota_minima <= cuota_val <= cuota_maxima
-            and (ev_minimo <= ev_val <= ev_maximo)
-            and div <= div_maxima
-            and prob_mod >= prob_minima
-        )
-
-        if (
-            apto_filtro
-            and len(picks_candidatos) < max_picks_partido
-            and (permitir_misma_familia or familia_mkt not in familias_aprobadas)
-        ):
-            st_info = calcular_stake_kelly(
-                prob_modelo_pct=prob_mod,
-                cuota_betplay=cuota_val,
-                banca_cop=banca_cop,
-                confianza="media",
-                dictamen_contexto=dictamen,
-            )
-            if factor_stake_juez < 1.0 and st_info.get("ejecutable"):
-                st_info["stake_pct"] = round(float(st_info.get("stake_pct", 0.0)) * factor_stake_juez, 4)
-                st_info["stake_cop"] = float(st_info.get("stake_cop", 0.0)) * factor_stake_juez
-                st_info["unidades"] = round(float(st_info.get("unidades", 0.0)) * factor_stake_juez, 4)
-            fila_out["stake"] = st_info
-            picks_candidatos.append(fila_out)
-            familias_aprobadas.add(familia_mkt)
-        else:
-            if apto_filtro and familia_mkt in set(excluir_familias or []):
-                motivo_rechazo = "Excluido AXIOM incremental: familia ya aprobada en Bitacora (conflicto/correlacion)"
-            elif apto_filtro:
-                motivo_rechazo = f"Superado por opción(es) principal(es) (máx {max_picks_partido} pick(s) en {modo_perfil})"
-            else:
-                rango_c = f"{cuota_minima:.2f}-{cuota_maxima:.2f}" if cuota_maxima < 999 else f">={cuota_minima:.2f}"
-                motivo_rechazo = (
-                    f"No cumple filtro {modo_perfil} (Prob>={prob_minima}%, Cuota {rango_c}, "
-                    f"EV>={ev_minimo}% y <={ev_maximo}%, Div<={div_maxima})"
-                )
-            fila_out["stake"] = {
-                "ejecutable": False,
-                "stake_pct": 0.0,
-                "stake_cop": 0,
-                "unidades": 0.0,
-                "motivo": motivo_rechazo,
-            }
-
-    aplicar_control_exposicion_diaria(picks_candidatos, banca_cop)
-
-    for fila_out in tabla_con_stake:
-        st_info = fila_out.pop("stake")
-        fila_out["Stake_%"] = st_info["stake_pct"]
-        fila_out["Unidades"] = st_info["unidades"]
-        if st_info["ejecutable"]:
-            stake_redondeado = _redondear_stake_cop(
-                st_info["stake_cop"],
-                paso=500,
-                minimo=1000,
-                permitir_bajo_minimo=(factor_stake_juez < 1.0),
-            )
-            fila_out["Stake_COP"] = f"${stake_redondeado:,}".replace(",", ".")
-            fila_out["Motivo_Filtro"] = "APROBADO"
-        else:
-            fila_out["Stake_COP"] = "$0"
-            fila_out["Motivo_Filtro"] = st_info.get("motivo", "No ejecutado")
-
-    return tabla_con_stake
-
-
-def _familias_excluidas_axiom(clave_partido, banca_cop, competicion, modo_perfil):
-    if "AXIOM" not in str(modo_perfil):
-        return set()
-    res_bit = st.session_state.get("ultimo_resultado_sim", {}).get(_clave_sim_modo(clave_partido, "Bitácora (BetPlay)"))
-    if not res_bit:
-        return set()
-    tabla_bit = _enriquecer_tabla_con_kelly(tabla_completa=res_bit["tabla_completa"], banca_cop=banca_cop, dictamen="RESPALDA", confianza="media", competicion=competicion, modo_perfil="Bitácora (BetPlay)")
-    return {_familia_mercado_independiente(r.get("Mercado","")) for r in tabla_bit if _a_float_seguro(r.get("Stake_%"),0.0)>0}
-
-def _axiom_reset_partido(clave_partido_actual: str, clave_parte_fecha_actual: str) -> None:
-    st.session_state.get("filtro_cuantitativo_map", {}).pop(clave_partido_actual, None)
-    ultimo_map = st.session_state.get("ultimo_resultado_sim", {})
-    ultimo_map.pop(clave_partido_actual, None)
-    for modo in MODOS_FILTRO:
-        ultimo_map.pop(_clave_sim_modo(clave_partido_actual, modo), None)
-    st.session_state.get("parte_aleia_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("aleia_json_raw_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("hechos_resimulados_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("hora_cuotas_utc_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("snapshots_pinnacle_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("aleia_bajas_pendientes_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("aleia_bajas_incorporadas_map", {}).pop(clave_parte_fecha_actual, None)
-    st.session_state.get("sombra_pinnacle_map", {}).pop(clave_parte_fecha_actual, None)
-
-
-st.set_page_config(page_title="Auditor Deportivo Contextual", layout="wide")
-st.title("Auditor Deportivo Cuantitativo & Contextual (AXIOM v2.4)")
+estado_tg_inicial, aviso_tg_inicial = _cargar_estado_telegram()
+if aviso_tg_inicial:
+    st.warning(aviso_tg_inicial)
 
 with st.sidebar:
-    st.header("Gestión de Banca (Kelly Blindado)")
-    banca_cop = st.number_input(
-        "Banca Base (COP)",
-        min_value=50000,
-        max_value=500000000,
-        value=100000,
-        step=10000,
+    st.header("Reglas Fijas (El Filtro 3P)")
+    st.markdown(
+        "- **Deportes:** NBA y Fútbol\n"
+        "- **Rango cuota:** `1.70` a `2.15`\n"
+        "- **Valor esperado:** `EV+` (> 0%)\n"
+        "- **Tope:** 1 pick por partido (mayor EV)\n"
+        "- **Stake:** Fijo en esta fase (`B: 1.0 u` / `C: 0.5 u` / `A: 0.0 u`)\n"
+        "- **Compuerta:** Gate *fail-closed* + checklist binario (A/B/C o BLOQUEADO/FALLBACK)\n"
+        "- **Registro:** `datos/bitacora.csv` + Google Sheets (upsert + Lock + token)\n"
+        "- **Telegram:** Solo `B` o `C` de origen `JUEZ`, persistido atómicamente en `datos/telegram_estado.json`"
     )
-    st.caption("AXIOM v2.4 Pinnacle | Bitácora: NBA >=55%, Fútbol >=52%, EV 2%-20%, sin techo de cuota.")
-
-    st.divider()
-    modo_perfil = st.radio(
-        "Modo de Filtrado",
-        list(MODOS_FILTRO),
-        index=0,
-        key="modo_perfil_axiom",
-    )
-    if "AXIOM_Quant" in modo_perfil:
-        st.caption(
-            "Pinnacle/Bet2Invest: Cuota>=1.65 | Prob>=52% | 1.5%<=EV<=20.0% | Div<=20 pts | "
-            "Máx 2 picks indep. en NBA / 1 en Fútbol."
-        )
-    else:
-        st.caption("Bitácora BetPlay: Fútbol >=1.50 (52%) | NBA >=1.45 (55%) | EV 2.0%-20.0% | Stake redondeado a $500.")
-
     st.divider()
     st.header("Base de Datos ESPN")
-    if st.button("Sincronizar 14 Ligas (ESPN)", width="stretch"):
+    if st.button("Sincronizar Ligas (ESPN)", width="stretch"):
         with st.spinner("Descargando estadísticas oficiales..."):
             df_sync = sincronizar_todas_las_ligas()
             st.success(f"Sincronizados {len(df_sync)} equipos.")
@@ -1245,7 +692,12 @@ except FileNotFoundError:
     with st.spinner("Inicializando base de datos por primera vez..."):
         df_matriz = sincronizar_todas_las_ligas()
 
-comp_sel = st.selectbox("Competición", list(LIGAS_SOPORTADAS.keys()))
+ligas_3p = [l for l in LIGAS_SOPORTADAS.keys() if _es_liga_3p_permitida(l)]
+if not ligas_3p:
+    st.error("No hay ligas de NBA o Fútbol configuradas en LIGAS_SOPORTADAS.")
+    st.stop()
+
+comp_sel = st.selectbox("Competición", ligas_3p)
 df_comp = df_matriz[df_matriz["competicion"] == comp_sel]
 equipos = sorted(df_comp["equipo"].unique().tolist())
 
@@ -1255,749 +707,475 @@ with c1:
 with c2:
     eq_vis = st.selectbox("Equipo Visitante", equipos, index=min(1, len(equipos) - 1))
 
-if "intel" not in st.session_state:
-    st.session_state["intel"] = {}
-if "parte_aleia_map" not in st.session_state:
-    st.session_state["parte_aleia_map"] = {}
-if "aleia_json_raw_map" not in st.session_state:
-    st.session_state["aleia_json_raw_map"] = {}
-if "hechos_resimulados_map" not in st.session_state:
-    st.session_state["hechos_resimulados_map"] = {}
-if "hora_cuotas_utc_map" not in st.session_state:
-    st.session_state["hora_cuotas_utc_map"] = {}
-if "snapshots_pinnacle_map" not in st.session_state:
-    st.session_state["snapshots_pinnacle_map"] = {}
-if "filtro_cuantitativo_map" not in st.session_state:
-    st.session_state["filtro_cuantitativo_map"] = {}
-if "ultimo_resultado_sim" not in st.session_state:
-    st.session_state["ultimo_resultado_sim"] = {}
-if "picks_enviados_gs" not in st.session_state:
-    st.session_state["picks_enviados_gs"] = set()
-if "aleia_bajas_pendientes_map" not in st.session_state:
-    st.session_state["aleia_bajas_pendientes_map"] = {}
-if "aleia_bajas_incorporadas_map" not in st.session_state:
-    st.session_state["aleia_bajas_incorporadas_map"] = {}
-if "sombra_pinnacle_map" not in st.session_state:
-    st.session_state["sombra_pinnacle_map"] = {}
+if "filtro_3p_map" not in st.session_state:
+    st.session_state["filtro_3p_map"] = {}
 
-clave_partido = f"{comp_sel}|{eq_loc}|{eq_vis}"
 fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now(ZONA_CO)).strftime("%Y-%m-%d")
-clave_parte_fecha = f"{clave_partido}|{fecha_partido_txt}"
 
 # ==============================================================================
-# PASO 1: FILTRO CUANTITATIVO RÁPIDO (CUOTAS + MONTE CARLO)
+# PASO 1: MOTOR FRÍO (SOLO PROMEDIOS HISTÓRICOS + CUOTAS BETPLAY)
 # ==============================================================================
 st.divider()
-st.subheader("1️⃣ Filtro Cuantitativo Rápido (Cuotas BetPlay + Monte Carlo)")
-st.caption("Primero filtramos los números frente a Pinnacle. Si ningún mercado supera tus reglas, descartamos el partido.")
+st.subheader("1️⃣ Paso 1 — Motor Frío (Monte Carlo + Rango 1.70–2.15 + EV+)")
 
 texto_cuotas_pegadas = st.text_area(
-    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado de BetPlay o JSON)",
+    "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado o JSON)",
     height=130,
-    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nMás de 2.5 Goles: 1.85",
+    placeholder="Local (1): 2.10\nEmpate (X): 3.30\nVisita (2): 3.40\nOver 2.5 Goles: 1.85",
 )
+hash_cuotas = hashlib.sha256(texto_cuotas_pegadas.strip().encode("utf-8")).hexdigest()[:12]
+clave_estado_p1 = f"{comp_sel}|{eq_loc}|{eq_vis}|{fecha_partido_txt}|{hash_cuotas}"
+
+if "hora_captura_por_clave" not in st.session_state:
+    st.session_state["hora_captura_por_clave"] = {}
+
+if texto_cuotas_pegadas.strip() and clave_estado_p1 not in st.session_state["hora_captura_por_clave"]:
+    st.session_state["hora_captura_por_clave"][clave_estado_p1] = datetime.now(ZONA_CO).strftime("%Y-%m-%d %H:%M COT (UTC-5)")
+
+hora_captura_default = st.session_state["hora_captura_por_clave"].get(clave_estado_p1, "")
+hora_captura_manual = st.text_input(
+    "Hora de captura de cuota (se fija por partido y cuotas; corrígela si las tomaste antes):",
+    value=hora_captura_default,
+    key=f"hora_cap_{clave_estado_p1}",
+)
+if hora_captura_manual.strip():
+    st.session_state["hora_captura_por_clave"][clave_estado_p1] = hora_captura_manual.strip()
+
 cuotas_manuales = _parsear_cuotas_texto(texto_cuotas_pegadas)
 
-intel = st.session_state["intel"].get(clave_partido)
-with st.expander("Ajustes Tácticos Opcionales (solo si deseas mover ataque/defensa antes de simular)", expanded=False):
-    a1, a2, a3, a4 = st.columns(4)
-    aj_atq_loc = a1.number_input("Ataque Local %", value=_a_float_seguro(intel.get("ajuste_ataque_local") if intel else None, 0.0), step=1.0)
-    aj_def_loc = a2.number_input("Defensa Local %", value=_a_float_seguro(intel.get("ajuste_defensa_local") if intel else None, 0.0), step=1.0)
-    aj_atq_vis = a3.number_input("Ataque Visita %", value=_a_float_seguro(intel.get("ajuste_ataque_visita") if intel else None, 0.0), step=1.0)
-    aj_def_vis = a4.number_input("Defensa Visita %", value=_a_float_seguro(intel.get("ajuste_defensa_visita") if intel else None, 0.0), step=1.0)
-
-if st.button("⚡ 1. Evaluar Cuotas y Correr Monte Carlo", type="primary", width="stretch"):
+if st.button("⚡ 1. Ejecutar Simulación 3P", type="primary", width="stretch"):
+    if eq_loc == eq_vis:
+        st.error("El equipo local y el visitante no pueden ser el mismo.")
+        st.stop()
     if not cuotas_manuales:
         st.error("Primero pega al menos una cuota válida con decimales (ej. 1.85) en el cuadro de texto.")
         st.stop()
 
-    _axiom_reset_partido(clave_partido, clave_parte_fecha)
-    st.session_state["hora_cuotas_utc_map"][clave_parte_fecha] = datetime.now(timezone.utc).isoformat()
+    cuotas_leidas = _normalizar_nombres_cuotas(
+        dict(cuotas_manuales),
+        eq_loc,
+        eq_vis,
+        es_nba=_es_nba(comp_sel),
+    )
+    row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {}
+    row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {}
+    row_loc["nombre"] = eq_loc
+    row_vis["nombre"] = eq_vis
 
-    with st.spinner("Calculando probabilidades Monte Carlo y aplicando filtro matemático..."):
-        if not intel:
-            intel = obtener_inteligencia_completa_partido(comp_sel, eq_loc, eq_vis)
-            st.session_state["intel"][clave_partido] = intel
-
-        if aj_atq_loc == 0.0 and aj_def_loc == 0.0 and aj_atq_vis == 0.0 and aj_def_vis == 0.0 and intel:
-            aj_atq_loc = _a_float_seguro(intel.get("ajuste_ataque_local"), 0.0)
-            aj_def_loc = _a_float_seguro(intel.get("ajuste_defensa_local"), 0.0)
-            aj_atq_vis = _a_float_seguro(intel.get("ajuste_ataque_visita"), 0.0)
-            aj_def_vis = _a_float_seguro(intel.get("ajuste_defensa_visita"), 0.0)
-
-        cuotas_leidas = _normalizar_nombres_cuotas(
-            dict(cuotas_manuales),
-            eq_loc,
-            eq_vis,
-            es_nba=_es_nba(comp_sel),
-        )
-
-        row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
-        row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
-        row_loc["nombre"] = eq_loc
-        row_vis["nombre"] = eq_vis
-
-        probs, meta = ejecutar_simulacion_montecarlo(
+    try:
+        tabla_completa, meta = ejecutar_simulacion_montecarlo(
             competicion=comp_sel,
             datos_local=row_loc,
             datos_visita=row_vis,
-            inteligencia=intel,
             cuotas_betplay=cuotas_leidas,
-            ajuste_ataque_local=aj_atq_loc,
-            ajuste_defensa_local=aj_def_loc,
-            ajuste_ataque_visita=aj_atq_vis,
-            ajuste_defensa_visita=aj_def_vis,
         )
-        tabla_completa = _construir_tabla_calibrada(
-            cuotas_leidas=cuotas_leidas,
-            probs_base=probs,
-            meta=meta,
-            movimientos={},
-            equipo_local=eq_loc,
-            equipo_visita=eq_vis,
-            competicion=comp_sel,
-        )
-
-        st.session_state["filtro_cuantitativo_map"][clave_partido] = {
-            "cuotas_leidas": cuotas_leidas,
+        candidatos = filtrar_3p_candidatos(tabla_completa)
+        st.session_state["filtro_3p_map"][clave_estado_p1] = {
             "tabla_completa": tabla_completa,
+            "candidatos": candidatos,
             "meta": meta,
-            "intel": intel,
-            "aj_base": {
-                "atq_loc": aj_atq_loc,
-                "def_loc": aj_def_loc,
-                "atq_vis": aj_atq_vis,
-                "def_vis": aj_def_vis,
-            },
+            "cuotas_leidas": cuotas_leidas,
+            "hora_captura_cuota": hora_captura_manual.strip(),
         }
+    except ValueError as err:
+        st.error(f"Error de validación en Paso 1: {err}")
+        st.stop()
 
-filtro_res = st.session_state["filtro_cuantitativo_map"].get(clave_partido)
-picks_candidatos_activos = []
-tabla_pre_kelly = []
-familias_excluidas_actual = _familias_excluidas_axiom(clave_partido, banca_cop, comp_sel, modo_perfil)
+res_p1 = st.session_state["filtro_3p_map"].get(clave_estado_p1)
+pick_candidato = None
 
-if filtro_res:
-    tabla_pre_kelly = _enriquecer_tabla_con_kelly(
-        tabla_completa=filtro_res["tabla_completa"],
-        banca_cop=banca_cop,
-        dictamen="RESPALDA",
-        confianza="media",
-        competicion=comp_sel,
-        modo_perfil=modo_perfil,
-        excluir_familias=familias_excluidas_actual,
-    )
-    picks_candidatos_activos = [r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0]
+if res_p1:
+    tabla_completa = res_p1["tabla_completa"]
+    candidatos = res_p1["candidatos"]
+    meta = res_p1["meta"]
 
     st.success(
-        f"Cuotas leídas: {len(filtro_res['cuotas_leidas'])} | "
-        f"Mercados modelados en tabla: {len(tabla_pre_kelly)} | "
-        f"Filtro activo: **{modo_perfil}**"
+        f"Motor: `{meta.get('motor', 'N/D')}` | "
+        f"Cuotas leídas: {len(res_p1['cuotas_leidas'])} | "
+        f"Mercados en tabla: {len(tabla_completa)}"
     )
-    st.dataframe(pd.DataFrame(tabla_pre_kelly), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(tabla_completa), width="stretch", hide_index=True)
 
-    avisos_meta = (filtro_res.get("meta") or {}).get("avisos_datos") or []
-    if avisos_meta:
-        st.caption("ℹ️ **Motor:** " + " | ".join(str(a) for a in avisos_meta))
-
-    _render_bloque_sombra_pinnacle(comp_sel, eq_loc, eq_vis, fecha_partido_txt, filtro_res["meta"], clave_parte_fecha)
-
-    if picks_candidatos_activos:
-        cand = picks_candidatos_activos[0]
+    if candidatos:
+        pick_candidato = candidatos[0]
         st.success(
-            f"✅ **VALOR MATEMÁTICO DETECTADO ({len(picks_candidatos_activos)} pick(s)) en `{modo_perfil}`:** "
-            f"`{cand['Mercado']}` @ **{cand['Cuota_BetPlay']}** "
-            f"(Prob: {cand['Prob_Modelo_%']}% | EV: +{cand['EV_%']}%). "
-            "Avanza al **Paso 2** para confirmar y enviar a Bitácora / Telegram."
+            f"✅ **CANDIDATO 3P (1 pick por partido):** `{pick_candidato['Mercado']}` @ "
+            f"**{pick_candidato['Cuota_BetPlay']}** | Prob: {pick_candidato['Prob_Modelo_%']}% | "
+            f"Push: {pick_candidato['Prob_Push_%']}% | EV: +{pick_candidato['EV_%']}%"
         )
     else:
-        st.error(
-            f"⛔ **NO HAY VALOR MATEMÁTICO EN `{modo_perfil}` — DESCARTAR PARTIDO.** "
-            "Ningún mercado superó los filtros de Prob/Cuota/EV."
-        )
+        st.error("⛔ **NO HAY CANDIDATO 3P.** Ningún mercado cumplió cuota `[1.70, 2.15]` con `EV+`.")
+else:
+    st.info("Ejecuta el **Paso 1** para los equipos, fecha y cuotas actuales.")
 
 # ==============================================================================
-# PASO 2: CONFIRMACIÓN RÁPIDA, REGISTRO Y TELEGRAM (FLUJO PINNACLE TOP-DOWN)
+# PASO 2 & PASO 3: CONTEXTO MANUAL + JUEZ 3P AUTOMÁTICO (A/B/C)
 # ==============================================================================
 st.divider()
-st.subheader("2️⃣ Confirmación Rápida y Registro (Juez + Bitácora + Telegram)")
+st.subheader("2️⃣ Paso 2 (Contexto Manual) & 3️⃣ Paso 3 (Juez 3P Automático)")
 
-parte_editado = ""
-contexto_manual = ""
-resim_atq_loc = 0.0
-resim_def_loc = 0.0
-resim_atq_vis = 0.0
-resim_def_vis = 0.0
-ejecutar_auditoria = False
-
-sombra_actual = st.session_state.get("sombra_pinnacle_map", {}).get(clave_parte_fecha)
-falta_pinnacle_nba = _es_nba(comp_sel) and (not sombra_actual or not sombra_actual.get("ok"))
-
-if not filtro_res:
-    st.info("Ejecuta primero el **Paso 1** para saber si este partido tiene valor matemático frente a Pinnacle.")
-elif not picks_candidatos_activos:
-    st.caption(f"Paso 2 omitido automáticamente: ningún mercado aprobó los filtros en **{modo_perfil}**.")
-elif False:  # PILAR Pinnacle solo informativo
-    st.error(
-        "⛔ **CANDADO PINNACLE ACTIVO:** No hay línea real de Pinnacle en The Odds API para este partido. "
-        "Paso 2 bloqueado para no emitir veredictos a ciegas ni contaminar la bitácora."
-    )
+if not res_p1:
+    st.info("Ejecuta primero el **Paso 1** para obtener el candidato cuantitativo.")
+elif not pick_candidato:
+    st.caption("Pasos 2 y 3 omitidos: sin candidato en rango `[1.70, 2.15]` con `EV+`.")
 else:
-    st.caption(
-        "Las bajas conocidas ya están descontadas en Pinnacle. "
-        "Solo usa el desplegable de Aleia como contexto informativo o si confirmas una noticia excepcional de última hora."
+    hora_captura_guardada_p1 = res_p1.get("hora_captura_cuota", "")
+    hora_captura_vigente = hora_captura_manual.strip() or hora_captura_guardada_p1
+    if hora_captura_vigente != hora_captura_guardada_p1:
+        res_p1["hora_captura_cuota"] = hora_captura_vigente
+        st.session_state["filtro_3p_map"][clave_estado_p1] = res_p1
+        st.info(f"Hora de captura actualizada para Paso 3: `{hora_captura_vigente}`")
+
+    st.caption(f"🕒 Hora de captura de cuota vigente: `{hora_captura_vigente or 'no registrada'}`")
+
+    contexto_manual = st.text_area(
+        "Contexto externo (bajas oficiales, rotación, Covers, fuente y hora del reporte):",
+        height=130,
+        key=f"ctx_manual_{clave_estado_p1}",
+    )
+    resultado_partido = st.text_input(
+        "Resultado (opcional, dejar vacío si aún no se juega):",
+        value="",
+        key=f"res_partido_{clave_estado_p1}",
     )
 
-    with st.expander("Contexto informativo Aleia / Ajuste manual excepcional", expanded=True):
-        forzar_aleia = st.checkbox("Forzar actualización en vivo (ignorar caché 2h)", value=False)
-        if st.button("🔍 Consultar Parte Oficial en Aleia", width="stretch"):
-            with st.spinner("Aleia verificando bajas de última hora..."):
-                deporte_txt = "NBA" if _es_nba(comp_sel) else "Fútbol"
-                res_parte = consultar_parte_oficial_aleia(
-                    deporte=deporte_txt,
-                    competicion=comp_sel,
-                    equipo_local=eq_loc,
-                    equipo_visitante=eq_vis,
-                    fecha_partido=fecha_partido_txt,
-                    forzar_actualizacion=forzar_aleia,
-                )
-                st.session_state["parte_aleia_map"][clave_parte_fecha] = res_parte
-                if res_parte and res_parte.get("ok"):
-                    st.session_state[f"txt_parte_{clave_parte_fecha}"] = res_parte.get("reporte_tactico", "")
-                    if res_parte.get("hechos_json") is not None:
-                        st.session_state["aleia_json_raw_map"][clave_parte_fecha] = res_parte.get("hechos_json")
+    if st.button("⚖️ Evaluar con Juez 3P y Registrar en Bitácora", type="primary", width="stretch"):
+        datos_paso1 = {
+            "partido": f"{eq_loc} vs {eq_vis}",
+            "competicion": comp_sel,
+            "mercado": pick_candidato["Mercado"],
+            "cuota": pick_candidato["Cuota_BetPlay"],
+            "prob_modelo_pct": pick_candidato["Prob_Modelo_%"],
+            "prob_push_pct": pick_candidato["Prob_Push_%"],
+            "ev_pct": pick_candidato["EV_%"],
+            "hora_captura_cuota": hora_captura_vigente,
+        }
 
-        parte = st.session_state["parte_aleia_map"].get(clave_parte_fecha)
-        parte_editado = st.text_area(
-            "Parte oficial / bajas (contexto informativo):",
-            value=parte.get("reporte_tactico", "") if (parte and parte.get("ok")) else "",
-            height=150,
-            key=f"txt_parte_{clave_parte_fecha}",
-        )
+        with st.spinner("Evaluando riesgo con Juez 3P..."):
+            res_juez = evaluar_paso3(datos_paso1, contexto_manual)
 
-        c_rj1, c_rj2 = st.columns(2)
-        with c_rj1:
-            resim_atq_loc = st.number_input(
-                f"Ajuste extra ataque {eq_loc} % (0 = respetar Pinnacle)",
-                value=0.0,
-                step=1.0,
-                key=f"resim_loc_{clave_parte_fecha}",
+        st.json(res_juez)
+
+        # Gate fail-closed: ni BLOQUEADO ni FALLBACK se registran en CSV ni en Sheets
+        if not res_juez.get("registrar_bitacora", True):
+            st.error(
+                f"⛔ No se registró nada en bitácora ({res_juez['origen']}): "
+                f"{res_juez['motivo']}"
             )
-            resim_def_loc = st.number_input(
-                f"Ajuste extra defensa {eq_loc} % (0 = respetar Pinnacle)",
-                value=0.0,
-                step=1.0,
-                key=f"resim_def_loc_{clave_parte_fecha}",
-            )
-        with c_rj2:
-            resim_atq_vis = st.number_input(
-                f"Ajuste extra ataque {eq_vis} % (0 = respetar Pinnacle)",
-                value=0.0,
-                step=1.0,
-                key=f"resim_vis_{clave_parte_fecha}",
-            )
-            resim_def_vis = st.number_input(
-                f"Ajuste extra defensa {eq_vis} % (0 = respetar Pinnacle)",
-                value=0.0,
-                step=1.0,
-                key=f"resim_def_vis_{clave_parte_fecha}",
-            )
-
-        contexto_manual = st.text_input(
-            "Nota táctica puntual (opcional):",
-            value="",
-        )
-
-    bajas_nuevas_aleia = _extraer_bajas_nuevas_aleia(parte_editado, filtro_res.get("intel"))
-    sincronizar_estado_aleia_partido(clave_parte_fecha, bajas_nuevas_aleia)
-
-    aleia_consultada = bool((st.session_state.get('parte_aleia_map', {}).get(clave_parte_fecha) or {}).get('ok'))
-    if not aleia_consultada:
-        st.warning('PILAR AXIOM: Consulta Aleia primero. Sin contexto real no hay veredicto.')
-    if familias_excluidas_actual and not picks_candidatos_activos:
-        st.warning("AXIOM incremental: sin opcion adicional independiente de Bitacora. No se registra ni se envia duplicado.")
-    ejecutar_auditoria = st.button(
-        "✅ 2. Confirmar, Auditar y Enviar a Bitácora / Telegram",
-        type="primary",
-        width="stretch",
-        disabled=(not aleia_consultada or not picks_candidatos_activos),
-    )
-
-    if ejecutar_auditoria:
-        tabla_para_auditar = filtro_res["tabla_completa"]
-        meta_para_auditar = filtro_res["meta"]
-
-        hubo_ajuste_resim = any(
-            v != 0.0 for v in (resim_atq_loc, resim_def_loc, resim_atq_vis, resim_def_vis)
-        )
-        hechos_resimulados_set = set(
-            st.session_state["hechos_resimulados_map"].get(clave_parte_fecha, set())
-        )
-        aleia_json_actual = st.session_state["aleia_json_raw_map"].get(clave_parte_fecha)
-        if aleia_json_actual is None:
-            parte_actual = st.session_state["parte_aleia_map"].get(clave_parte_fecha) or {}
-            aleia_json_actual = parte_actual.get("hechos_json") or parte_editado
-
-        if hubo_ajuste_resim:
-            with st.spinner("Re-simulando Monte Carlo con el ajuste excepcional de última hora..."):
-                row_loc = df_comp[df_comp["equipo"] == eq_loc].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_loc].empty else {"nombre": eq_loc}
-                row_vis = df_comp[df_comp["equipo"] == eq_vis].iloc[0].to_dict() if not df_comp[df_comp["equipo"] == eq_vis].empty else {"nombre": eq_vis}
-                row_loc["nombre"] = eq_loc
-                row_vis["nombre"] = eq_vis
-                intel_base = filtro_res["intel"]
-                aj_base = filtro_res.get("aj_base", {})
-                probs_re, meta_re = ejecutar_simulacion_montecarlo(
-                    competicion=comp_sel,
-                    datos_local=row_loc,
-                    datos_visita=row_vis,
-                    inteligencia=intel_base,
-                    cuotas_betplay=filtro_res["cuotas_leidas"],
-                    ajuste_ataque_local=_a_float_seguro(aj_base.get("atq_loc"), _a_float_seguro(intel_base.get("ajuste_ataque_local"), 0.0)) + resim_atq_loc,
-                    ajuste_defensa_local=_a_float_seguro(aj_base.get("def_loc"), _a_float_seguro(intel_base.get("ajuste_defensa_local"), 0.0)) + resim_def_loc,
-                    ajuste_ataque_visita=_a_float_seguro(aj_base.get("atq_vis"), _a_float_seguro(intel_base.get("ajuste_ataque_visita"), 0.0)) + resim_atq_vis,
-                    ajuste_defensa_visita=_a_float_seguro(aj_base.get("def_vis"), _a_float_seguro(intel_base.get("ajuste_defensa_visita"), 0.0)) + resim_def_vis,
-                )
-                tabla_para_auditar = _construir_tabla_calibrada(
-                    cuotas_leidas=filtro_res["cuotas_leidas"],
-                    probs_base=probs_re,
-                    meta=meta_re,
-                    movimientos={},
-                    equipo_local=eq_loc,
-                    equipo_visita=eq_vis,
-                    competicion=comp_sel,
-                )
-                meta_para_auditar = meta_re
-                tabla_pre_kelly = _enriquecer_tabla_con_kelly(
-                    tabla_completa=tabla_para_auditar,
-                    banca_cop=banca_cop,
-                    dictamen="RESPALDA",
-                    confianza="media",
-                    competicion=comp_sel,
-                    modo_perfil=modo_perfil,
-                    excluir_familias=familias_excluidas_actual,
-                )
-                picks_candidatos_activos = [
-                    r for r in tabla_pre_kelly if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
-                ]
-                parsed_resim = validar_y_parsear_json_aleia(aleia_json_actual)
-                for h_item in parsed_resim.get("hechos", []):
-                    if h_item.get("id_hecho"):
-                        hechos_resimulados_set.add(h_item["id_hecho"])
-                st.session_state["hechos_resimulados_map"][clave_parte_fecha] = hechos_resimulados_set
-                marcar_bajas_aleia_simuladas(clave_parte_fecha)
-
-        if not picks_candidatos_activos:
-            st.warning("⛔ Tras la re-simulación quedaron 0 picks aprobados. Se detiene el Paso 2 sin enviar a Bitácora ni Telegram.")
             st.stop()
 
-        contexto_consolidado = (
-            f"MODO PINNACLE TOP-DOWN ({fecha_partido_txt}): Sin ajustes manuales (bajas ya descontadas por el mercado)."
-            if not (parte_editado.strip() or contexto_manual.strip())
-            else (
-                f"CONTEXTO INFORMATIVO ALEIA (NO APLICAR DOBLE CASTIGO SOBRE LÍNEA PINNACLE, {fecha_partido_txt}):\n"
-                f"{parte_editado.strip()}\n\n"
-                f"NOTA DEL OPERADOR: {contexto_manual.strip() or 'Ninguna.'}"
-            )
-        ).strip()
+        notas_3p = f"Captura: {hora_captura_vigente or 'N/D'} | {formatear_notas_3p(res_juez)}"
+        deporte_txt = "NBA" if _es_nba(comp_sel) else "FUTBOL"
 
-        with st.spinner("Emitiendo dictamen final y sincronizando Bitácora..."):
-            meta_envio_ia = {
-                **dict(meta_para_auditar or {}),
-                "picks_preaprobados": picks_candidatos_activos,
-            }
-            auditoria, veredicto = consultar_consejo_ia(
-                comp_sel,
-                eq_loc,
-                eq_vis,
-                meta_envio_ia,
-                filtro_res["intel"],
-                tabla_pre_kelly,
-                contexto_consolidado,
-                regla_disciplina=REGLA_AUDITORIA_DISCIPLINA,
-                modo_perfil=modo_perfil,
-            )
-            dictamen_ctx, confianza_ctx = _detectar_dictamen_y_confianza(
-                auditoria,
-                veredicto,
-                permitir_bloqueo=not bool(picks_candidatos_activos),
-            )
-            # Decision D: dictamen crudo de Aleia, sin degradar, para decidir al final.
-            dictamen_crudo_aleia, _ = _detectar_dictamen_y_confianza(
-                auditoria, veredicto, permitir_bloqueo=True
-            )
-
-            pick_unico = picks_candidatos_activos[0]
-            hora_cuotas_val = st.session_state["hora_cuotas_utc_map"].get(clave_parte_fecha)
-            snapshots_pinnacle_val = st.session_state["snapshots_pinnacle_map"].get(clave_parte_fecha)
-            contexto_juez = {
-                "fecha": fecha_partido_txt,
-                "torneo": comp_sel,
-            }
-            # Juez por candidato: se aplica la accion mas severa de todas.
-            _severidad = {"VETO_DURO": 3, "RECORTE_STAKE": 2, "SEGUIR_NORMAL": 1}
-            accion_juez, regla_juez, factor_stake_juez, log_juez = None, None, 1.0, {}
-            for _pick_cand in picks_candidatos_activos:
-                _acc, _reg, _fac, _log = _juez_estatico_v1(
-                    hechos_aleia=aleia_json_actual,
-                    pick=_pick_cand,
-                    hora_cuotas=hora_cuotas_val,
-                    contexto_partido=contexto_juez,
-                    hechos_resimulados=hechos_resimulados_set,
-                    snapshots_pinnacle=snapshots_pinnacle_val,
-                )
-                if accion_juez is None or _severidad.get(_acc, 0) > _severidad.get(accion_juez, 0):
-                    accion_juez, regla_juez, log_juez = _acc, _reg, _log
-                    pick_unico = _pick_cand
-                factor_stake_juez = min(factor_stake_juez, _fac)
-
-            if log_juez.get("registrar_contrafactual"):
-                _registrar_contrafactual_csv(
-                    competicion=comp_sel,
-                    partido=f"{eq_loc} vs {eq_vis}",
-                    fecha_partido=fecha_partido_txt,
-                    pick=pick_unico,
-                    accion=accion_juez,
-                    regla=regla_juez,
-                    log_juez=log_juez,
-                    modo_perfil=modo_perfil,
-                    banca_cop=banca_cop,
-                )
-
-            bajas_no_mod = log_juez.get("bajas_confirmadas_no_modeladas") or []
-            proy_candado = meta_para_auditar.get("total_proyectado") if _es_nba(comp_sel) else meta_para_auditar.get("goles_esperados_totales")
-            res_multi = evaluar_candado_under_picks(
-                picks=picks_candidatos_activos,
-                linea=_extraer_linea_limpia(pick_unico.get("Mercado", "")),
-                proyeccion_total=_a_float_seguro(proy_candado),
-                bajas_nuevas_sin_simular=bool(bajas_no_mod),
-                bajas_no_modeladas=bajas_no_mod,
-                liga=comp_sel,
-            )
-            if res_multi.get("veto_activo"):
-                resultado_candado = {
-                    "aplico_evaluacion": True,
-                    "veto_activo": True,
-                    "motivo": " | ".join(v for v in res_multi.get("vetos", []) if v),
-                }
-            else:
-                con_eval = [r for r in res_multi.get("resultados", []) if r.get("aplico_evaluacion")]
-                resultado_candado = (
-                    {
-                        "aplico_evaluacion": True,
-                        "veto_activo": False,
-                        "motivo": " | ".join(r.get("motivo", "") for r in con_eval if r.get("motivo")),
-                    }
-                    if con_eval
-                    else {"aplico_evaluacion": False, "veto_activo": False, "motivo": ""}
-                )
-
-            # Decision D: Aleia bloquea en serio solo con baja confirmada en contra
-            # y no modelada (jugador + estado + fuente valida ya filtrados por el juez).
-            aleia_bloquea_con_hecho = (
-                dictamen_crudo_aleia == "BLOQUEA" and bool(bajas_no_mod)
-            )
-            if accion_juez == "VETO_DURO" or resultado_candado.get("veto_activo") or aleia_bloquea_con_hecho:
-                dictamen_post = "BLOQUEA"
-            elif picks_candidatos_activos and dictamen_ctx == "BLOQUEA":
-                dictamen_post = "RESPALDA CON RIESGO"
-            else:
-                dictamen_post = dictamen_ctx
-
-            tabla_final_aud = _enriquecer_tabla_con_kelly(
-                tabla_completa=tabla_para_auditar,
-                banca_cop=banca_cop,
-                dictamen=dictamen_post,
-                confianza="media",
+        try:
+            fila_bit = construir_fila_bitacora(
+                fecha=fecha_partido_txt,
+                deporte=deporte_txt,
                 competicion=comp_sel,
-                modo_perfil=modo_perfil,
-                factor_stake_juez=factor_stake_juez,
-                excluir_familias=familias_excluidas_actual,
+                partido=f"{eq_loc} vs {eq_vis}",
+                mercado=pick_candidato["Mercado"],
+                cuota=pick_candidato["Cuota_BetPlay"],
+                prob_modelo_pct=pick_candidato["Prob_Modelo_%"],
+                prob_push_pct=pick_candidato["Prob_Push_%"],
+                ev_pct=pick_candidato["EV_%"],
+                decision_3p=res_juez["decision"],
+                resultado=resultado_partido,
+                notas=notas_3p,
             )
+            # El stake lo fija el código del Juez 3P (nunca el LLM ni el fijo antiguo)
+            fila_bit["Stake_Unidades"] = res_juez["stake_unidades"]
+        except ValueError as err:
+            st.error(f"Error al construir fila de bitácora: {err}")
+            st.stop()
 
-            msg_sync = ""
-            try:
-                from bitacora import registrar_picks_aprobados, registrar_contrafactual
-                n_reg = registrar_picks_aprobados(comp_sel, eq_loc, eq_vis, tabla_final_aud, auditoria, veredicto, dictamen_post=dictamen_post, accion_juez=accion_juez, regla_juez=regla_juez)
-                if n_reg > 0:
-                    msg_sync += f"Bitácora local: {n_reg} pick(s) guardado(s). "
-                if dictamen_post == "BLOQUEA":
-                    _motivo_veto = (log_juez or {}).get("motivo") or resultado_candado.get("motivo") or ""
-                    n_contra = registrar_contrafactual(comp_sel, eq_loc, eq_vis, tabla_final_aud, accion_juez=accion_juez, regla_juez=regla_juez, motivo_veto=_motivo_veto)
-                    if n_contra > 0:
-                        msg_sync += f"Contrafactual: {n_contra} vetado(s) registrado(s). "
-            except Exception as _e_bit:
-                msg_sync += f"Bitácora local aviso: {_e_bit}. "
+        llave_pick = _llave_unica_bitacora(fila_bit)
 
-            n_gs, estado_gs = _sincronizar_picks_google_sheets(
-                comp_sel,
-                eq_loc,
-                eq_vis,
-                tabla_final_aud,
-                dictamen_post,
-                "media",
-                modo_perfil=modo_perfil,
+        # 1) Guardado local en datos/bitacora.csv
+        ok_csv, estado_csv, msg_csv, fila_existente = _guardar_fila_bitacora_csv(fila_bit)
+        if not ok_csv:
+            st.error(f"Error al guardar en datos/bitacora.csv: {msg_csv}. Flujo detenido (sin Sheets ni Telegram).")
+            st.stop()
+
+        if estado_csv == "DUPLICADO_JUGADO":
+            st.warning(f"CSV local: {msg_csv}")
+            # Bloqueo estricto: sincronizar únicamente la fila EXISTENTE guardada en CSV, nunca la reevaluada.
+            if fila_existente is not None:
+                ok_gs_dup, msg_gs_dup = _sincronizar_fila_google_sheets(fila_existente)
+                if ok_gs_dup:
+                    st.info(f"Google Sheets (respaldo con fila existente de CSV): {msg_gs_dup}")
+                else:
+                    st.warning(f"Google Sheets (respaldo con fila existente de CSV): {msg_gs_dup}")
+            st.stop()
+
+        st.success(f"CSV local: {msg_csv}")
+
+        # 2) Upsert en Google Sheets (con LockService, token compartido e init_headers verificado)
+        ok_gs, msg_gs = _sincronizar_fila_google_sheets(fila_bit)
+        if ok_gs:
+            st.success(f"Google Sheets: {msg_gs}")
+        else:
+            st.warning(f"Desincronización con Google Sheets ({msg_gs}). El pick SÍ quedó guardado en datos/bitacora.csv.")
+
+        # 3) Telegram con escritura previa como PENDIENTE en datos/telegram_estado.json
+        estado_tg, aviso_tg_r = _cargar_estado_telegram()
+        if aviso_tg_r:
+            st.warning(aviso_tg_r)
+        reg_tg = estado_tg.get(llave_pick, {})
+        ya_enviado_tg = reg_tg.get("estado") == "enviado"
+
+        etiqueta_riesgo = {
+            "B": "B — LIMPIO",
+            "C": "C — RIESGO CONTROLADO",
+        }.get(res_juez["decision"], res_juez["decision"])
+
+        if res_juez["enviar_telegram"] and not ya_enviado_tg:
+            msg_tg = _sanitizar_texto(
+                f"{etiqueta_riesgo} (confianza {res_juez['confianza']}) | El Filtro 3P\n"
+                f"{eq_loc} vs {eq_vis} ({comp_sel})\n"
+                f"Pick: {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
+                f"Prob: {fila_bit['Prob_Modelo_%']}% | Push: {fila_bit['Prob_Push_%']}% | EV: +{fila_bit['EV_%']}%\n"
+                f"Stake: {fila_bit['Stake_Unidades']} u\n"
+                f"Captura: {hora_captura_vigente or 'N/D'}\n"
+                f"Motivo: {res_juez['motivo']}"
             )
-            puerta_txt = "WEB" if os.path.exists("/mount/src") else "LOCAL"
-            etiqueta_sync = _clasificar_etiqueta_modo(modo_perfil)
-            if n_gs > 0:
-                msg_sync += f"Google Sheets [{puerta_txt} | {etiqueta_sync}]: {n_gs} pick(s) enviado(s) ({estado_gs})."
+            st.code(msg_tg, language="text")
+
+            # Registrar como PENDIENTE antes de intentar el envío
+            ok_pend, msg_pend = _registrar_estado_telegram(llave_pick, "pendiente", msg_tg)
+            if not ok_pend:
+                st.error(f"No se pudo persistir estado pendiente de Telegram antes de enviar: {msg_pend}")
+
+            ok_tg, resp_tg = _enviar_alerta_telegram(msg_tg)
+            if ok_tg:
+                ok_env, msg_env = _registrar_estado_telegram(llave_pick, "enviado", msg_tg)
+                if ok_env:
+                    st.caption(f"Telegram: {resp_tg}")
+                else:
+                    st.warning(f"Telegram se envió ({resp_tg}), pero falló marcar como enviado: {msg_env}")
             else:
-                msg_sync += f"Google Sheets [{puerta_txt} | {etiqueta_sync}]: {estado_gs}."
-
-            st.session_state["ultimo_resultado_sim"][_clave_sim_modo(clave_partido, modo_perfil)] = {
-                "cuotas_leidas": filtro_res["cuotas_leidas"],
-                "tabla_completa": tabla_para_auditar,
-                "meta": meta_para_auditar,
-                "intel": filtro_res["intel"],
-                "auditoria": auditoria,
-                "veredicto": veredicto,
-                "dictamen_ctx": dictamen_ctx,
-                "dictamen_post": dictamen_post,
-                "resultado_candado": resultado_candado,
-                "confianza_ctx": "media",
-                "accion_juez": accion_juez,
-                "regla_juez": regla_juez,
-                "factor_stake_juez": factor_stake_juez,
-                "log_juez": log_juez,
-                "modo_auditado": modo_perfil,
-                "msg_sync": msg_sync,
-            }
-
-clave_sim_actual = _clave_sim_modo(clave_partido, modo_perfil)
-res_sim = st.session_state["ultimo_resultado_sim"].get(clave_sim_actual)
-if not res_sim and filtro_res and picks_candidatos_activos:
-    otros_modos = [m for m in MODOS_FILTRO if m != modo_perfil and _clave_sim_modo(clave_partido, m) in st.session_state["ultimo_resultado_sim"]]
-    if otros_modos:
-        st.info(
-            f"Sin dictamen guardado para **{modo_perfil}** en este partido "
-            f"(existe auditoría previa en **{otros_modos[0]}**). Ejecuta el Paso 2 para auditar este modo."
-        )
-
-if res_sim:
-    dictamen_ctx = res_sim["dictamen_ctx"]
-    dictamen_post = res_sim.get("dictamen_post", dictamen_ctx)
-    resultado_candado = res_sim.get("resultado_candado")
-    accion_juez_res = res_sim.get("accion_juez", "N/D")
-    regla_juez_res = res_sim.get("regla_juez", "N/D")
-    factor_stake_res = _a_float_seguro(res_sim.get("factor_stake_juez"), 1.0)
-    log_juez_res = res_sim.get("log_juez") or {}
-
-    if accion_juez_res == "VETO_DURO" or (resultado_candado and resultado_candado.get("veto_activo")):
-        dictamen_efectivo = "BLOQUEA"
-    elif picks_candidatos_activos and dictamen_post == "BLOQUEA":
-        dictamen_efectivo = "RESPALDA CON RIESGO"
-    else:
-        dictamen_efectivo = dictamen_post
-
-    tabla_final = _enriquecer_tabla_con_kelly(
-        tabla_completa=res_sim["tabla_completa"],
-        banca_cop=banca_cop,
-        dictamen=dictamen_efectivo,
-        confianza="media",
-        competicion=comp_sel,
-        modo_perfil=modo_perfil,
-        factor_stake_juez=factor_stake_res,
-        excluir_familias=familias_excluidas_actual,
-    )
-    meta = res_sim["meta"]
-    intel_res = res_sim.get("intel") or {}
-    auditoria = res_sim["auditoria"]
-    veredicto = res_sim["veredicto"]
-    confianza_ctx = res_sim.get("confianza_ctx", "media")
-    modo_auditado = res_sim.get("modo_auditado", modo_perfil)
-    es_vista_previa = (modo_perfil != modo_auditado)
-
-    if es_vista_previa:
-        st.warning(
-            f"⚠️ Vista previa en **{modo_perfil}**: el Juez auditó originalmente **{modo_auditado}**. "
-            "Google Sheets queda bloqueado hasta que re-ejecutes el Paso 2 en el modo que vas a registrar."
-        )
-
-    if any(k in comp_sel.lower() for k in ("champions", "europa league", "conference")) and any(
-        "under" in str(r.get("Mercado", "")).lower() and _a_float_seguro(r.get("Stake_%"), 0.0) > 0 for r in tabla_final
-    ):
-        st.warning("Aviso AXIOM v2.4 (Torneo UEFA): Mercado Under en competición continental. Verificar ritmo eliminatorio antes de ejecutar.")
-
-    # Reporte estructurado en 5 bloques
-    proy_val_ui = _a_float_seguro(meta.get("goles_esperados_totales", meta.get("total_proyectado")))
-    unidad_ui = " pts" if _es_nba(comp_sel) else " goles"
-    proy_ui_txt = f"{proy_val_ui:.2f}{unidad_ui}" if proy_val_ui is not None else "N/D"
-    pick_top_ui = next((r for r in tabla_final if _a_float_seguro(r.get("Stake_%"), 0.0) > 0), None)
-    bajas_no_mod_ui = log_juez_res.get("bajas_confirmadas_no_modeladas") or []
-    bajas_aleia_ui = _extraer_bajas_nuevas_aleia(parte_editado, {}) if parte_editado else []
-    if not bajas_aleia_ui:
-        bajas_aleia_ui = list((intel_res.get("local") or {}).get("bajas") or []) + list((intel_res.get("visita") or {}).get("bajas") or [])
-    _dedup = {}
-    for _b in bajas_aleia_ui:
-        _toks = [t for t in re.sub(r"[^A-Za-z ]", " ", str(_b)).split() if len(t) > 2]
-        _clave = " ".join(_toks[:2]).lower()
-        if _clave and (_clave not in _dedup or len(str(_b)) > len(str(_dedup[_clave]))):
-            _dedup[_clave] = _b
-    bajas_aleia_ui = list(_dedup.values())
-
-    with st.container(border=True):
-        st.markdown("### 📋 Reporte AXIOM (5 Bloques)")
-        st.markdown(f"**1. Pronóstico:** {eq_loc} vs {eq_vis} ({comp_sel}) | Proyección total: **{proy_ui_txt}**")
-        if pick_top_ui:
-            st.markdown(
-                f"**2. Pick visible:** `{pick_top_ui.get('Mercado', 'N/D')}` | "
-                f"Cuota: **{pick_top_ui.get('Cuota_BetPlay', 'N/D')}** (Justa: {pick_top_ui.get('Cuota_Justa', 'N/D')}) | "
-                f"Prob: **{pick_top_ui.get('Prob_Modelo_%', 'N/D')}%** | EV: **{pick_top_ui.get('EV_%', 'N/D')}%** | "
-                f"Stake: **{pick_top_ui.get('Unidades', 0)} u ({pick_top_ui.get('Stake_COP', '$0')})**"
+                st.warning(
+                    f"Telegram falló ({resp_tg}). Quedó guardado como PENDIENTE en `datos/telegram_estado.json`."
+                )
+        elif ya_enviado_tg:
+            st.info(f"Telegram omitido: ya consta como enviado en `datos/telegram_estado.json` ({reg_tg.get('fecha', '')}).")
+        else:
+            st.info(
+                f"Sin alerta de Telegram: decisión **{res_juez['decision']}** | "
+                f"origen **{res_juez['origen']}** | stake **{res_juez['stake_unidades']} u**."
             )
-        else:
-            st.markdown("**2. Pick visible:** N/D (sin pick ejecutable)")
-        st.markdown(
-            f"**3. Contexto verificable:** Tipo: `{intel_res.get('tipo_partido') or 'N/D'}` | "
-            f"Sede: `{intel_res.get('sede') or 'N/D'}` | "
-            f"Captura cuotas UTC: `{st.session_state['hora_cuotas_utc_map'].get(clave_parte_fecha) or 'N/D'}`"
-        )
-        st.markdown(
-            f"**4. Perfil de bajas:** "
-            f"{'; '.join(str(x) for x in bajas_aleia_ui) if bajas_aleia_ui else 'Sin bajas en parte Aleia'}"
-            f" | No modeladas: {', '.join(str(x) for x in bajas_no_mod_ui) if bajas_no_mod_ui else 'ninguna'}"
-        )
-        st.markdown(
-            f"**5. Decisión del freno/Juez:** `{accion_juez_res}` (`{regla_juez_res}`, factor stake `{factor_stake_res:.2f}x`) | "
-            f"Dictamen efectivo: **{dictamen_efectivo}** | Motivo: {log_juez_res.get('motivo') or 'N/D'}"
-        )
-
-    c_aud, c_ver = st.columns(2)
-    with c_aud:
-        st.subheader("Auditoría Contextual y Táctica")
-        _render_bloque_auditoria(auditoria, resultado_candado)
-    with c_ver:
-        st.subheader("Veredicto Final (Juez Cuantitativo)")
-        if dictamen_efectivo == "BLOQUEA":
-            st.error(veredicto)
-        else:
-            st.success(veredicto)
-        if res_sim.get("msg_sync"):
-            st.caption(res_sim["msg_sync"])
-
-    stakes_activos = [
-        f"• {r['Mercado']}\n"
-        f"  Cuota BetPlay: {r['Cuota_BetPlay']} (Justa: {r['Cuota_Justa']})\n"
-        f"  Prob: {r['Prob_Modelo_%']}% | EV: +{r['EV_%']}%\n"
-        f"  Stake: {r['Unidades']} u ({r['Stake_COP']} COP)"
-        for r in tabla_final
-        if _a_float_seguro(r.get("Stake_%"), 0.0) > 0
-    ]
-    hay_aprobadas = len(stakes_activos) > 0
-    icono_estado = "✅" if hay_aprobadas else "⛔"
-    etiqueta_modo = f"{modo_auditado} [VISTA PREVIA -> {modo_perfil}]" if es_vista_previa else modo_perfil
-    estado_titulo = f"APROBADO | {etiqueta_modo}" if hay_aprobadas else f"NO OPERAR | {etiqueta_modo}"
-
-    if hay_aprobadas:
-        bloque_stakes = "\n".join(stakes_activos)
-    else:
-        if accion_juez_res == "VETO_DURO":
-            motivo_bloqueo = f"Veto Juez ({regla_juez_res}): {log_juez_res.get('motivo', 'veto duro')}"
-        elif resultado_candado and resultado_candado.get("veto_activo"):
-            motivo_bloqueo = f"Veto candado Under post-auditoría: {resultado_candado.get('motivo', 'riesgo residual')}"
-        elif dictamen_efectivo == "BLOQUEA":
-            motivo_bloqueo = "Bloqueo del Juez/Auditoría contextual (DICTAMEN: BLOQUEA)."
-        else:
-            top_rech = tabla_final[0] if tabla_final else None
-            if top_rech:
-                motivo_bloqueo = f"{top_rech.get('Mercado', 'Mercado')} -> {top_rech.get('Motivo_Filtro', 'No superó filtros')}"
-            else:
-                motivo_bloqueo = "Ningún mercado superó filtros."
-        bloque_stakes = f"• Sin ejecución ({motivo_bloqueo})"
-
-    veredicto_limpio = re.sub(r"\[Modelo:[^\]]+\]\s*", "", str(veredicto or "")).strip()
-    _fuente_riesgo = veredicto_limpio + "\n" + str(auditoria or "")
-    m_riesgo = re.search(r"\*{0,2}Riesgo principal:\*{0,2}\s*([^\n•]+)", _fuente_riesgo, flags=re.IGNORECASE)
-    if m_riesgo:
-        riesgo_linea = m_riesgo.group(1).strip().strip("*")
-    elif "RIESGO" in str(dictamen_efectivo).upper():
-        riesgo_linea = "Dictamen con riesgo; auditoria no detallo riesgo principal. Stake moderado."
-    else:
-        riesgo_linea = "Sin riesgo principal reportado por auditoria."
-
-    proy_val = meta.get("goles_esperados_totales", meta.get("total_proyectado"))
-    unidad_proy = " pts" if _es_nba(comp_sel) else " goles"
-    proy_txt = f"{proy_val}{unidad_proy}" if proy_val is not None else "N/D"
-
-    msg_tg = sanitizar_texto_plano(
-        f"{icono_estado} {estado_titulo}\n"
-        f"{eq_loc} vs {eq_vis} ({comp_sel})\n"
-        f"Proyección: {proy_txt} | Dictamen: {dictamen_efectivo}\n\n"
-        f"{bloque_stakes}\n\n"
-        f"Nota: {riesgo_linea}"
-    )
-
-    st.subheader("Dictamen Final (Telegram / WhatsApp)")
-    st.code(msg_tg, language="text")
-
-    if ejecutar_auditoria and not es_vista_previa:
-        ok_tg, resp_tg = enviar_alerta_telegram(msg_tg)
-        if ok_tg:
-            st.caption(f"Telegram: {resp_tg}")
-        else:
-            st.warning(f"Telegram: {resp_tg}")
 
 # ==============================================================================
-# VISOR Y LIQUIDACIÓN TÁCTIL EN GOOGLE DRIVE (PC Y CELULAR)
+# PANEL DE REINTENTOS PERSISTENTES DE TELEGRAM
+# ==============================================================================
+estado_tg_global, aviso_tg_panel = _cargar_estado_telegram()
+if aviso_tg_panel:
+    st.warning(aviso_tg_panel)
+pendientes_tg = {k: v for k, v in estado_tg_global.items() if isinstance(v, dict) and v.get("estado") == "pendiente"}
+if pendientes_tg:
+    st.divider()
+    with st.expander(f"📨 Reintentos pendientes de Telegram ({len(pendientes_tg)})", expanded=True):
+        st.warning(
+            "⚠️ **Antes de reintentar:** revisa tu chat de Telegram para confirmar que la alerta anterior "
+            "no haya llegado ya por un corte de red o pérdida de respuesta."
+        )
+        for llave_p, info_p in pendientes_tg.items():
+            st.markdown(f"**Pick:** `{llave_p}` | **Registrado:** `{info_p.get('fecha', 'N/D')}`")
+            msg_p = info_p.get("mensaje", "")
+            st.code(msg_p, language="text")
+            if st.button(
+                f"📨 Reintentar solo Telegram — {llave_p}",
+                key=f"btn_retry_tg_{hashlib.sha256(llave_p.encode('utf-8')).hexdigest()[:10]}",
+            ):
+                ok_r, resp_r = _enviar_alerta_telegram(msg_p)
+                if ok_r:
+                    ok_env_r, msg_env_r = _registrar_estado_telegram(llave_p, "enviado", msg_p)
+                    if ok_env_r:
+                        st.success(f"Telegram enviado y marcado como enviado en `datos/telegram_estado.json`: {resp_r}")
+                        st.rerun()
+                    else:
+                        st.warning(f"Telegram se envió ({resp_r}), pero falló actualizar el archivo de estado: {msg_env_r}")
+                else:
+                    st.error(f"Telegram sigue fallando: {resp_r}")
+
+# ==============================================================================
+# VISOR Y LIQUIDACIÓN TÁCTIL (BITÁCORA 3P)
 # ==============================================================================
 st.divider()
-with st.expander("📊 Ver Bitácora Sincronizada en Google Drive (Bitacora_AXIOM)", expanded=False):
-    if st.button("🔄 Actualizar Bitácora desde Google Drive", width="stretch"):
-        with st.spinner("Consultando Bitacora_AXIOM en Google Sheets..."):
-            df_gs, msg_gs = _leer_bitacora_google_sheets()
-            if df_gs is not None and not df_gs.empty:
-                st.session_state["df_bitacora_gs"] = df_gs
-            elif df_gs is not None:
-                st.info(msg_gs)
+with st.expander("📊 Ver Bitácora 3P (datos/bitacora.csv y Google Sheets)", expanded=False):
+    aviso_liq = st.session_state.pop("aviso_liquidacion", None)
+    if aviso_liq:
+        tipo_av, texto_av = aviso_liq
+        if tipo_av == "success":
+            st.success(texto_av)
+        elif tipo_av == "warning":
+            st.warning(texto_av)
+        else:
+            st.error(texto_av)
+
+    c_v1, c_v2 = st.columns([2, 1])
+    with c_v1:
+        if st.button("🔄 Cargar Bitácora 3P desde Google Sheets", width="stretch"):
+            with st.spinner("Consultando Bitácora 3P en Google Sheets..."):
+                df_gs, msg_gs = _leer_bitacora_google_sheets()
+                if df_gs is not None and len(df_gs.columns) == 0:
+                    st.warning(
+                        f"{msg_gs} Encabezados requeridos en A1:M1: {', '.join(COLUMNAS_BITACORA_3P)}"
+                    )
+                elif df_gs is not None and list(df_gs.columns) != COLUMNAS_BITACORA_3P:
+                    st.error(
+                        f"Encabezados incompatibles en Google Sheets: {list(df_gs.columns)} != {COLUMNAS_BITACORA_3P}"
+                    )
+                elif df_gs is not None and not df_gs.empty:
+                    st.session_state["df_bitacora_gs"] = df_gs.fillna("")
+                    st.session_state["preferir_sheets_visor"] = True
+                elif df_gs is not None:
+                    st.info(msg_gs)
+                else:
+                    st.error(f"No se pudo leer Bitácora 3P en Google Sheets: {msg_gs}")
+    with c_v2:
+        if st.session_state.get("preferir_sheets_visor"):
+            if st.button("↩️ Volver a CSV local", width="stretch"):
+                st.session_state["preferir_sheets_visor"] = False
+                st.rerun()
+
+    df_local = None
+    if RUTA_BITACORA_CSV.exists() and RUTA_BITACORA_CSV.stat().st_size > 0:
+        try:
+            df_local_raw = pd.read_csv(
+                RUTA_BITACORA_CSV,
+                encoding="utf-8-sig",
+                keep_default_na=False,
+            )
+            encabezados_local = list(df_local_raw.columns)
+            if encabezados_local != COLUMNAS_BITACORA_3P:
+                st.error(
+                    f"Encabezados incompatibles en {RUTA_BITACORA_CSV.name}: "
+                    f"{encabezados_local} != {COLUMNAS_BITACORA_3P}"
+                )
             else:
-                st.error(f"No se pudo leer Bitacora_AXIOM: {msg_gs}")
+                df_local = df_local_raw
+        except Exception as exc:
+            st.error(f"No se pudo leer {RUTA_BITACORA_CSV.name}: {exc}")
 
     df_gs_cache = st.session_state.get("df_bitacora_gs")
-    if df_gs_cache is not None and not df_gs_cache.empty:
-        st.success(f"Total registros sincronizados en Drive: {len(df_gs_cache)} (mostrando los 25 más recientes arriba)")
-        df_vista = df_gs_cache.iloc[::-1].head(25).copy().reset_index(drop=True)
+    preferir_sheets = bool(st.session_state.get("preferir_sheets_visor"))
 
-        st.markdown("#### 📱 Actualizar Resultado (Táctil Móvil / PC)")
-        opciones_filas = [
-            f"{i + 1}. [{df_vista.loc[i, 'Fecha']} {df_vista.loc[i, 'Hora']}] {df_vista.loc[i, 'Partido']} — {df_vista.loc[i, 'Pick']} (Actual: {df_vista.loc[i, 'Resultado'] or 'PENDIENTE'})"
-            for i in range(len(df_vista))
-        ]
-        sel_txt = st.selectbox(
-            "1️⃣ Selecciona el partido / pick a liquidar:",
-            opciones_filas,
-            key="sel_pick_liquidar_movil",
-        )
-        idx_sel = opciones_filas.index(sel_txt)
-        fila_sel = df_vista.loc[idx_sel]
+    df_vista_src = None
+    fuente_vista = ""
+    if preferir_sheets and df_gs_cache is not None and not df_gs_cache.empty:
+        df_vista_src = df_gs_cache.fillna("")
+        fuente_vista = "Google Sheets (selección manual)"
+    elif df_local is not None and not df_local.empty:
+        df_vista_src = df_local
+        fuente_vista = "datos/bitacora.csv (local)"
+    elif df_gs_cache is not None and not df_gs_cache.empty:
+        df_vista_src = df_gs_cache.fillna("")
+        fuente_vista = "Google Sheets (respaldo: CSV sin registros)"
 
-        res_actual = str(fila_sel.get("Resultado", "")).strip().upper()
-        opciones_estado = ["GANADO", "PERDIDO", "NULO"]
-        idx_radio = opciones_estado.index(res_actual) if res_actual in opciones_estado else 0
+    if df_vista_src is not None and not df_vista_src.empty:
+        if list(df_vista_src.columns) != COLUMNAS_BITACORA_3P:
+            st.error(
+                f"Encabezados incompatibles en {fuente_vista}: "
+                f"{list(df_vista_src.columns)} != {COLUMNAS_BITACORA_3P}"
+            )
+        else:
+            st.success(f"Fuente: **{fuente_vista}** | Total registros: {len(df_vista_src)} (mostrando los 25 más recientes arriba)")
+            df_vista = df_vista_src.iloc[::-1].head(25).copy().reset_index(drop=True)
 
-        nuevo_estado = st.radio(
-            "2️⃣ Elige cómo cerró el pick:",
-            opciones_estado,
-            index=idx_radio,
-            horizontal=True,
-            key=f"radio_res_{idx_sel}_{fila_sel.get('Fecha', '')}_{fila_sel.get('Hora', '')}",
-        )
+            st.markdown("#### 📱 Actualizar Resultado (Táctil Móvil / PC)")
+            incluir_liquidados = st.checkbox(
+                "Incluir picks ya liquidados (GANADO / PERDIDO / NULO)",
+                value=False,
+                key="chk_incluir_liquidados",
+            )
 
-        if st.button("💾 Guardar Resultado en Google Sheets", type="primary", width="stretch"):
-            with st.spinner("Actualizando celda Resultado en Bitacora_AXIOM..."):
-                ok_u, msg_u = _actualizar_resultado_google_sheets(
-                    fecha=fila_sel.get("Fecha", ""),
-                    hora=fila_sel.get("Hora", ""),
-                    partido=fila_sel.get("Partido", ""),
-                    pick=fila_sel.get("Pick", ""),
-                    resultado=nuevo_estado,
+            mascara_jugables = df_vista.apply(lambda r: _es_fila_jugada(r.to_dict()), axis=1)
+
+            if incluir_liquidados:
+                df_liquidable = df_vista[mascara_jugables].reset_index(drop=True)
+            else:
+                mascara_pendientes = ~df_vista["Resultado"].apply(_fmt_resultado).isin({"GANADO", "PERDIDO", "NULO"})
+                df_liquidable = df_vista[mascara_jugables & mascara_pendientes].reset_index(drop=True)
+
+            omitidas_no_jugadas = int((~mascara_jugables).sum())
+            if omitidas_no_jugadas > 0:
+                st.caption(
+                    f"Se omitieron {omitidas_no_jugadas} filas no jugadas (A / FALLBACK / BLOQUEADO / vacía / stake 0.0) del selector de liquidación."
                 )
-                if ok_u:
-                    df_recarga, _ = _leer_bitacora_google_sheets()
-                    if df_recarga is not None and not df_recarga.empty:
-                        st.session_state["df_bitacora_gs"] = df_recarga
-                    st.success(f"✅ {fila_sel.get('Partido', '')} actualizado a **{nuevo_estado}** en Bitacora_AXIOM.")
-                    st.rerun()
-                else:
-                    st.error(f"Error al actualizar: {msg_u}")
 
-        st.divider()
-        st.dataframe(df_vista, width="stretch", hide_index=True)
+            if df_liquidable.empty:
+                st.info("No hay picks pendientes de liquidar con los filtros actuales.")
+            else:
+                idx_sel = st.selectbox(
+                    "1️⃣ Selecciona el partido / mercado a liquidar:",
+                    options=list(range(len(df_liquidable))),
+                    format_func=lambda i: (
+                        f"{i + 1}. [{df_liquidable.loc[i, 'Fecha']}] ({df_liquidable.loc[i, 'Decision_3P']}) "
+                        f"{df_liquidable.loc[i, 'Competicion']} | {df_liquidable.loc[i, 'Partido']} — "
+                        f"{df_liquidable.loc[i, 'Mercado']} @ {df_liquidable.loc[i, 'Cuota']} "
+                        f"(Actual: {_fmt_resultado(df_liquidable.loc[i, 'Resultado'])})"
+                    ),
+                    key="sel_pick_liquidar_movil",
+                )
+                fila_sel = df_liquidable.loc[idx_sel]
+
+                res_actual = _fmt_resultado(fila_sel.get("Resultado", ""))
+                opciones_estado = ["GANADO", "PERDIDO", "NULO"]
+                idx_radio = opciones_estado.index(res_actual) if res_actual in opciones_estado else 0
+
+                llave_radio_hash = hashlib.sha256(
+                    _llave_unica_bitacora(fila_sel.to_dict()).encode("utf-8")
+                ).hexdigest()[:10]
+
+                nuevo_estado = st.radio(
+                    "2️⃣ Elige cómo cerró el pick:",
+                    opciones_estado,
+                    index=idx_radio,
+                    horizontal=True,
+                    key=f"radio_res_{idx_sel}_{llave_radio_hash}",
+                )
+
+                if st.button("💾 Guardar Resultado (CSV + Google Sheets)", type="primary", width="stretch"):
+                    ok_c, msg_c = _actualizar_resultado_csv(
+                        fecha=fila_sel.get("Fecha", ""),
+                        competicion=fila_sel.get("Competicion", ""),
+                        partido=fila_sel.get("Partido", ""),
+                        mercado=fila_sel.get("Mercado", ""),
+                        cuota=fila_sel.get("Cuota", ""),
+                        decision_3p=fila_sel.get("Decision_3P", ""),
+                        resultado=nuevo_estado,
+                    )
+                    ok_s, msg_s = _actualizar_resultado_google_sheets(
+                        fecha=fila_sel.get("Fecha", ""),
+                        competicion=fila_sel.get("Competicion", ""),
+                        partido=fila_sel.get("Partido", ""),
+                        mercado=fila_sel.get("Mercado", ""),
+                        cuota=fila_sel.get("Cuota", ""),
+                        decision_3p=fila_sel.get("Decision_3P", ""),
+                        resultado=nuevo_estado,
+                    )
+                    if ok_s:
+                        df_recarga, _ = _leer_bitacora_google_sheets()
+                        if df_recarga is not None and not df_recarga.empty:
+                            st.session_state["df_bitacora_gs"] = df_recarga.fillna("")
+
+                    if ok_c and ok_s:
+                        st.session_state["aviso_liquidacion"] = ("success", f"CSV: {msg_c} | Sheets: {msg_s}")
+                        st.rerun()
+                    elif ok_c and not ok_s:
+                        st.session_state["aviso_liquidacion"] = (
+                            "warning",
+                            f"CSV: {msg_c} | Desincronización Sheets: {msg_s}",
+                        )
+                        st.rerun()
+                    else:
+                        st.error(f"CSV: {msg_c}")
+                        if ok_s:
+                            st.success(f"Sheets: {msg_s}")
+                        else:
+                            st.warning(f"Sheets: {msg_s}")
+
+            st.divider()
+            st.dataframe(df_vista, width="stretch", hide_index=True)
+    else:
+        st.info("Aún no hay registros en `datos/bitacora.csv` ni en Google Sheets.")
