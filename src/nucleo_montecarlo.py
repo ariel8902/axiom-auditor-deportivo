@@ -8,6 +8,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+try:
+    from .evaluador_3p import FAMILIAS_3P, clasificar_candidato
+except ImportError:
+    try:
+        from src.evaluador_3p import FAMILIAS_3P, clasificar_candidato
+    except ImportError:
+        from evaluador_3p import FAMILIAS_3P, clasificar_candidato
+
 # ==============================================================================
 # REGLAS FIJAS DE EL FILTRO 3P (NO CONFIGURABLES)
 # ==============================================================================
@@ -726,15 +734,46 @@ def _buscar_cuota_flexible(
 
 
 # ==============================================================================
-# FILTRO 3P (Paso 1: Rango 1.70 - 2.15 + EV+ verificado + 1 pick/partido | A/B/C)
+# FILTRO 3P (Paso 1: Rango 1.70 - 2.15 + EV+ verificado + Top-K por familia)
 # ==============================================================================
 
-def filtrar_3p_candidatos(tabla: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _parsear_ev_numerico(fila: Dict[str, Any]) -> Optional[float]:
+    """Lee EV_% primero, valida que sea numérico y devuelve float o None."""
+    valor = fila.get("EV_%")
+    if valor is None or isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        return float(valor) if math.isfinite(float(valor)) else None
+    if isinstance(valor, str):
+        limpio = valor.strip().replace("%", "").replace("+", "").replace(",", ".")
+        try:
+            num = float(limpio)
+            return num if math.isfinite(num) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _clave_agrupacion_3p(cand: Dict[str, str]) -> str:
     """
-    Reglas fijas de El Filtro 3P con verificación matemática de cada fila:
+    Genera la clave única de agrupamiento para no mezclar apuestas opuestas:
+    - HANDICAP -> HANDICAP_LOCAL / HANDICAP_VISITA
+    - MONEYLINE -> MONEYLINE_LOCAL / MONEYLINE_VISITA
+    - Totales -> TOTAL_EQUIPO_LOCAL / TOTAL_EQUIPO_VISITA / TOTAL_PARTIDO
+    """
+    familia = cand.get("familia", "")
+    equipo_ref = cand.get("equipo_ref", "")
+    if familia in ("HANDICAP", "MONEYLINE") and equipo_ref in ("LOCAL", "VISITA"):
+        return f"{familia}_{equipo_ref}"
+    return familia
+
+
+def _obtener_candidatos_3p_ordenados(tabla: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Valida matemáticamente cada fila de la tabla de Monte Carlo:
     - Recalcula EV% desde Prob_Modelo_%, Prob_Push_% y Cuota_BetPlay
     - Cuota en [1.70, 2.15] y EV% >= 0.01
-    - Máximo 1 pick por partido (el de mayor EV%)
+    - Devuelve la lista completa ordenada descendente por EV%
     """
     candidatos: List[Dict[str, Any]] = []
     for fila in (tabla or []):
@@ -763,7 +802,87 @@ def filtrar_3p_candidatos(tabla: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             candidatos.append(f_out)
 
     candidatos.sort(key=lambda x: _num_seguro(x.get("EV_%"), -999.0), reverse=True)
+    return candidatos
+
+
+def filtrar_3p_candidatos(tabla: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Retrocompatible: mantiene exactamente el comportamiento histórico
+    (máximo 1 pick por partido, el de mayor EV%).
+    """
+    candidatos = _obtener_candidatos_3p_ordenados(tabla)
     return [candidatos[0]] if candidatos else []
+
+
+def seleccionar_top3_por_familia(
+    candidatos_ev_plus: List[Dict[str, Any]],
+    local: str,
+    visita: str,
+    k: int = 3,
+) -> List[Dict[str, Any]]:
+    """
+    Recibe candidatos que ya pasaron filtros duros (cuota, EV_%, prob mínima).
+    - Valida k entre 1 y 5.
+    - Lee y ordena descendente por EV_%.
+    - Salta equipo_ref == 'AMBIGUO'.
+    - Agrupa máximo 1 por clave_agrupacion_3p (HANDICAP/MONEYLINE por lado).
+    - Devuelve Top-K con clave_agrupacion_3p etiquetada.
+    """
+    k_valido = max(1, min(5, int(k)))
+
+    validos_con_ev: List[Tuple[float, Dict[str, Any]]] = []
+    for fila in (candidatos_ev_plus or []):
+        ev_val = _parsear_ev_numerico(fila)
+        if ev_val is None:
+            continue
+        validos_con_ev.append((ev_val, fila))
+
+    validos_con_ev.sort(key=lambda item: item[0], reverse=True)
+
+    mejores_por_clave: Dict[str, Dict[str, Any]] = {}
+    for ev_val, fila in validos_con_ev:
+        mercado_txt = str(fila.get("Mercado") or fila.get("mercado") or "").strip()
+        if not mercado_txt:
+            continue
+
+        cand = clasificar_candidato(mercado_txt, local, visita)
+        familia = cand["familia"]
+        equipo_ref = cand["equipo_ref"]
+
+        if familia not in FAMILIAS_3P or equipo_ref == "AMBIGUO":
+            continue
+
+        clave = _clave_agrupacion_3p(cand)
+        if clave in mejores_por_clave:
+            continue
+
+        fila_con_meta = dict(fila)
+        fila_con_meta["EV_%"] = ev_val
+        fila_con_meta["familia_3p"] = familia
+        fila_con_meta["equipo_ref_3p"] = equipo_ref
+        fila_con_meta["direccion_3p"] = cand["direccion"]
+        fila_con_meta["clave_agrupacion_3p"] = clave
+        mejores_por_clave[clave] = fila_con_meta
+
+        if len(mejores_por_clave) >= k_valido:
+            break
+
+    return list(mejores_por_clave.values())
+
+
+def filtrar_3p_top3(
+    tabla: List[Dict[str, Any]],
+    local: str,
+    visita: str,
+    k: int = 3,
+) -> List[Dict[str, Any]]:
+    """
+    Punto de entrada directo desde la tabla de Monte Carlo:
+    1. Valida EV% y aplica rango 1.70 - 2.15 + EV% >= 0.01.
+    2. Selecciona Top-K diversificado por clave_agrupacion_3p.
+    """
+    candidatos = _obtener_candidatos_3p_ordenados(tabla)
+    return seleccionar_top3_por_familia(candidatos, local, visita, k=k)
 
 
 def aplicar_compuerta_3p(decision_contexto: str) -> Dict[str, Any]:

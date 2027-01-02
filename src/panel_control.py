@@ -62,6 +62,7 @@ from nucleo_montecarlo import (
     cargar_matriz,
     ejecutar_simulacion_montecarlo,
     filtrar_3p_candidatos,
+    filtrar_3p_top3,
     construir_fila_bitacora,
 )
 from evaluador_3p import (
@@ -673,7 +674,7 @@ with st.sidebar:
         "- **Deportes:** NBA y Fútbol\n"
         "- **Rango cuota:** `1.70` a `2.15`\n"
         "- **Valor esperado:** `EV+` (> 0%)\n"
-        "- **Tope:** 1 pick por partido (mayor EV)\n"
+        "- **Tope:** Top-3 por familia/lado en cascada (máx. 1 aprobado por partido)\n"
         "- **Stake:** Fijo en esta fase (`B: 1.0 u` / `C: 0.5 u` / `A: 0.0 u`)\n"
         "- **Compuerta:** Gate *fail-closed* + checklist binario (A/B/C o BLOQUEADO/FALLBACK)\n"
         "- **Registro:** `datos/bitacora.csv` + Google Sheets (upsert + Lock + token)\n"
@@ -716,7 +717,7 @@ fecha_partido_txt = st.date_input("Fecha del partido", value=datetime.now(ZONA_C
 # PASO 1: MOTOR FRÍO (SOLO PROMEDIOS HISTÓRICOS + CUOTAS BETPLAY)
 # ==============================================================================
 st.divider()
-st.subheader("1️⃣ Paso 1 — Motor Frío (Monte Carlo + Rango 1.70–2.15 + EV+)")
+st.subheader("1️⃣ Paso 1 — Motor Frío (Monte Carlo + Rango 1.70–2.15 + EV+ + Top-3 por Familia)")
 
 texto_cuotas_pegadas = st.text_area(
     "Pega aquí las cuotas de BetPlay (una por línea: Mercado: Cuota, bloque copiado o JSON)",
@@ -770,9 +771,11 @@ if st.button("⚡ 1. Ejecutar Simulación 3P", type="primary", width="stretch"):
             cuotas_betplay=cuotas_leidas,
         )
         candidatos = filtrar_3p_candidatos(tabla_completa)
+        candidatos_top3 = filtrar_3p_top3(tabla_completa, eq_loc, eq_vis, k=3)
         st.session_state["filtro_3p_map"][clave_estado_p1] = {
             "tabla_completa": tabla_completa,
             "candidatos": candidatos,
+            "candidatos_top3": candidatos_top3,
             "meta": meta,
             "cuotas_leidas": cuotas_leidas,
             "hora_captura_cuota": hora_captura_manual.strip(),
@@ -783,10 +786,12 @@ if st.button("⚡ 1. Ejecutar Simulación 3P", type="primary", width="stretch"):
 
 res_p1 = st.session_state["filtro_3p_map"].get(clave_estado_p1)
 pick_candidato = None
+candidatos_top3 = []
 
 if res_p1:
     tabla_completa = res_p1["tabla_completa"]
     candidatos = res_p1["candidatos"]
+    candidatos_top3 = res_p1.get("candidatos_top3", [])
     meta = res_p1["meta"]
 
     st.success(
@@ -796,8 +801,28 @@ if res_p1:
     )
     st.dataframe(pd.DataFrame(tabla_completa), width="stretch", hide_index=True)
 
-    if candidatos:
+    if candidatos_top3:
+        pick_candidato = candidatos_top3[0]
+        st.markdown("#### 🎯 Top-3 Candidatos Diversificados (máx. 1 por familia/lado)")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Pos": i,
+                    "Clave_Familia": c.get("clave_agrupacion_3p", ""),
+                    "Mercado": c.get("Mercado", ""),
+                    "Cuota": c.get("Cuota_BetPlay", ""),
+                    "Prob_%": c.get("Prob_Modelo_%", ""),
+                    "Push_%": c.get("Prob_Push_%", ""),
+                    "EV_%": c.get("EV_%", ""),
+                }
+                for i, c in enumerate(candidatos_top3, start=1)
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+    elif candidatos:
         pick_candidato = candidatos[0]
+        candidatos_top3 = [pick_candidato]
         st.success(
             f"✅ **CANDIDATO 3P (1 pick por partido):** `{pick_candidato['Mercado']}` @ "
             f"**{pick_candidato['Cuota_BetPlay']}** | Prob: {pick_candidato['Prob_Modelo_%']}% | "
@@ -812,10 +837,10 @@ else:
 # PASO 2 & PASO 3: CONTEXTO MANUAL + JUEZ 3P AUTOMÁTICO (A/B/C)
 # ==============================================================================
 st.divider()
-st.subheader("2️⃣ Paso 2 (Contexto Manual) & 3️⃣ Paso 3 (Juez 3P Automático)")
+st.subheader("2️⃣ Paso 2 (Contexto Manual) & 3️⃣ Paso 3 (Juez 3P Automático — Cascada Top-3)")
 
 if not res_p1:
-    st.info("Ejecuta primero el **Paso 1** para obtener el candidato cuantitativo.")
+    st.info("Ejecuta primero el **Paso 1** para obtener el Top-3 cuantitativo.")
 elif not pick_candidato:
     st.caption("Pasos 2 y 3 omitidos: sin candidato en rango `[1.70, 2.15]` con `EV+`.")
 else:
@@ -839,7 +864,7 @@ else:
         key=f"res_partido_{clave_estado_p1}",
     )
 
-    if st.button("⚖️ Evaluar con Juez 3P y Registrar en Bitácora", type="primary", width="stretch"):
+    if st.button("⚖️ Evaluar con Juez 3P (Cascada Top-3) y Registrar en Bitácora", type="primary", width="stretch"):
         datos_paso1 = {
             "partido": f"{eq_loc} vs {eq_vis}",
             "competicion": comp_sel,
@@ -851,8 +876,12 @@ else:
             "hora_captura_cuota": hora_captura_vigente,
         }
 
-        with st.spinner("Evaluando riesgo con Juez 3P..."):
-            res_juez = evaluar_paso3(datos_paso1, contexto_manual)
+        with st.spinner("Evaluando riesgo con Juez 3P (cascada Top-3)..."):
+            res_juez = evaluar_paso3(
+                datos_paso1,
+                contexto_manual,
+                candidatos_top3=candidatos_top3,
+            )
 
         st.json(res_juez)
 
@@ -864,6 +893,10 @@ else:
             )
             st.stop()
 
+        # Usar el candidato efectivamente seleccionado por la cascada (puede ser #1, #2 o #3).
+        # Si los 3 fueron bloqueados, queda pick_candidato (#1) con Decision_3P = A y Stake = 0.0.
+        pick_final = res_juez.get("candidato_seleccionado") or pick_candidato
+
         notas_3p = f"Captura: {hora_captura_vigente or 'N/D'} | {formatear_notas_3p(res_juez)}"
         deporte_txt = "NBA" if _es_nba(comp_sel) else "FUTBOL"
 
@@ -873,11 +906,11 @@ else:
                 deporte=deporte_txt,
                 competicion=comp_sel,
                 partido=f"{eq_loc} vs {eq_vis}",
-                mercado=pick_candidato["Mercado"],
-                cuota=pick_candidato["Cuota_BetPlay"],
-                prob_modelo_pct=pick_candidato["Prob_Modelo_%"],
-                prob_push_pct=pick_candidato["Prob_Push_%"],
-                ev_pct=pick_candidato["EV_%"],
+                mercado=pick_final["Mercado"],
+                cuota=pick_final["Cuota_BetPlay"],
+                prob_modelo_pct=pick_final["Prob_Modelo_%"],
+                prob_push_pct=pick_final["Prob_Push_%"],
+                ev_pct=pick_final["EV_%"],
                 decision_3p=res_juez["decision"],
                 resultado=resultado_partido,
                 notas=notas_3p,
@@ -941,10 +974,11 @@ else:
             texto_motivo = "Motivo del bloqueo"
 
         if res_juez["enviar_telegram"] and not ya_enviado_tg:
+            pos_txt = res_juez.get("candidato_posicion", 1)
             msg_tg = _sanitizar_texto(
                 f"{etiqueta_riesgo}\n"
                 f"🏟️ {eq_loc} vs {eq_vis} ({comp_sel})\n"
-                f"🎯 {texto_pick}: {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
+                f"🎯 {texto_pick} (#{pos_txt}): {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
                 f"📊 Prob: {fila_bit['Prob_Modelo_%']}% | Push: {fila_bit['Prob_Push_%']}% | EV: +{fila_bit['EV_%']}%\n"
                 f"🧠 Juez: Confianza {res_juez['confianza']}\n"
                 f"{icono_motivo} {texto_motivo}: {res_juez['motivo']}\n"
