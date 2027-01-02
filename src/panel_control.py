@@ -677,7 +677,7 @@ with st.sidebar:
         "- **Stake:** Fijo en esta fase (`B: 1.0 u` / `C: 0.5 u` / `A: 0.0 u`)\n"
         "- **Compuerta:** Gate *fail-closed* + checklist binario (A/B/C o BLOQUEADO/FALLBACK)\n"
         "- **Registro:** `datos/bitacora.csv` + Google Sheets (upsert + Lock + token)\n"
-        "- **Telegram:** Solo `B` o `C` de origen `JUEZ`, persistido atómicamente en `datos/telegram_estado.json`"
+        "- **Telegram:** Solo `A`, `B` o `C` de origen `JUEZ`, persistido atómicamente en `datos/telegram_estado.json`"
     )
     st.divider()
     st.header("Base de Datos ESPN")
@@ -923,20 +923,32 @@ else:
         reg_tg = estado_tg.get(llave_pick, {})
         ya_enviado_tg = reg_tg.get("estado") == "enviado"
 
-        etiqueta_riesgo = {
-            "B": "B — LIMPIO",
-            "C": "C — RIESGO CONTROLADO",
-        }.get(res_juez["decision"], res_juez["decision"])
+        dec_juez = str(res_juez.get("decision", "")).upper()
+        if dec_juez == "B":
+            etiqueta_riesgo = "🟢 AXIOM | APROBADO — 1.0 u"
+            icono_motivo = "📝"
+            texto_pick = "Pick"
+            texto_motivo = "Motivo"
+        elif dec_juez == "C":
+            etiqueta_riesgo = "🟡 AXIOM | APROBADO (Riesgo controlado) — 0.5 u"
+            icono_motivo = "⚠️"
+            texto_pick = "Pick"
+            texto_motivo = "Motivo"
+        else:
+            etiqueta_riesgo = "🔴 AXIOM | BLOQUEADO — NO APOSTAR (0.0 u)"
+            icono_motivo = "🛑"
+            texto_pick = "Pick descartado"
+            texto_motivo = "Motivo del bloqueo"
 
         if res_juez["enviar_telegram"] and not ya_enviado_tg:
             msg_tg = _sanitizar_texto(
-                f"{etiqueta_riesgo} (confianza {res_juez['confianza']}) | AXIOM\n"
-                f"{eq_loc} vs {eq_vis} ({comp_sel})\n"
-                f"Pick: {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
-                f"Prob: {fila_bit['Prob_Modelo_%']}% | Push: {fila_bit['Prob_Push_%']}% | EV: +{fila_bit['EV_%']}%\n"
-                f"Stake: {fila_bit['Stake_Unidades']} u\n"
-                f"Captura: {hora_captura_vigente or 'N/D'}\n"
-                f"Motivo: {res_juez['motivo']}"
+                f"{etiqueta_riesgo}\n"
+                f"🏟️ {eq_loc} vs {eq_vis} ({comp_sel})\n"
+                f"🎯 {texto_pick}: {fila_bit['Mercado']} @ {fila_bit['Cuota']}\n"
+                f"📊 Prob: {fila_bit['Prob_Modelo_%']}% | Push: {fila_bit['Prob_Push_%']}% | EV: +{fila_bit['EV_%']}%\n"
+                f"🧠 Juez: Confianza {res_juez['confianza']}\n"
+                f"{icono_motivo} {texto_motivo}: {res_juez['motivo']}\n"
+                f"⏰ Captura: {hora_captura_vigente or 'N/D'}"
             )
             st.code(msg_tg, language="text")
 

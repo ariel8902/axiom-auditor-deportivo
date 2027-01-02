@@ -76,8 +76,8 @@ def calcular_stake_3p(decision: str, origen: str) -> float:
 
 
 def _enviar_alerta_permitida(decision: str, origen: str) -> bool:
-    """Telegram solo se dispara para B o C de origen JUEZ. Nunca A, BLOQUEADO ni FALLBACK."""
-    return origen == "JUEZ" and decision in {"B", "C"}
+    """Telegram se dispara para A, B o C de origen JUEZ. Nunca BLOQUEADO ni FALLBACK."""
+    return origen == "JUEZ" and decision in {"A", "B", "C"}
 
 
 def _bloqueado(motivo: str, factores: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -273,10 +273,10 @@ def _validar_json_binario(texto_crudo: str) -> Dict[str, Any]:
 def _aplicar_regla_binaria(flags: Dict[str, Any]) -> Tuple[str, str]:
     """
     Python decide A/B/C de forma determinística:
-    - contexto_valido == False -> se maneja antes como BLOQUEADO.
-    - Ambos flags True -> A (0.0 u)
-    - Uno True -> C (0.5 u)
-    - Ambos False -> B (1.0 u)
+- contexto_valido == False -> se maneja antes como BLOQUEADO.
+- Ambos flags True -> A (0.0 u)
+- Uno True -> C (0.5 u)
+- Ambos False -> B (1.0 u)
     """
     baja = flags["baja_critica_no_descontada"]
     anomalo = flags["contexto_anomalo_partido"]
