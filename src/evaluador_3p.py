@@ -30,7 +30,7 @@ except ImportError:
     pass
 
 TIMEOUT_SEGUNDOS = 15
-GEMINI_MODEL_DEFAULT = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL_DEFAULT = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 GROQ_MODEL_DEFAULT = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 FAMILIAS_3P = (
